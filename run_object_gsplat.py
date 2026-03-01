@@ -1,0 +1,329 @@
+import yaml
+import subprocess
+import os
+import shutil
+import argparse
+import sys
+import torch
+
+def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0"):
+    """
+    Executes command with specific CUDA devices and directory.
+    If log_file is provided, output is written to that file instead of the console.
+    """
+
+    print("Number of GPUs:", torch.cuda.device_count())
+
+    for i in range(torch.cuda.device_count()):
+        print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+
+    print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
+
+    if cuda_visible == "-1":
+        full_cmd = f"conda run --no-capture-output -n {env_name} {cmd}"
+    else:
+        full_cmd = f"CUDA_VISIBLE_DEVICES={cuda_visible} conda run --no-capture-output -n {env_name} {cmd}"
+    
+    print(f"\n>>> Executing in [{env_name}] @ {work_dir}")
+    print(f"Command: {cmd}")
+    
+    if log_file:
+        print(f"Logging output to: {log_file}\n")
+        # Ensure log directory exists
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        
+        try:
+            with open(log_file, "w") as f:
+                # stderr=subprocess.STDOUT merges errors into the same file as standard output
+                subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir, stdout=f, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError as e:
+            # If it fails, print a message pointing to the log file
+            print(f"Command failed! Check log file for details: {log_file}")
+            sys.exit(1)
+    else:
+        print("\n")
+        try:
+            subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir)
+        except subprocess.CalledProcessError as e:
+            print(f"Command failed with error: {e}")
+            sys.exit(1)
+
+def validate_directories(root_dir, p, global_start_end_json, colmap_path, skip_string):
+   # print(root_dir)
+    assert os.path.exists(root_dir), f"Root directory does not exist: {root_dir}"
+
+
+    
+    if "sim3" not in skip_string:
+        if global_start_end_json is not None:
+            global_json_path = os.path.join(root_dir, global_start_end_json)
+            assert os.path.exists(global_json_path), f"Global start/end frames JSON does not exist: {global_json_path}"
+        assert os.path.exists(f"{colmap_path}"),\
+         f"COLMAP sparse directory does not exist in: {colmap_path}"
+    if "intrinsics_json" in p:
+        intrinsics_path = os.path.join(root_dir, p['intrinsics_json'])
+        assert os.path.exists(intrinsics_path), f"Intrinsics JSON does not exist: {intrinsics_path}"
+
+    if "demo_names_vggt" in p:
+        demo_names_path = os.path.join(root_dir, p['demo_names_vggt'])
+        assert os.path.exists(demo_names_path), f"Demo names JSON does not exist: {demo_names_path}"
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run Updated Sim3 and Training Pipeline")
+    parser.add_argument("--config", type=str, required=True, help="Path to config_sim3.yaml")
+    
+    args = parser.parse_args()
+
+
+    with open(args.config, "r") as f:
+        cfg = yaml.safe_load(f)
+    #import pdb; pdb.set_trace()
+    p = cfg['paths']
+    m = cfg['params']
+    dirs = cfg['script_dirs']
+    env_cfg = cfg['env']
+    skip_string = m.get('skip', '')
+    suffix = m.get('suffix', '')
+    root = os.path.abspath(p['root_dir'])
+    scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "1")
+    if not os.path.exists(scene_colmap_dir):
+        scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "0")
+    validate_directories(root, p, m.get('global_json', None), scene_colmap_dir, skip_string)
+    # Resolve Absolute Paths
+    if m.get('single_demo', False):
+        obj_images_dir = os.path.join(root, f"demo_1")
+    else:
+        obj_images_dir = os.path.join(root, f"merged_demos_{m['object_index']}")
+    
+    # 1. Setup Log Directory
+    # We will save logs inside the root/logs or the object specific folder to keep it clean
+    # Here I put it in the object model root so logs travel with the data
+    obj_model_root_base = os.path.join(root, f"filtered_obj_{m['object_index']}{suffix}_all_{m['iou_threshold']}")
+    log_dir = os.path.join(obj_model_root_base, "pipeline_logs")
+    os.makedirs(log_dir, exist_ok=True)
+
+    # --- Task: Filter ---
+    #import pdb; pdb.set_trace()
+    filter_cmd = (
+        f"python3 filter_frames.py "
+        f"--input-dir {obj_images_dir} "
+        f"--output-dir {obj_model_root_base} --object-index {m['object_index']} "
+        f"--iou-threshold {m['iou_threshold']} "
+    )
+
+    crop_cmd = (
+        f"python3 rectangular_crop_with_mask.py "
+        f"--rgb {obj_model_root_base}/images "
+        f"--mask {obj_images_dir}/masks_{m['object_index']} "
+        f"--output {obj_model_root_base}/images "
+    )
+
+    square_crop_cmd = (
+        f"python3 crop_images_with_mask.py "
+        f"--rgb {obj_model_root_base}/images "
+        f"--mask {obj_images_dir}/masks_{m['object_index']} "
+        f"--output {obj_model_root_base} "
+    )
+    
+    if "filter" not in skip_string and not os.path.exists((f"{obj_model_root_base}/images")):
+        # Note: We must ensure obj_model_root exists before we try to put logs in it,
+        # but the filter command actually creates the folders. 
+        # So we might want to put logs in 'root' temporarily or just create the dir now.
+        os.makedirs(log_dir, exist_ok=True)
+    
+        run_command(
+            filter_cmd, 
+            env_cfg['conda_env'], 
+            dirs['rename_script_dir'], 
+            log_file=os.path.join(log_dir, "01_filter_frames.log"), 
+            cuda_visible=env_cfg['cuda_devices']
+        )
+
+    if m.get('rect_crop', False):
+
+        if not os.path.exists((f"{obj_model_root_base}/offsets.json")):
+            run_command(
+                crop_cmd, 
+                env_cfg['conda_env'], 
+                dirs['rename_script_dir'], 
+                log_file=os.path.join(log_dir, "01b_rect_crop.log"), 
+                cuda_visible=env_cfg['cuda_devices']
+            )
+
+    if m.get('square_crop', False):
+        if not os.path.exists((f"{obj_model_root_base}/offsets.json")):
+            run_command(
+                square_crop_cmd, 
+                env_cfg['conda_env'], 
+                dirs['rename_script_dir'], 
+                log_file=os.path.join(log_dir, "01c_square_crop.log"), 
+                cuda_visible=env_cfg['cuda_devices']
+            )
+    
+    # Re-define these in case filter was skipped but variables are needed
+    obj_model_root = obj_model_root_base
+    sim3_root = os.path.join(obj_model_root, p['sim3_output_subpath'])
+    os.makedirs(sim3_root, exist_ok=True)
+    os.makedirs(log_dir, exist_ok=True) # Ensure it exists if skipping filter
+    root_name = os.path.basename(root)
+    wandb_name = m.get('wandb_name', f"{root_name}_obj_{m['object_index']}_iou_{m['iou_threshold']}")
+    if m.get('rect_crop', False):
+        wandb_name += "_rect_crop"
+    if m.get('square_crop', False):
+        wandb_name += "_square_crop"
+    if m.get('min_conf_thresh', None) is not None:
+        wandb_name += f"_conf_{m['min_conf_thresh']}"
+
+    # --- Task: VGGT / Colmap ---
+    if "vggt" not in skip_string:
+        # Note: The original code had a tuple format issue in filter_cmd strings 
+        # (comma separated strings create a tuple, not a single string). 
+        # I fixed the string concatenation logic below to be safe.
+        if os.path.exists(f"{obj_model_root}/sparse_ba"):
+            print(f"Found existing BA model at {obj_model_root}/sparse_ba, skipping VGGT/Colmap step.")
+        else:
+            vggt_cmd = (
+                f"python3 eval/eval_custom_colmap.py --data_path {obj_model_root}/images "
+                f"--use_ba "
+                f"--wandb_name {wandb_name} "
+            
+                f"--output_path {obj_model_root}"
+            )
+            if 'global_json' in m:
+                vggt_cmd += f" --start_end_frames {root}/{m['global_json']} "
+            if 'intrinsics_json' in p:
+                vggt_cmd += f" --intrinsics_json {root}/{p['intrinsics_json']} "
+            if 'demo_names_vggt' in m:
+                vggt_cmd += f" --demo_names {root}/{m['demo_names_vggt']}"
+
+            if 'min_reproj_error' in m:
+                vggt_cmd += f" --min_reproj_error {m['min_reproj_error']} "
+
+            if 'min_conf_thresh' in m:
+                vggt_cmd += f" --min_conf_thresh {m['min_conf_thresh']} "
+
+            if 'max_reproj_error' in m:
+                vggt_cmd += f" --max_reproj_error {m['max_reproj_error']} "
+            else:
+                vggt_cmd += f" --max_reproj_error 40 "
+
+            if 'sample' in m:
+                vggt_cmd += f" --sample "
+
+            run_command(
+                vggt_cmd, 
+                'fastvggt', 
+                dirs['vggt_script_dir'], 
+                log_file=os.path.join(log_dir, "02_vggt_colmap.log"),
+                cuda_visible=env_cfg['cuda_devices']
+            )
+
+        
+
+      
+
+    # --- Task: Copy Images ---
+    copy_cmd = f"cp -r {obj_images_dir}/images_rgba_{m['object_index']}  {obj_model_root}/images_rgba"
+    print(f"Running copy command manually (no log file needed for cp usually)...")
+    # You can uncomment run_command if you want to log this too
+    # run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "04_copy_images.log"), cuda_visible=env_cfg['cuda_devices'])
+    if not os.path.exists(os.path.join(obj_model_root, "images_rgba")):
+        run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], cuda_visible=env_cfg['cuda_devices'])
+    if "sim3" not in skip_string:
+
+        
+           # --- Task: Rename Colmap ---
+        rename_cmd = (
+            f"python3 rename_colmap.py "
+            f"--input_model {scene_colmap_dir} "
+            f"--output_model {root}/scene_model_renamed"
+        )
+        run_command(
+            rename_cmd, 
+            "fastvggt", 
+            dirs['rename_script_dir'], 
+            log_file=os.path.join(log_dir, "03_rename_colmap.log"),
+            cuda_visible=env_cfg['cuda_devices']
+        )
+        #if os.path.exists(f"{obj_model_root}/sparse_aligned"):
+        #    shutil.rmtree(f"{obj_model_root}/sparse_aligned")
+        assert not os.path.exists(os.path.join(obj_model_root, "sparse_aligned")), "Aligned directory already exists! Remove it to re-run Sim3 estimation."
+        # --- Task: Estimate Sim3 ---
+        sim3_cmd = (
+            f"python3 estimate_sim3_from_cameras.py "
+            f"--model_scene {root}/scene_model_renamed "
+            f"--model_object {obj_model_root}/sparse_ba "
+            f"--out_dir {sim3_root} "
+            f"--nav_demo {m['nav_demo']} "
+            f"--start_end_frame_json {root}/{m['global_json']} " #temp fix
+        )
+        if m.get('use_all_frames', False):
+            sim3_cmd += " --use_all_frames"
+        
+        run_command(
+            sim3_cmd, 
+            "fastvggt", 
+            dirs['sim3_script_dir'], 
+            log_file=os.path.join(log_dir, "05_estimate_sim3.log"),
+            cuda_visible=env_cfg['cuda_devices']
+        )
+            
+        copy_cmd2 = f"cp -r {sim3_root}/{p['aligned_subfolder']} {obj_model_root}/sparse_aligned"
+        
+        # We can use run_command for the copy to capture any weird errors
+        run_command(
+            copy_cmd2, 
+            env_cfg['conda_env'], 
+            dirs['sim3_script_dir'], 
+            log_file=os.path.join(log_dir, "06_copy_aligned.log"),
+            cuda_visible=env_cfg['cuda_devices']
+        )
+        
+    # --- Task: Simple Trainer (Using Aligned Path) ---
+    if "gsplat" not in skip_string:
+        if "sim3" in skip_string:
+            print("Warning: Sim3 is skipped, gsplat trained on unaligned data!")
+           
+            copy_cmd = f"cp -r {obj_model_root}/sparse_ba {obj_model_root}/sparse"
+            if not os.path.exists(os.path.join(obj_model_root, "sparse")):
+                run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "06_copy_ba_for_gsplat.log"), cuda_visible=env_cfg['cuda_devices'])
+        #else:
+        #    obj_model_root = os.path.join(obj_model_root, "sparse_aligned")
+        train_cmd = (
+            f"python simple_trainer.py default "
+            f"--data_dir  {obj_model_root} "
+            f"--data_factor {m['data_factor']} "
+            f"--result_dir {root}/{p['object_result_dir']}_iou_{m['iou_threshold']}_obj_{m['object_index']} "
+            f"--pose_opt "
+            f"--max_steps {m['max_steps']}"
+            # f"--wandb_name {wandb_name} "
+        )
+        
+        run_command(
+            train_cmd, 
+            env_cfg['conda_env'], 
+            dirs['trainer_script_dir'], 
+            log_file=os.path.join(log_dir, "07_gsplat_trainer.log"),
+            cuda_visible=env_cfg['cuda_devices']
+        )
+
+        # --- Task: Interpolate Frames (Using Aligned Path) ---
+        interp_cmd = (
+            f"python3 interpolate_frames.py "
+            f"--data_dir {obj_model_root} "
+            f"--il_start_end_frames_path {root}/{m['global_json']} "
+            f"--out_npz {obj_model_root}/obj_poses_interpolated.npz"
+        )
+        
+        run_command(
+            interp_cmd, 
+            env_cfg['conda_env'], 
+            dirs['interpolate_script_dir'], 
+            log_file=os.path.join(log_dir, "08_interpolate.log"),
+            cuda_visible=env_cfg['cuda_devices']
+        )
+
+if __name__ == "__main__":
+    main()
