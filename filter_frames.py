@@ -9,6 +9,14 @@ from natsort import natsorted
 import numpy as np
 import cv2
 
+def apply_center_crop(img):
+    """Center-crop image to square (min(H,W) x min(H,W))."""
+    h, w = img.shape[:2]
+    crop_size = min(h, w)
+    x_offset = (w - crop_size) // 2
+    y_offset = (h - crop_size) // 2
+    return img[y_offset:y_offset+crop_size, x_offset:x_offset+crop_size]
+
 def pixelwise_rgb_error(img_a, img_b, roi_bbox=None):
     if roi_bbox is not None:
         x, y, w, h = roi_bbox
@@ -102,7 +110,7 @@ def remove_stationary_frames_contours(mask_dir, size_threshold=0.95, return_bbox
     return (valid_names, valid_bboxes) if return_bboxes else valid_names
 
 
-def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60, return_bboxes=False):
+def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60, return_bboxes=False, center_crop=False):
     """Filter masks which did not change from previous frame based on bbox IoU.
        If return_bboxes=True → also return bbox per valid frame.
     """
@@ -131,6 +139,10 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
         rgb = cv2.imread(rgb_path)
         if mask is None or rgb is None:
             continue
+
+        if center_crop:
+            mask = apply_center_crop(mask)
+            rgb = apply_center_crop(rgb)
 
         # --- NEW: get bounding box over *all* foreground pixels ---
         ys, xs = np.where(mask != 0)
@@ -235,6 +247,8 @@ def parse_args():
                         help="Index of the object to filter.")
     parser.add_argument("--maximum-gap", type=int, default=20,
                         help="Maximum gap between frames to consider for filtering.")
+    parser.add_argument("--center-crop", action="store_true", default=False,
+                        help="Center-crop images to square before computing IoU/bbox thresholds.")
     return parser.parse_args()
 
 def is_in_last_k(frame_name, start_stop, k):
@@ -261,7 +275,8 @@ def main():
     # Get filtered masks + bboxes
    # import pdb; pdb.set_trace()
     filtered_masks, filtered_bboxes = remove_stationary_frames(
-        mask_dir, masks_rgb_dir, size_threshold=args.iou_threshold, return_bboxes=True, maximum_gap=args.maximum_gap
+        mask_dir, masks_rgb_dir, size_threshold=args.iou_threshold, return_bboxes=True, maximum_gap=args.maximum_gap,
+        center_crop=args.center_crop,
     )
     dropped_frames = []
     filtered_masks_new = []

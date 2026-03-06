@@ -6,6 +6,31 @@ import argparse
 import sys
 import torch
 
+def deep_merge(base, override):
+    """Recursively merge override dict into base dict. Override wins on conflicts."""
+    merged = base.copy()
+    for key, val in override.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(val, dict):
+            merged[key] = deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def load_config(config_path):
+    """Load a YAML config, optionally merging on top of a base config via 'base:' key."""
+    with open(config_path, "r") as f:
+        cfg = yaml.safe_load(f)
+    if "base" in cfg:
+        base_path = cfg.pop("base")
+        # Resolve relative to the config file's directory
+        base_path = os.path.join(os.path.dirname(os.path.abspath(config_path)), base_path)
+        with open(base_path, "r") as f:
+            base_cfg = yaml.safe_load(f)
+        cfg = deep_merge(base_cfg, cfg)
+    return cfg
+
+
 def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0"):
     """
     Executes command with specific CUDA devices and directory.
@@ -77,8 +102,7 @@ def main():
     args = parser.parse_args()
 
 
-    with open(args.config, "r") as f:
-        cfg = yaml.safe_load(f)
+    cfg = load_config(args.config)
     #import pdb; pdb.set_trace()
     p = cfg['paths']
     m = cfg['params']
@@ -112,6 +136,8 @@ def main():
         f"--output-dir {obj_model_root_base} --object-index {m['object_index']} "
         f"--iou-threshold {m['iou_threshold']} "
     )
+    if m.get('center_crop', False):
+        filter_cmd += " --center-crop"
 
     crop_cmd = (
         f"python3 rectangular_crop_with_mask.py "
@@ -167,15 +193,25 @@ def main():
     sim3_root = os.path.join(obj_model_root, p['sim3_output_subpath'])
     os.makedirs(sim3_root, exist_ok=True)
     os.makedirs(log_dir, exist_ok=True) # Ensure it exists if skipping filter
+    outlier_k    = m.get('outlier_k',    10)
+    outlier_perc = m.get('outlier_perc', 90.0)
     root_name = os.path.basename(root)
     wandb_name = m.get('wandb_name', f"{root_name}_obj_{m['object_index']}_iou_{m['iou_threshold']}")
     if m.get('rect_crop', False):
         wandb_name += "_rect_crop"
     if m.get('square_crop', False):
         wandb_name += "_square_crop"
+    if m.get('center_crop', False):
+        wandb_name += "_center_crop"
     if m.get('min_conf_thresh', None) is not None:
         wandb_name += f"_conf_{m['min_conf_thresh']}"
-
+    if not m.get('use_ba', False):
+        wandb_name += "_no_ba"
+    if m.get('max_reproj_error', None) is not None:
+        wandb_name += f"_maxrep_{m['max_reproj_error']}"
+    if m.get('min_reproj_error', None) is not None:
+        wandb_name += f"_minrep_{m['min_reproj_error']}"
+    wandb_name += "_" + suffix if suffix else ""
     # --- Task: VGGT / Colmap ---
     if "vggt" not in skip_string:
         # Note: The original code had a tuple format issue in filter_cmd strings 
@@ -186,11 +222,14 @@ def main():
         else:
             vggt_cmd = (
                 f"python3 eval/eval_custom_colmap.py --data_path {obj_model_root}/images "
-                f"--use_ba "
+                
                 f"--wandb_name {wandb_name} "
             
                 f"--output_path {obj_model_root}"
             )
+            if "use_ba" in m:
+                vggt_cmd += " --use_ba "
+
             if 'global_json' in m:
                 vggt_cmd += f" --start_end_frames {root}/{m['global_json']} "
             if 'intrinsics_json' in p:
@@ -211,6 +250,12 @@ def main():
 
             if 'sample' in m:
                 vggt_cmd += f" --sample "
+
+            if 'reference_frame_idx' in m:
+                vggt_cmd += f" --reference_frame_idx {m['reference_frame_idx']} "
+
+            if m.get('center_crop', False):
+                vggt_cmd += " --use_center_crop"
 
             run_command(
                 vggt_cmd, 
@@ -311,10 +356,12 @@ def main():
 
         # --- Task: Interpolate Frames (Using Aligned Path) ---
         interp_cmd = (
-            f"python3 interpolate_frames.py "
+            f"python3 interpolate_frames_with_outlier_detection.py "
             f"--data_dir {obj_model_root} "
             f"--il_start_end_frames_path {root}/{m['global_json']} "
-            f"--out_npz {obj_model_root}/obj_poses_interpolated.npz"
+            f"--out_npz {obj_model_root}/obj_poses_interpolated.npz "
+            f"--k {outlier_k} "
+            f"--perc {outlier_perc}"
         )
         
         run_command(

@@ -50,6 +50,7 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     print(f"\n>>> Executing in [{env_name}] @ {work_dir}")
     print(f"Command: {cmd}")
+    print(f"Full command: {full_cmd}")
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
