@@ -18,15 +18,13 @@ from scipy.spatial.transform import Rotation as R_scipy
 from scipy.optimize import least_squares
 from typing import List, Tuple
 
-# --- RANSAC & Robust Parameters ---
-# RANSAC is no longer needed in this simplified flow, but we keep the robust constants.
-MIN_SAMPLES = 4  
+# --- Robust Parameters ---
+MIN_SAMPLES = 4
 HUBER_THRESHOLD = 1.0
 SCALE_BOUNDS = [1e-5, 1e5] 
 
 
 import logging
-import sys
 
 def setup_logger(output_dir):
     log_file = os.path.join(output_dir, "pipeline.log")
@@ -59,15 +57,13 @@ def parse_args():
     )
     parser.add_argument("--model_scene", type=str, required=True, help="Path to scene COLMAP sparse model.")
     parser.add_argument("--model_object", type=str, required=True, help="Path to object-only COLMAP sparse model.")
-    parser.add_argument("--image_names", default=[], type=str, nargs="+", required=False, help="Shared image names.")
-    parser.add_argument("--max_image_index", type=int, default=None, help="Optional max image index to consider.")
     parser.add_argument("--out_dir", type=str, required=True, help="Directory to save all outputs.")
     parser.add_argument("--start_end_frame_json", type=str, required=True, help="Path to global start/end frame JSON.")
-    parser.add_argument("--nav_demo", type=str, required=True, help="Navigation demo name for filtering frames.")
+    parser.add_argument("--nav_demo", type=str, nargs="+", required=True, help="Navigation demo name(s) for filtering frames. If multiple, the one with the most common frames is used.")
     parser.add_argument("--use_all_frames", action='store_true', help="If set, use all common frames without filtering.")
     return parser.parse_args()
 
-def write_aligned_colmap_model(args, sim3_path: str):
+def write_aligned_colmap_model(args, sim3_path: str, logger):
     out_model_dir = os.path.join(args.out_dir, "colmap_object_aligned_sim3_pose_only")
     os.makedirs(out_model_dir, exist_ok=True)
 
@@ -76,12 +72,11 @@ def write_aligned_colmap_model(args, sim3_path: str):
         "model_transformer",
         "--input_path", args.model_object,
         "--output_path", out_model_dir,
-        "--transform_path", sim3_path,  # compact file
+        "--transform_path", sim3_path,
     ]
-    print("\nRunning COLMAP model_transformer:")
-    print("  " + " ".join(cmd))
+    logger.info("Running COLMAP model_transformer: " + " ".join(cmd))
     subprocess.run(cmd, check=True)
-    print(f"Aligned COLMAP model written to: {out_model_dir}")
+    logger.info(f"Aligned COLMAP model written to: {out_model_dir}")
 
 # ----------------------------------------------------
 # -------- Sim(3) & Pose Estimation Helpers ----------
@@ -247,18 +242,17 @@ def sim3_loss(params: np.ndarray, pos_obj: np.ndarray, rot_obj: np.ndarray,
 
     return np.concatenate([res_pos, res_rot])
 
-def refine_sim3_scipy(pos_obj, rot_obj, pos_scene, rot_scene, s_init, R_init, t_init):
+def refine_sim3_scipy(pos_obj, rot_obj, pos_scene, rot_scene, s_init, R_init, t_init, logger):
     """
     Perform Robust Non-Linear Least Squares Optimization (Huber Loss, TRF method)
     on camera poses.
     """
-    
+
     # Weighting: Rotation error is scaled by the typical scene size
     avg_radius = np.mean(np.linalg.norm(pos_scene - np.mean(pos_scene, axis=0), axis=1))
-    rot_weight = avg_radius * 1.5 
+    rot_weight = avg_radius * 1.5
 
-    print(f"\nRefining Sim(3) with Joint Robust Optimization on Poses...")
-    print(f"  > Hubber Threshold (Cameras): {HUBER_THRESHOLD:.2f}")
+    logger.info(f"Refining Sim(3): Huber threshold={HUBER_THRESHOLD:.2f}")
 
     r_vec_init = R_scipy.from_matrix(R_init).as_rotvec()
     x0 = np.hstack([r_vec_init, t_init, s_init])
@@ -277,7 +271,7 @@ def refine_sim3_scipy(pos_obj, rot_obj, pos_scene, rot_scene, s_init, R_init, t_
         loss='huber',          
         f_scale=HUBER_THRESHOLD, 
         bounds=bounds,
-        verbose=1,
+        verbose=0,
         ftol=1e-5,
         xtol=1e-5
     )
@@ -304,7 +298,6 @@ def compute_point_residuals(
     
     if X_obj_pts.size == 0:
         return np.array([])
-    #import pdb; pdb.set_trace()
     X_obj_transformed = s * (X_obj_pts @ R.T) + t
     residuals = np.linalg.norm(X_obj_transformed - X_scene_pts, axis=1)
 
@@ -350,151 +343,132 @@ def find_common_frames_in_nav_intervals(common_frames: List[str], nav_interals: 
             if start <= frame_idx <= end:
                 filtered_frames.append(frame)
                 break
-    #import pdb; pdb.set_trace()
     return filtered_frames
+
+def select_best_nav_demo(nav_demos, all_common, start_end_frames, use_all_frames, logger):
+    """For each nav demo, compute its interval and count common frames. Returns the interval of the best demo."""
+    # Build nav ranges: nav for demo_i spans [prev_demo[-1], current_demo[-1]]
+    demo_keys = sorted(start_end_frames.keys(), key=lambda k: int(k.split("_")[1]))
+    prev_end = 0
+    nav_ranges = {}
+    for k in demo_keys:
+        end = int(start_end_frames[k][-1])
+        nav_ranges[k] = (prev_end, end)
+        prev_end = end
+
+    best_demo, best_count, best_interval = None, -1, None
+    for demo in nav_demos:
+        if demo not in start_end_frames:
+            logger.warning(f"Demo {demo} not found in start_end_frames JSON, skipping.")
+            continue
+        interval = nav_ranges[demo]
+        count = len(find_common_frames_in_nav_intervals(all_common, [interval]))
+        logger.info(f"Demo {demo}: interval {interval}, common frames = {count}")
+        if count > best_count:
+            best_demo, best_count, best_interval = demo, count, interval
+    logger.info(f"Selected demo: {best_demo} with {best_count} common frames (interval: {best_interval})")
+    return best_interval
+
+
+def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger):
+    """Closed-form Umeyama init followed by Huber-robust non-linear refinement. Returns (s, R, t)."""
+    s_init, R_init, t_init = estimate_sim3_closed_form(pts_obj, pts_scene)
+    logger.info(f"[Step 1] Closed-form sim3: s={s_init:.6f}, R[0]={R_init[0,:3]}")
+    try:
+        s, R, t = refine_sim3_scipy(pts_obj, rot_obj, pts_scene, rot_scene, s_init, R_init, t_init, logger)
+    except ValueError as e:
+        if "`x0` is infeasible" in str(e):
+            logger.error(f"Optimizer rejected initial guess (s={s_init:.2e}). Check initial data quality.")
+            sys.exit(1)
+        raise
+    return s, R, t
+
+
+def log_alignment_metrics(s, R, t, pts_obj, pts_scene, X_obj_pts, X_scene_pts, logger):
+    """Compute and log camera + 3D point residuals. Returns (pts_transformed, pos_err)."""
+    pts_transformed = s * (pts_obj @ R.T) + t
+    pos_err = np.linalg.norm(pts_transformed - pts_scene, axis=1)
+    logger.info("\n=== Final Sim(3) Alignment ===")
+    logger.info(f"Scale: {s:.6f}  |  Translation: {t}")
+    logger.info(f"Mean Camera Center Error: {pos_err.mean():.4f}")
+    logger.info(f"Median Camera Center Error: {np.median(pos_err):.4f}")
+    if X_obj_pts.size > 0:
+        point_residuals = compute_point_residuals(X_obj_pts, X_scene_pts, s, R, t)
+        logger.info(f"\n--- Model Fidelity ({len(point_residuals)} 3D point pairs) ---")
+        logger.info(f"RMS: {np.sqrt(np.mean(point_residuals**2)):.6f}  Mean: {point_residuals.mean():.6f}  Median: {np.median(point_residuals):.6f}")
+    return pts_transformed, pos_err
+
+
+def save_outputs(out_dir, s, R, t, recon_obj, pts_obj, rot_obj, pts_transformed, rot_obj_scene_cw, common, pos_err, args, logger):
+    """Save all outputs: cameras NPZ, point clouds PLY, sim3 matrix, compact sim3, aligned COLMAP model."""
+    # Cameras
+    save_camera_centers_npz(pts_transformed, rot_obj_scene_cw, os.path.join(out_dir, "object_cameras_transformed_sim3_pose_only.npz"), common, pos_err)
+    save_camera_centers_npz(pts_obj, rot_obj, os.path.join(out_dir, "object_cameras_original.npz"), common, np.zeros(len(pts_obj)))
+    logger.info(f"Saved {len(pts_transformed)} transformed + original cameras to {out_dir}")
+
+    # Point clouds
+    xyz = np.array([p.xyz for p in recon_obj.points3D.values()])
+    rgb = np.array([p.color if p.color is not None else [127, 127, 127] for p in recon_obj.points3D.values()])
+    header = ["ply", "format ascii 1.0", f"element vertex {len(xyz)}",
+              "property float x", "property float y", "property float z",
+              "property uchar red", "property uchar green", "property uchar blue", "end_header"]
+
+    def write_ply(path, pts, colors):
+        with open(path, "w") as f:
+            f.write("\n".join(header) + "\n")
+            for p, c in zip(pts, colors):
+                f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f} {c[0]} {c[1]} {c[2]}\n")
+
+    write_ply(os.path.join(out_dir, "object_original.ply"), xyz, rgb)
+    write_ply(os.path.join(out_dir, "object_aligned_sim3_pose_only.ply"), s * (xyz @ R.T) + t, rgb)
+
+    # Sim3 matrix + compact
+    T = np.eye(4)
+    T[:3, :3] = s * R
+    T[:3, 3] = t
+    np.savetxt(os.path.join(out_dir, "sim3_pose_only.txt"), T, header="Sim3 (4x4) Object->Scene")
+    sim3_compact_path = os.path.join(out_dir, "sim3_pose_only_compact.txt")
+    save_sim3_compact(s, R, t, sim3_compact_path)
+    logger.info(f"Saved point clouds and Sim3 to {out_dir}")
+
+    write_aligned_colmap_model(args, sim3_compact_path, logger)
+
 
 def main():
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     logger = setup_logger(args.out_dir)
-    start_end_frame_json = args.start_end_frame_json
-    start_end_frames = json.load(open(start_end_frame_json, "r")) if start_end_frame_json is not None else {}
-    nav_interals = []
-    for key in start_end_frames.keys():
-        if key == args.nav_demo:
-            if not args.use_all_frames:
-                nav_interals.append((start_end_frames[key][2] - 200, start_end_frames[key][2]))
-            else:
-                nav_interals.append((start_end_frames[key][0] - 200, start_end_frames[key][-1]))
-    print("Using navigation intervals:", nav_interals)
+
+    start_end_frames = json.load(open(args.start_end_frame_json)) if args.start_end_frame_json else {}
+
     logger.info("Loading reconstructions...")
     recon_scene = pycolmap.Reconstruction(args.model_scene)
-    recon_obj = pycolmap.Reconstruction(args.model_object) 
+    recon_obj = pycolmap.Reconstruction(args.model_object)
 
-    # 1. Prepare Data: Poses and 3D Points (Points are only for final metrics/saving)
-    pts_scene, rot_scene, names_s = get_camera_poses(recon_scene, args.image_names)
-    pts_obj, rot_obj, names_o = get_camera_poses(recon_obj, args.image_names)
-    
-    #import pdb; pdb.set_trace()
-    
-    # Filter to common set
-    common = sorted(list(set(names_s).intersection(names_o)))
-    print("ALL COMMON FRAMES:", common)
-    common = find_common_frames_in_nav_intervals(common, nav_interals)#[1:]#[:29]
-    #common = [img for img in common if int(img.split(".")[0]) <= args.max_image_index] if args.max_image_index is not None else common
-    logger.info(f"Common frames after filtering: {common}")
+    _, _, names_s = get_camera_poses(recon_scene, [])
+    _, _, names_o = get_camera_poses(recon_obj, [])
+    all_common = sorted(set(names_s).intersection(names_o))
+    logger.info(f"Total common frames across both models: {len(all_common)}")
+
+    nav_interval = select_best_nav_demo(args.nav_demo, all_common, start_end_frames, args.use_all_frames, logger)
+    common = find_common_frames_in_nav_intervals(all_common, [nav_interval])
+    logger.info(f"Common frames after filtering: {len(common)}")
+
     pts_scene, rot_scene, _ = get_camera_poses(recon_scene, common)
     pts_obj, rot_obj, _ = get_camera_poses(recon_obj, common)
-    
-    # Collect 3D points for final quality report and saving
     X_obj_pts, X_scene_pts = collect_point_correspondences_via_2d(recon_obj, recon_scene, common)
 
     if len(pts_scene) < MIN_SAMPLES:
-        logger.error(f"Error: Need at least {MIN_SAMPLES} common camera poses for Sim(3) estimation.")
+        logger.error(f"Need at least {MIN_SAMPLES} common camera poses. Got {len(pts_scene)}.")
         sys.exit(1)
+    logger.info(f"Found {len(pts_scene)} common camera poses and {len(X_obj_pts)} 3D point pairs.")
 
-    logger.info(f"Found {len(pts_scene)} common camera poses and {len(X_obj_pts)} 3D point pairs (used for reporting only).")
+    s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger)
 
-    # # 2. STEP 1: Estimate Scale using median of Camera Poses
-    # s_init = estimate_scale_median_robust(pts_obj, pts_scene)
-    # s_init = 10.0  # TEMP FIX FOR TESTING
-    # print(f"\n[Step 1] Initial Scale estimated via Robust MEDIAN on Camera Poses: s_init={s_init:.6f}")
+    pts_transformed, pos_err = log_alignment_metrics(s, R, t, pts_obj, pts_scene, X_obj_pts, X_scene_pts, logger)
+    rot_obj_scene_cw = np.einsum("nij,jk->nik", rot_obj, R.T)
 
-    # # 3. STEP 2: Estimate Sim(3) (R, t) using closed-form Umeyama on the scaled Poses
-    # # Apply the scale to the source poses, then solve for R and t.
-    # pts_obj_scaled = pts_obj * s_init
-    s_closed, R_init, t_init = estimate_sim3_closed_form(pts_obj, pts_scene)
-
-    
-    # We use the median scale (s_init) and the R, t from the closed-form Umeyama
-    logger.info(f"[Step 2] Closed-form R, t estimated from scaled poses. R_init: {R_init[0,:3]}...")
-
-    # 4. STEP 3: Tight Refinement (on Camera Poses) - Sim(3) with all 7 DoF
-    try:
-        #import pdb; pdb.set_trace()
-        s_final, R_final, t_final = refine_sim3_scipy(
-            pts_obj, rot_obj, pts_scene, rot_scene, s_closed, R_init, t_init
-        )
-    except ValueError as e:
-        if "`x0` is infeasible" in str(e):
-             print(f"\n[CRITICAL ERROR] Optimizer rejected initial guess (s={s_init:.2e}). Check initial data quality.")
-             sys.exit(1) # Fail if the stable initialization is still rejected
-        else:
-            raise e
-
-    # 5. Apply Final Transform & Compute Residuals
-    pts_transformed = s_final * (pts_obj @ R_final.T) + t_final
-    pos_err = np.linalg.norm(pts_transformed - pts_scene, axis=1) # The camera center residuals
-    rot_obj_scene_cw = np.einsum("nij,jk->nik", rot_obj, R_final.T)
-
-    
-    logger.info("\n=== Final Sim(3) Alignment ===")
-    logger.info(f"Scale: {s_final:.6f}")
-    logger.info(f"Translation: {t_final}")
-    logger.info(f"Mean Camera Center Error: {pos_err.mean():.4f}")
-    logger.info(f"Median Camera Center Error: {np.median(pos_err):.4f}")
-
-    # 6. Save Transformed Camera Centers and Residuals
-    out_cams_npz = os.path.join(args.out_dir, "object_cameras_transformed_sim3_pose_only.npz")
-    save_camera_centers_npz(pts_transformed, rot_obj_scene_cw, out_cams_npz, common, pos_err)
-    logger.info(f"\nSaved {len(pts_transformed)} transformed object cameras to {out_cams_npz}")
-
-    # 7. Compute 3D Point Residuals (Model Fidelity Measure)
-    if X_obj_pts.size > 0:
-        logger.info("\n--- Model Fidelity (3D Point Residuals) ---")
-        point_residuals = compute_point_residuals(
-            X_obj_pts, X_scene_pts, s_final, R_final, t_final
-        )
-        
-        N = len(point_residuals)
-        logger.info(f"Found {N} corresponding 3D point pairs for reporting.")
-        logger.info(f"RMS 3D Point Residual: {np.sqrt(np.mean(point_residuals**2)):.6f}")
-        logger.info(f"Mean 3D Point Residual: {point_residuals.mean():.6f}")
-        logger.info(f"Median 3D Point Residual: {np.median(point_residuals):.6f}")
-    
-    # 8. Transform and Save Point Cloud
-    logger.info("\nTransforming and saving point cloud...")
-    xyz = np.array([p.xyz for p in recon_obj.points3D.values()])
-    rgb = np.array([p.color if p.color is not None else [127,127,127] for p in recon_obj.points3D.values()])
-    
-    xyz_new = s_final * (xyz @ R_final.T) + t_final
-    
-    out_ply = os.path.join(args.out_dir, "object_aligned_sim3_pose_only.ply")
-    header = [
-        "ply", "format ascii 1.0", f"element vertex {len(xyz)}",
-        "property float x", "property float y", "property float z",
-        "property uchar red", "property uchar green", "property uchar blue",
-        "end_header"
-    ]
-
-    # save origginal object points as well and original cameras
-    out_ply_orig = os.path.join(args.out_dir, "object_original.ply")
-    with open(out_ply_orig, "w") as f:
-        f.write("\n".join(header) + "\n")
-        for p, c in zip(xyz, rgb):
-            f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f} {c[0]} {c[1]} {c[2]}\n")
-    
-    out_cams_npz_orig = os.path.join(args.out_dir, "object_cameras_original.npz")
-    save_camera_centers_npz(pts_obj, rot_obj, out_cams_npz_orig, common, np.zeros(len(pts_obj)))
-    logger.info(f"Saved original object point cloud and cameras to {args.out_dir}")
-
-    with open(out_ply, "w") as f:
-        f.write("\n".join(header) + "\n")
-        for p, c in zip(xyz_new, rgb):
-            f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f} {c[0]} {c[1]} {c[2]}\n")
-            
-    T = np.eye(4)
-    T[:3, :3] = s_final * R_final
-    T[:3, 3] = t_final
-    np.savetxt(os.path.join(args.out_dir, "sim3_pose_only.txt"), T, header="Sim3 (4x4) Object->Scene")
-    logger.info(f"Saved point cloud and Sim3 matrix to {args.out_dir}")
-
-
-    # 🔑 New: compact format for model_transformer
-    sim3_compact_path = os.path.join(args.out_dir, "sim3_pose_only_compact.txt")
-    save_sim3_compact(s_final, R_final, t_final, sim3_compact_path)
-    logger.info(f"Saved Sim3 (matrix + compact) to {args.out_dir}")
-    write_aligned_colmap_model(args, sim3_compact_path)
+    save_outputs(args.out_dir, s, R, t, recon_obj, pts_obj, rot_obj, pts_transformed, rot_obj_scene_cw, common, pos_err, args, logger)
 
 
 if __name__ == "__main__":

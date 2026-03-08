@@ -1,13 +1,16 @@
 
 import argparse
 import json
-import random 
-random.seed(42)
 import os
 import shutil
 from natsort import natsorted
 import numpy as np
 import cv2
+
+
+# ---------------------------------------------------------------------------
+# Image / mask utilities
+# ---------------------------------------------------------------------------
 
 def apply_center_crop(img):
     """Center-crop image to square (min(H,W) x min(H,W))."""
@@ -17,321 +20,433 @@ def apply_center_crop(img):
     y_offset = (h - crop_size) // 2
     return img[y_offset:y_offset+crop_size, x_offset:x_offset+crop_size]
 
+
 def pixelwise_rgb_error(img_a, img_b, roi_bbox=None):
     if roi_bbox is not None:
         x, y, w, h = roi_bbox
         img_a, img_b = img_a[y:y+h, x:x+w], img_b[y:y+h, x:x+w]
-
     A = img_a.astype(np.float32)
     B = img_b.astype(np.float32)
-
-    # valid pixels = not pure white
     valid = ~np.all(A == 255, axis=2)
-    #import pdb; pdb.set_trace()
     if not np.any(valid):
-        return 0.0  # or np.nan
-
-    # L2 RGB distance, normalized to [0,1]
+        return 0.0
     diff = np.linalg.norm(A[valid] - B[valid], axis=1)
     return float(np.mean(diff) / (255.0 * np.sqrt(3)))
+
 
 def get_mask_size(mask):
     """Return the normalized foreground area (0-1) for a binary mask."""
     if mask is None:
         raise ValueError("Mask is None; expected a valid numpy array.")
-
     total_pixels = mask.size
     if total_pixels == 0:
         raise ValueError("Mask contains no pixels; cannot normalize size.")
+    return int((mask != 0).sum()) / total_pixels
 
-    foreground_pixels = int((mask != 0).sum())
-    return foreground_pixels / total_pixels
 
 def calculate_iou(bbox1, bbox2):
-    """Calculate Intersection over Union (IoU) of two bounding boxes."""
+    """Calculate IoU of two bounding boxes (x, y, w, h)."""
     x1, y1, w1, h1 = bbox1
     x2, y2, w2, h2 = bbox2
+    xi1, yi1 = max(x1, x2), max(y1, y2)
+    xi2, yi2 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
+    inter_area = max(0, xi2 - xi1) * max(0, yi2 - yi1)
+    union_area = w1 * h1 + w2 * h2 - inter_area
+    return inter_area / float(union_area) if union_area > 0 else 0.0
 
-    xi1 = max(x1, x2)
-    yi1 = max(y1, y2)
-    xi2 = min(x1 + w1, x2 + w2)
-    yi2 = min(y1 + h1, y2 + h2)
 
-    inter_width = max(0, xi2 - xi1)
-    inter_height = max(0, yi2 - yi1)
-    inter_area = inter_width * inter_height
+def _mask_bbox(mask):
+    """Return (x, y, w, h) bounding box over all foreground pixels, or None."""
+    ys, xs = np.where(mask != 0)
+    if xs.size == 0:
+        return None
+    return (int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
 
-    box1_area = w1 * h1
-    box2_area = w2 * h2
 
-    iou = inter_area / float(box1_area + box2_area - inter_area) if (box1_area + box2_area - inter_area) > 0 else 0.0
-    return iou
-def remove_stationary_frames_contours(mask_dir, size_threshold=0.95, return_bboxes=False):
-    """Filter masks which did not change from previous frame based on bbox IoU.
-       Uses cv2.findContours to get the bbox of the largest connected component.
+def _resolve_rgb_path(masks_rgb_dir, name):
+    """Return the RGB image path for a given mask filename, or None if not found."""
+    for stem in (name, name.replace(".png", ".jpg")):
+        p = os.path.join(masks_rgb_dir, stem)
+        if os.path.exists(p):
+            return p
+    # fallback: 4-digit zero-padded name
+    index = str(int(name.split(".")[0])).zfill(4) + ".png"
+    p = os.path.join(masks_rgb_dir, index)
+    return p if os.path.exists(p) else None
+
+
+# ---------------------------------------------------------------------------
+# Interval utilities
+# ---------------------------------------------------------------------------
+
+def is_frame_in_intervals(name, intervals):
+    idx = int(name.split(".")[0])
+    return any(start <= idx <= end for start, end in intervals)
+
+
+def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path):
+    """Return (nav_intervals, man_intervals) as lists of (start, end) tuples.
+
+    nav_intervals: full frame range for each demo listed in nav_demos
+    man_intervals: manipulation phase (man_start, man_end) for every man demo in metadata
     """
-    candidates = [f for f in natsorted(os.listdir(mask_dir))
-                  if f.lower().endswith((".png", ".jpg", ".jpeg"))]
+    metadata = json.load(open(metadata_json_path))
+    start_end = json.load(open(start_end_json_path))
 
-    valid_names = []
-    valid_bboxes = []
-    prev_bbox = None
+    demo_keys = sorted(start_end.keys(), key=lambda k: int(k.split("_")[1]))
+    prev_end = 0
+    nav_ranges = {}
+    for k in demo_keys:
+        end = int(start_end[k][-1])
+        nav_ranges[k] = (prev_end, end)
+        prev_end = end
 
+    nav_intervals = [nav_ranges[d] for d in nav_demos if d in nav_ranges]
+    man_intervals = [(int(start_end[d][0]), int(start_end[d][1]))
+                     for d in metadata['man'] if d in start_end]
+    return nav_intervals, man_intervals
+
+
+# ---------------------------------------------------------------------------
+# Frame collection helpers
+# ---------------------------------------------------------------------------
+
+def _collect_nav_frames(candidates, mask_dir, masks_rgb_dir, center_crop):
+    """Return (names, bboxes) for all valid nav frames — no stationary filtering."""
+    names, bboxes = [], []
     for name in candidates:
-        mask_path = os.path.join(mask_dir, name)
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
         if mask is None:
             continue
-
-        # --- NEW: contour-based bounding box ---
-        thresh = (mask > 0).astype(np.uint8)
-        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        if len(cnts) == 0:
-            continue  # no foreground
-
-        # pick the largest contour by area
-        c = max(cnts, key=cv2.contourArea)
-        x, y, w, h = cv2.boundingRect(c)
-        curr_bbox = (x, y, w, h)
-        # --------------------------------------
-
-        if prev_bbox is not None:
-            iou = calculate_iou(prev_bbox, curr_bbox)
-            if iou < size_threshold:
-                valid_names.append(name)
-                valid_bboxes.append(curr_bbox)
-        else:
-            valid_names.append(name)
-            valid_bboxes.append(curr_bbox)
-
-        prev_bbox = curr_bbox
-
-    return (valid_names, valid_bboxes) if return_bboxes else valid_names
+        if center_crop:
+            mask = apply_center_crop(mask)
+        bbox = _mask_bbox(mask)
+        if bbox is None:
+            continue
+        names.append(name)
+        bboxes.append(bbox)
+    return names, bboxes
 
 
-def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60, return_bboxes=False, center_crop=False):
-    """Filter masks which did not change from previous frame based on bbox IoU.
-       If return_bboxes=True → also return bbox per valid frame.
+def _apply_median_size_filter(candidates, mask_dir, center_crop=False):
+    """Keep frames whose mask bbox h > median_h AND w > median_w across all candidates."""
+    named_bboxes = []
+    for name in candidates:
+        mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
+        if mask is None:
+            continue
+        if center_crop:
+            mask = apply_center_crop(mask)
+        bbox = _mask_bbox(mask)
+        if bbox is not None:
+            named_bboxes.append((name, bbox))
+    if not named_bboxes:
+        return [], []
+    heights = [b[3] for _, b in named_bboxes]
+    widths  = [b[2] for _, b in named_bboxes]
+    med_h = float(np.median(heights))
+    med_w = float(np.median(widths))
+    print(f"[filter_frames] Median bbox: h={med_h:.1f}, w={med_w:.1f} over {len(named_bboxes)} registered frames")
+    kept = [(n, b) for n, b in named_bboxes if b[3] > med_h and b[2] > med_w]
+    return [n for n, b in kept], [b for n, b in kept]
+
+
+def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demos, nav_intervals, center_crop=False):
+    """Select nav frames using scene COLMAP registration + mask-size threshold.
+
+    Single demo: intersect nav_cands with registered scene images, then keep
+    frames whose bbox h > median_h AND w > median_w.
+
+    Multiple demos: among demos with >50 registered frames, pick the one with
+    the highest median bbox area (h*w), then apply single-demo filtering.
+
+    All bbox computations are done on the (optionally center-cropped) mask.
     """
-    candidates = [f for f in natsorted(os.listdir(mask_dir)) if f.lower().endswith((".png", ".jpg", ".jpeg"))]
-    #import pdb; pdb.set_trace()
-    valid_names = []
-    valid_bboxes = []
-    #import pdb; pdb.set_trace()
+    import pycolmap
+    recon = pycolmap.Reconstruction(colmap_model_path)
+    scene_names = {img.name for img in recon.images.values()}
+    print(f"[filter_frames] Scene COLMAP has {len(scene_names)} registered images.")
 
+    demos_with_intervals = list(zip(nav_demos, nav_intervals))
+
+    if len(demos_with_intervals) == 1:
+        _, interval = demos_with_intervals[0]
+        demo_cands = [f for f in nav_cands if is_frame_in_intervals(f, [interval])]
+        registered = [f for f in demo_cands if f in scene_names]
+        print(f"[filter_frames] Single nav demo: {len(registered)}/{len(demo_cands)} frames registered in scene.")
+        return _apply_median_size_filter(registered, mask_dir, center_crop=center_crop)
+
+    # Multiple demos: select best by registration count (>50) and median bbox area
+    best_registered, best_area = None, -1.0
+    for demo_name, interval in demos_with_intervals:
+        demo_cands = [f for f in nav_cands if is_frame_in_intervals(f, [interval])]
+        registered = [f for f in demo_cands if f in scene_names]
+        if len(registered) <= 50:
+            print(f"[filter_frames]   {demo_name}: {len(registered)} registered frames — skipped (<= 50)")
+            continue
+        bboxes = []
+        for f in registered:
+            mask = cv2.imread(os.path.join(mask_dir, f), cv2.IMREAD_GRAYSCALE)
+            if mask is not None and center_crop:
+                mask = apply_center_crop(mask)
+            bboxes.append(_mask_bbox(mask) if mask is not None else None)
+        areas = [b[2] * b[3] for b in bboxes if b is not None]
+        if not areas:
+            continue
+        median_area = float(np.median(areas))
+        print(f"[filter_frames]   {demo_name}: {len(registered)} registered, median area={median_area:.0f}")
+        if median_area > best_area:
+            best_area, best_registered = median_area, registered
+
+    if best_registered is None:
+        print("[filter_frames] Warning: no nav demo had >50 registered frames; keeping all valid nav frames.")
+        return _collect_nav_frames(nav_cands, mask_dir, None, False)
+
+    print(f"[filter_frames] Best nav demo: {len(best_registered)} registered frames, median area={best_area:.0f}")
+    return _apply_median_size_filter(best_registered, mask_dir, center_crop=center_crop)
+
+
+def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop):
+    """Apply IoU/bbox/pixel stationary-frame filtering to candidates.
+
+    Returns (names, bboxes) of kept frames.
+    """
+    names, bboxes = [], []
     prev_bbox = None
     prev_rgb = None
     prev_index = -1
+
+    total = len(candidates)
     for i, name in enumerate(candidates):
+        if i % 100 == 0:
+            print(f"[filter_frames] Processing frame {i}/{total} ({100*i//total if total else 0}%)...")
 
-     
-        mask_path = os.path.join(mask_dir, name)
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-
-        rgb_path = os.path.join(masks_rgb_dir, name)
-        if not os.path.exists(rgb_path):
-            rgb_path = rgb_path.replace(".png", ".jpg")
-            if not os.path.exists(rgb_path):
-                index = name.split(".")[0]
-                index = str(int(index)).zfill(4) + ".png"
-                rgb_path = os.path.join(masks_rgb_dir, index)
+        mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
+        rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
+        if mask is None or rgb_path is None:
+            continue
         rgb = cv2.imread(rgb_path)
-        if mask is None or rgb is None:
+        if rgb is None:
             continue
 
         if center_crop:
             mask = apply_center_crop(mask)
             rgb = apply_center_crop(rgb)
 
-        # --- NEW: get bounding box over *all* foreground pixels ---
-        ys, xs = np.where(mask != 0)
-        if xs.size == 0 or ys.size == 0:
-            # no foreground at all
+        bbox = _mask_bbox(mask)
+        if bbox is None:
             continue
+        x, y, w, h = bbox
 
-        x_min, x_max = int(xs.min()), int(xs.max())
-        y_min, y_max = int(ys.min()), int(ys.max())
-        w = x_max - x_min + 1
-        h = y_max - y_min + 1
-        curr_bbox = (x_min, y_min, w, h)
-        #print("frame:", name)
-        #print("bbox width, height:", w, h)
-       # import pdb; pdb.set_trace()
-        # if w < 50 or h < 30: # w< 50 or h < 90
-        #     continue
-        if w < 50 and h < 40: #w < 70 and h < 90
+        # Size gates
+        if w < 200 and h < 250:
             continue
-        #count pixels in mask
-        foreground_pixels = int((mask != 0).sum())
-        #print("foreground pixels:", foreground_pixels)
-        if foreground_pixels < 500: #revisit for smaller objects
+        if w < 100 or h < 150:
             continue
-        # ---------------------------------------------------------
-        
+        if int((mask != 0).sum()) < 10000:
+            continue
 
         if prev_bbox is not None:
-            iou = calculate_iou(prev_bbox, curr_bbox)
+            iou = calculate_iou(prev_bbox, bbox)
             if iou < size_threshold or i - prev_index >= maximum_gap:
-                valid_names.append(name)
-                valid_bboxes.append(curr_bbox)
-                prev_index = i
-                prev_bbox = curr_bbox
-                prev_rgb = rgb
-
-            if iou >= 0.9 and prev_rgb is not None:
-                # check pixel-wise RGB difference as well
-                rgb_error = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=curr_bbox)
-                #print("rgb error:", rgb_error)
-                if rgb_error > 0.12:
-                    print("Keeping due to RGB change:", name)
-                    valid_names.append(name)
-                    valid_bboxes.append(curr_bbox)
-                    prev_index = i
-                    prev_bbox = curr_bbox
-                    prev_rgb = rgb
-
+                names.append(name)
+                bboxes.append(bbox)
+                prev_index, prev_bbox, prev_rgb = i, bbox, rgb
+            elif iou >= 0.9 and prev_rgb is not None:
+                if pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox) > 0.16:
+                    print(f"[filter_frames] Keeping due to RGB change: {name}")
+                    names.append(name)
+                    bboxes.append(bbox)
+                    prev_index, prev_bbox, prev_rgb = i, bbox, rgb
         else:
-            valid_names.append(name)
-            valid_bboxes.append(curr_bbox)
-            prev_index = i
-            prev_bbox = curr_bbox
+            names.append(name)
+            bboxes.append(bbox)
+            prev_index, prev_bbox, prev_rgb = i, bbox, rgb
 
-        
-    if return_bboxes:
-        return valid_names, valid_bboxes
-    return valid_names
+    return names, bboxes
+
+# ---------------------------------------------------------------------------
+# Main filtering entry point
+# ---------------------------------------------------------------------------
+
+def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60,
+                              return_bboxes=False, center_crop=False,
+                              nav_intervals=None, man_intervals=None,
+                              nav_demos=None, scene_colmap_model=None):
+    """Filter frames for object reconstruction.
+
+    When nav_intervals/man_intervals are provided (metadata path):
+      - nav frames: COLMAP-based selection if scene_colmap_model is set,
+                    otherwise all valid nav frames kept
+      - man frames: IoU/bbox/pixel filtering applied
+    Otherwise: IoU/bbox/pixel filtering applied to all candidates.
+    """
+    all_candidates = [f for f in natsorted(os.listdir(mask_dir))
+                      if f.lower().endswith((".png", ".jpg", ".jpeg"))]
+
+    if nav_intervals is not None or man_intervals is not None:
+        nav_cands = [f for f in all_candidates
+                     if nav_intervals and is_frame_in_intervals(f, nav_intervals)]
+        man_cands = [f for f in all_candidates
+                     if man_intervals and is_frame_in_intervals(f, man_intervals)]
+
+        print(f"[filter_frames] Nav candidates: {len(nav_cands)}, Man candidates: {len(man_cands)}")
+
+        if scene_colmap_model is not None and nav_demos is not None and nav_intervals is not None:
+            nav_names, nav_bboxes = _filter_nav_frames_by_scene(
+                nav_cands, mask_dir, scene_colmap_model, nav_demos, nav_intervals, center_crop=center_crop)
+        else:
+            nav_names, nav_bboxes = _collect_nav_frames(nav_cands, mask_dir, masks_rgb_dir, center_crop)
+        man_names, man_bboxes = _filter_man_frames(man_cands, mask_dir, masks_rgb_dir,
+                                                    size_threshold, maximum_gap, center_crop)
+
+        print(f"[filter_frames] Nav kept: {len(nav_names)}, Man kept after filtering: {len(man_names)}")
+
+        # Merge and sort by frame index
+        combined = sorted(zip(nav_names + man_names, nav_bboxes + man_bboxes),
+                          key=lambda x: int(x[0].split(".")[0]))
+        names = [x[0] for x in combined]
+        filtered_bboxes = [x[1] for x in combined]
+    else:
+        names, filtered_bboxes = _filter_man_frames(
+            all_candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop
+        )
+
+    return (names, filtered_bboxes) if return_bboxes else names
 
 
 def filter_masks_by_size(mask_dir, top_percent=10.0):
     """Return mask filenames whose normalized size exceeds the top percentile."""
     if not 0 < top_percent < 100:
         raise ValueError("top_percent must be between 0 and 100.")
-
-    candidates = [f for f in natsorted(os.listdir(mask_dir)) if f.lower().endswith((".png", ".jpg", ".jpeg"))]
+    candidates = [f for f in natsorted(os.listdir(mask_dir))
+                  if f.lower().endswith((".png", ".jpg", ".jpeg"))]
     if not candidates:
         raise RuntimeError(f"No mask images found in {mask_dir}.")
-
-    mask_sizes = []
-    valid_names = []
+    mask_sizes, valid_names = [], []
     for name in candidates:
-        mask_path = os.path.join(mask_dir, name)
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
         if mask is None:
             continue
         mask_sizes.append(get_mask_size(mask))
         valid_names.append(name)
-
     if not mask_sizes:
         raise RuntimeError("No valid masks to process; all reads failed.")
-
     mask_sizes = np.array(mask_sizes, dtype=np.float32)
     threshold = float(np.percentile(mask_sizes, 100 - top_percent))
+    return [n for n, s in zip(valid_names, mask_sizes) if s > threshold]
 
-    return [name for name, size in zip(valid_names, mask_sizes) if size > threshold]
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Filter masks based on movement or size.")
     parser.add_argument("--input-dir", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--start_stop_json", required=False, default=None,
-                        help="Optional JSON file with start/stop frame indices for filtering.")
-    parser.add_argument("--save-bboxes", action="store_true",
-                        help="If set, save images with bounding boxes drawn.")
-    parser.add_argument("--iou-threshold", type=float, default=0.8,
-                        help="IoU threshold for filtering stationary frames.")
-    parser.add_argument("--drop_last_k", type=int, default=0,
-                        help="Optionally drop the last k frames after filtering.")
-    parser.add_argument("--object-index", type=int, default=None,
-                        help="Index of the object to filter.")
-    parser.add_argument("--maximum-gap", type=int, default=20,
-                        help="Maximum gap between frames to consider for filtering.")
-    parser.add_argument("--center-crop", action="store_true", default=False,
-                        help="Center-crop images to square before computing IoU/bbox thresholds.")
+    parser.add_argument("--object-index", type=int, default=None)
+    parser.add_argument("--iou-threshold", type=float, default=0.8)
+    parser.add_argument("--maximum-gap", type=int, default=20)
+    parser.add_argument("--drop_last_k", type=int, default=0)
+    parser.add_argument("--center-crop", action="store_true", default=False)
+    parser.add_argument("--save-bboxes", action="store_true")
+    parser.add_argument("--nav_demos", nargs="+", default=None,
+                        help="Nav demo names to include. Required when --metadata_json is set.")
+    parser.add_argument("--metadata_json", type=str, default=None,
+                        help="Path to metadata.json with nav/man demo lists.")
+    parser.add_argument("--start_end_json", type=str, default=None,
+                        help="Path to global_start_end_frames.json.")
+    parser.add_argument("--scene_colmap_model", type=str, default=None,
+                        help="Path to scene COLMAP sparse model. When set with --nav_demos, "
+                             "nav frames are selected by scene registration + mask-size threshold.")
     return parser.parse_args()
 
-def is_in_last_k(frame_name, start_stop, k):
-
-    frame_indx = int(frame_name.split(".")[0])
-    for demo_name, (start, stop, _, _) in start_stop.items():
-        if start <= frame_indx <= stop:
-            if frame_indx >= stop - k + 1:
-                return True
-    return False
 
 def main():
     args = parse_args()
 
     root_dir = args.input_dir
-    out_dir = args.output_dir 
+    out_dir = args.output_dir
     if args.object_index is not None:
-        mask_dir = os.path.join(root_dir, "masks_{}".format(args.object_index))
-        masks_rgb_dir = os.path.join(root_dir, "masked_rgb_{}".format(args.object_index))
+        mask_dir = os.path.join(root_dir, f"masks_{args.object_index}")
+        masks_rgb_dir = os.path.join(root_dir, f"masked_rgb_{args.object_index}")
     else:
         mask_dir = os.path.join(root_dir, "masks")
         masks_rgb_dir = os.path.join(root_dir, "masked_rgb")
 
-    # Get filtered masks + bboxes
-   # import pdb; pdb.set_trace()
+    print(f"[filter_frames] input_dir:     {root_dir}")
+    print(f"[filter_frames] mask_dir:      {mask_dir}")
+    print(f"[filter_frames] masks_rgb_dir: {masks_rgb_dir}")
+    print(f"[filter_frames] output_dir:    {out_dir}")
+    print(f"[filter_frames] iou_threshold: {args.iou_threshold}  "
+          f"maximum_gap: {args.maximum_gap}  center_crop: {args.center_crop}")
+
+    total_candidates = len([f for f in os.listdir(mask_dir)
+                            if f.lower().endswith((".png", ".jpg", ".jpeg"))])
+    print(f"[filter_frames] Total candidate frames: {total_candidates}")
+
+    nav_intervals, man_intervals = None, None
+    if args.nav_demos and args.metadata_json and args.start_end_json:
+        nav_intervals, man_intervals = build_nav_man_intervals(
+            args.nav_demos, args.metadata_json, args.start_end_json
+        )
+        print(f"[filter_frames] Nav intervals: {len(nav_intervals)}, "
+              f"Man intervals: {len(man_intervals)}")
+
+    if args.scene_colmap_model:
+        print(f"[filter_frames] scene_colmap_model: {args.scene_colmap_model}")
+
+    print(f"[filter_frames] Starting frame filtering...")
     filtered_masks, filtered_bboxes = remove_stationary_frames(
-        mask_dir, masks_rgb_dir, size_threshold=args.iou_threshold, return_bboxes=True, maximum_gap=args.maximum_gap,
+        mask_dir, masks_rgb_dir,
+        size_threshold=args.iou_threshold,
+        maximum_gap=args.maximum_gap,
+        return_bboxes=True,
         center_crop=args.center_crop,
+        nav_intervals=nav_intervals,
+        man_intervals=man_intervals,
+        nav_demos=args.nav_demos,
+        scene_colmap_model=args.scene_colmap_model,
     )
-    dropped_frames = []
-    filtered_masks_new = []
-    if args.start_stop_json is not None and args.drop_last_k > 0:
-        start_stop = json.load(open(args.start_stop_json, "r"))
-        for i, filtered_mask in enumerate(filtered_masks):
-                #import pdb; pdb.set_trace()
-            if is_in_last_k(filtered_mask, start_stop, args.drop_last_k):
-                dropped_frames.append(filtered_mask)
-            else:
-                filtered_masks_new.append(filtered_mask)
-        filtered_masks = filtered_masks_new
-    #import pdb; pdb.set_trace()
-    images_per_batch = [-1]
-    print("Total filtered frames:", len(filtered_masks))
+    print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 
-    for images_in_batch in images_per_batch:
+    if args.drop_last_k > 0:
+        batch_out = f"{out_dir}_no_last_{args.drop_last_k}"
+    else:
+        batch_out = out_dir
 
-        images = filtered_masks
-        bboxes = filtered_bboxes
-        if images_in_batch > 0:
-            images = images[:images_in_batch]
-            bboxes = bboxes[:images_in_batch]
+    os.makedirs(f"{batch_out}/images", exist_ok=True)
+    os.makedirs(f"{batch_out}/images_cropped", exist_ok=True)
+    if args.save_bboxes:
+        os.makedirs(f"{batch_out}/bboxes", exist_ok=True)
 
-            batch_out = f"{out_dir}_{images_in_batch}"
-        else:
-            if args.drop_last_k > 0:
-                batch_out = f"{out_dir}_no_last_{args.drop_last_k}"
-            else:
-                batch_out = f"{out_dir}"
-        os.makedirs(f"{batch_out}/images", exist_ok=True)
+    print(f"[filter_frames] Copying {len(filtered_masks)} images to {batch_out}/images ...")
+    for i, img_name in enumerate(filtered_masks):
+        if i % 200 == 0:
+            print(f"[filter_frames]   Copying {i}/{len(filtered_masks)}...")
+
+        index = str(int(img_name.split(".")[0])).zfill(6) + ".png"
+        src_path = os.path.join(masks_rgb_dir, index)
+        if not os.path.exists(src_path):
+            index = str(int(index[:-4])).zfill(4) + ".png"
+            src_path = os.path.join(masks_rgb_dir, index)
+
+        shutil.copy(src_path, os.path.join(f"{batch_out}/images", img_name))
+
+        rgb = cv2.imread(src_path)
+        if rgb is not None:
+            cv2.imwrite(os.path.join(f"{batch_out}/images_cropped", img_name),
+                        apply_center_crop(rgb))
 
         if args.save_bboxes:
-            os.makedirs(f"{batch_out}/bboxes", exist_ok=True)
+            mask_img = cv2.imread(os.path.join(mask_dir, img_name))
+            x, y, w, h = filtered_bboxes[i]
+            boxed = mask_img.copy()
+            cv2.rectangle(boxed, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            cv2.imwrite(os.path.join(f"{batch_out}/bboxes", img_name), boxed)
 
-        for i, img_name in enumerate(images):
-            index = img_name.split(".")[0]
-            index = str(int(index)).zfill(6) + ".png"
-            if os.path.exists(os.path.join(masks_rgb_dir, index)) is False:
-                index = str(int(index[:-4])).zfill(4) + ".png"
-            shutil.copy(
-                os.path.join(masks_rgb_dir, index),
-                os.path.join(f"{batch_out}/images", img_name)
-            )
-
-            if args.save_bboxes:
-                # Draw rectangle on mask image
-                mask_path = os.path.join(mask_dir, img_name)
-                mask_img = cv2.imread(mask_path)
-                x, y, w, h = bboxes[i]
-
-                boxed = mask_img.copy()
-                cv2.rectangle(boxed, (x, y), (x + w, y + h), (0, 255, 0), 2)
-
-                cv2.imwrite(os.path.join(f"{batch_out}/bboxes", img_name), boxed)
+    print(f"[filter_frames] Done. Output written to {batch_out}")
 
 
 if __name__ == "__main__":

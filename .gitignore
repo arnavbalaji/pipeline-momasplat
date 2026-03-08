@@ -1,0 +1,10 @@
+*.png
+*.jpg
+*.npy
+*.mp4
+*.yaml
+*.bin
+*.json
+*.pyc
+*.sh
+*.html

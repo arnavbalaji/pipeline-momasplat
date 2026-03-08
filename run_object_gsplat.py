@@ -5,6 +5,7 @@ import shutil
 import argparse
 import sys
 import torch
+import wandb
 
 def deep_merge(base, override):
     """Recursively merge override dict into base dict. Override wins on conflicts."""
@@ -31,10 +32,11 @@ def load_config(config_path):
     return cfg
 
 
-def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0"):
+def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env=None):
     """
     Executes command with specific CUDA devices and directory.
     If log_file is provided, output is written to that file instead of the console.
+    extra_env: optional dict of environment variables to prepend to the command.
     """
 
     print("Number of GPUs:", torch.cuda.device_count())
@@ -44,10 +46,12 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0"):
 
     print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
 
+    CONDA = "/data/sateesh/miniconda3/bin/conda"
+    env_prefix = (" ".join(f"{k}={v}" for k, v in extra_env.items()) + " ") if extra_env else ""
     if cuda_visible == "-1":
-        full_cmd = f"conda run --no-capture-output -n {env_name} {cmd}"
+        full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 {CONDA} run --no-capture-output -n {env_name} {cmd}"
     else:
-        full_cmd = f"CUDA_VISIBLE_DEVICES={cuda_visible} conda run --no-capture-output -n {env_name} {cmd}"
+        full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES={cuda_visible} {CONDA} run --no-capture-output -n {env_name} {cmd}"
     
     print(f"\n>>> Executing in [{env_name}] @ {work_dir}")
     print(f"Command: {cmd}")
@@ -58,11 +62,19 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0"):
         os.makedirs(os.path.dirname(log_file), exist_ok=True)
         
         try:
-            with open(log_file, "w") as f:
-                # stderr=subprocess.STDOUT merges errors into the same file as standard output
-                subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir, stdout=f, stderr=subprocess.STDOUT)
+            with open(log_file, "w", buffering=1) as f:
+                proc = subprocess.Popen(
+                    full_cmd, shell=True, cwd=work_dir,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1
+                )
+                for line in proc.stdout:
+                    f.write(line)
+                    f.flush()
+                proc.wait()
+                if proc.returncode != 0:
+                    raise subprocess.CalledProcessError(proc.returncode, full_cmd)
         except subprocess.CalledProcessError as e:
-            # If it fails, print a message pointing to the log file
             print(f"Command failed! Check log file for details: {log_file}")
             sys.exit(1)
     else:
@@ -116,10 +128,11 @@ def main():
         scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "0")
     validate_directories(root, p, m.get('global_json', None), scene_colmap_dir, skip_string)
     # Resolve Absolute Paths
+    frames_base = os.path.join(root, p['il_frames_subdir']) if 'il_frames_subdir' in p else root
     if m.get('single_demo', False):
-        obj_images_dir = os.path.join(root, f"demo_1")
+        obj_images_dir = os.path.join(frames_base, f"demo_1")
     else:
-        obj_images_dir = os.path.join(root, f"merged_demos_{m['object_index']}")
+        obj_images_dir = os.path.join(frames_base, f"merged_demos_{m['object_index']}")
     
     # 1. Setup Log Directory
     # We will save logs inside the root/logs or the object specific folder to keep it clean
@@ -128,16 +141,22 @@ def main():
     log_dir = os.path.join(obj_model_root_base, "pipeline_logs")
     os.makedirs(log_dir, exist_ok=True)
 
-    # --- Task: Filter ---
+    # --- Task: Filter ---bh
     #import pdb; pdb.set_trace()
     filter_cmd = (
         f"python3 filter_frames.py "
         f"--input-dir {obj_images_dir} "
         f"--output-dir {obj_model_root_base} --object-index {m['object_index']} "
         f"--iou-threshold {m['iou_threshold']} "
+        f"--scene_colmap_model {scene_colmap_dir} "
     )
     if m.get('center_crop', False):
         filter_cmd += " --center-crop"
+    if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
+        nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
+        filter_cmd += f" --nav_demos {nav_demos_str}"
+        filter_cmd += f" --metadata_json {root}/{p['metadata_json']}"
+        filter_cmd += f" --start_end_json {root}/{m['global_json']}"
 
     crop_cmd = (
         f"python3 rectangular_crop_with_mask.py "
@@ -160,10 +179,10 @@ def main():
         os.makedirs(log_dir, exist_ok=True)
     
         run_command(
-            filter_cmd, 
-            env_cfg['conda_env'], 
-            dirs['rename_script_dir'], 
-            log_file=os.path.join(log_dir, "01_filter_frames.log"), 
+            filter_cmd,
+            env_cfg.get('filter_env', env_cfg['conda_env']),
+            dirs['rename_script_dir'],
+            log_file=os.path.join(log_dir, "01_filter_frames.log"),
             cuda_visible=env_cfg['cuda_devices']
         )
 
@@ -212,6 +231,11 @@ def main():
     if m.get('min_reproj_error', None) is not None:
         wandb_name += f"_minrep_{m['min_reproj_error']}"
     wandb_name += "_" + suffix if suffix else ""
+    wandb_project = m.get('wandb_project', '3dmoma_pipeline')
+    wandb_run = wandb.init(project=wandb_project, name=wandb_name)
+    wandb_run_id = wandb_run.id
+    wandb.finish()
+    wandb_env = {"WANDB_RUN_ID": wandb_run_id, "WANDB_RESUME": "allow", "WANDB_PROJECT": wandb_project}
     # --- Task: VGGT / Colmap ---
     if "vggt" not in skip_string:
         # Note: The original code had a tuple format issue in filter_cmd strings 
@@ -234,8 +258,19 @@ def main():
                 vggt_cmd += f" --start_end_frames {root}/{m['global_json']} "
             if 'intrinsics_json' in p:
                 vggt_cmd += f" --intrinsics_json {root}/{p['intrinsics_json']} "
+            if 'metadata_json' in p:
+                import json as _json, tempfile
+                _raw = _json.load(open(f"{root}/{p['metadata_json']}"))
+                _demo_names = [n for names in _raw.values() for n in names] if isinstance(_raw, dict) else list(_raw)
+                if 'nav_demo' in m:
+                    _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
+                    _demo_names = list(dict.fromkeys(_demo_names + _nav))  # union, preserving order
+                _tmp = tempfile.NamedTemporaryFile(mode='w', suffix='_demo_names.json', delete=False)
+                _json.dump(_demo_names, _tmp)
+                _tmp.close()
+                vggt_cmd += f" --demo_names_json {_tmp.name} "
             if 'demo_names_vggt' in m:
-                vggt_cmd += f" --demo_names {root}/{m['demo_names_vggt']}"
+                vggt_cmd += f" --demo_names_json {root}/{m['demo_names_vggt']}"
 
             if 'min_reproj_error' in m:
                 vggt_cmd += f" --min_reproj_error {m['min_reproj_error']} "
@@ -258,11 +293,12 @@ def main():
                 vggt_cmd += " --use_center_crop"
 
             run_command(
-                vggt_cmd, 
-                'fastvggt', 
-                dirs['vggt_script_dir'], 
+                vggt_cmd,
+                'fastvggt',
+                dirs['vggt_script_dir'],
                 log_file=os.path.join(log_dir, "02_vggt_colmap.log"),
-                cuda_visible=env_cfg['cuda_devices']
+                cuda_visible=env_cfg['cuda_devices'],
+                extra_env=wandb_env
             )
 
         
@@ -279,29 +315,14 @@ def main():
     if "sim3" not in skip_string:
 
         
-           # --- Task: Rename Colmap ---
-        rename_cmd = (
-            f"python3 rename_colmap.py "
-            f"--input_model {scene_colmap_dir} "
-            f"--output_model {root}/scene_model_renamed"
-        )
-        run_command(
-            rename_cmd, 
-            "fastvggt", 
-            dirs['rename_script_dir'], 
-            log_file=os.path.join(log_dir, "03_rename_colmap.log"),
-            cuda_visible=env_cfg['cuda_devices']
-        )
-        #if os.path.exists(f"{obj_model_root}/sparse_aligned"):
-        #    shutil.rmtree(f"{obj_model_root}/sparse_aligned")
         assert not os.path.exists(os.path.join(obj_model_root, "sparse_aligned")), "Aligned directory already exists! Remove it to re-run Sim3 estimation."
         # --- Task: Estimate Sim3 ---
         sim3_cmd = (
             f"python3 estimate_sim3_from_cameras.py "
-            f"--model_scene {root}/scene_model_renamed "
+            f"--model_scene {scene_colmap_dir} "
             f"--model_object {obj_model_root}/sparse_ba "
             f"--out_dir {sim3_root} "
-            f"--nav_demo {m['nav_demo']} "
+            f"--nav_demo {' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']} "
             f"--start_end_frame_json {root}/{m['global_json']} " #temp fix
         )
         if m.get('use_all_frames', False):
@@ -342,16 +363,18 @@ def main():
             f"--data_factor {m['data_factor']} "
             f"--result_dir {root}/{p['object_result_dir']}_iou_{m['iou_threshold']}_obj_{m['object_index']} "
             f"--pose_opt "
-            f"--max_steps {m['max_steps']}"
-            # f"--wandb_name {wandb_name} "
+            f"--max_steps {m['max_steps']} "
+            f"--wandb_name {wandb_name} "
+            f"--wandb_project {wandb_project}"
         )
-        
+
         run_command(
-            train_cmd, 
-            env_cfg['conda_env'], 
-            dirs['trainer_script_dir'], 
+            train_cmd,
+            env_cfg['conda_env'],
+            dirs['trainer_script_dir'],
             log_file=os.path.join(log_dir, "07_gsplat_trainer.log"),
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            extra_env=wandb_env
         )
 
         # --- Task: Interpolate Frames (Using Aligned Path) ---

@@ -132,14 +132,28 @@ def _orbit_poses(pose, n_frames, radius, half_angle_deg, orbit_axis="camera_up")
     return poses
 
 
+def _save_mp4_and_frames(frames_pil, out_dir, stem, suffix, save_frames, fps=5):
+    mp4_path = os.path.join(out_dir, f"{stem}_{suffix}.mp4")
+    w, h = frames_pil[0].size
+    writer = cv2.VideoWriter(mp4_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for frame in frames_pil:
+        writer.write(np.array(frame)[:, :, ::-1])  # RGB -> BGR
+    writer.release()
+    if save_frames:
+        frames_dir = os.path.join(out_dir, f"{stem}_{suffix}_frames")
+        os.makedirs(frames_dir, exist_ok=True)
+        for j, frame in enumerate(frames_pil):
+            frame.save(os.path.join(frames_dir, f"{j:04d}.png"))
+
+
 def render_orbit_views(dataset, method, out_dir, n_frames=30, radius=3.0,
                        half_angle_deg=30.0, n_cameras=100, orbit_axis="camera_up",
-                       sampling_rate=1):
+                       sampling_rate=1, save_frames=False):
     """For each selected training camera, render an orbit sweep and save as an animated GIF.
 
     Operates on the last `n_cameras` cameras in the dataset (-1 = all), then samples
     every `sampling_rate`-th camera.
-    Output: out_dir/{stem}_orbit.gif
+    Output: out_dir/{stem}_orbit.mp4  (and optionally {stem}_orbit_frames/)
     """
     image_paths = dataset['image_paths']
     cameras     = dataset['cameras']
@@ -159,14 +173,7 @@ def render_orbit_views(dataset, method, out_dir, n_frames=30, radius=3.0,
             outputs = render_frame(method, camera)
             frames_pil.append(Image.fromarray(outputs['color']))
 
-        gif_path = os.path.join(out_dir, f"{stem}_orbit.gif")
-        frames_pil[0].save(
-            gif_path,
-            save_all=True,
-            append_images=frames_pil[1:],
-            loop=0,
-            duration=int(1000 / 5),     # ~5 fps
-        )
+        _save_mp4_and_frames(frames_pil, out_dir, stem, "orbit", save_frames)
 
 
 def _offset_poses(pose, n_frames, horiz_diameter, vert_diameter):
@@ -200,12 +207,12 @@ def _offset_poses(pose, n_frames, horiz_diameter, vert_diameter):
 
 def render_offset_views(dataset, method, out_dir, n_frames=30,
                         horiz_diameter=2.0, vert_diameter=2.0, n_cameras=100,
-                        sampling_rate=1):
+                        sampling_rate=1, save_frames=False):
     """Render GIFs by laterally offsetting the camera along image up/right axes.
 
     Movement spans ±horiz_diameter/2 horizontally and ±vert_diameter/2 vertically,
     producing parallax while keeping the original orientation.
-    Output: out_dir/{stem}_offset.gif
+    Output: out_dir/{stem}_offset.mp4  (and optionally {stem}_offset_frames/)
     """
     image_paths = dataset['image_paths']
     cameras     = dataset['cameras']
@@ -225,24 +232,17 @@ def render_offset_views(dataset, method, out_dir, n_frames=30,
             outputs = render_frame(method, camera)
             frames_pil.append(Image.fromarray(outputs['color']))
 
-        gif_path = os.path.join(out_dir, f"{stem}_offset.gif")
-        frames_pil[0].save(
-            gif_path,
-            save_all=True,
-            append_images=frames_pil[1:],
-            loop=0,
-            duration=int(1000 / 5),     # ~5 fps
-        )
+        _save_mp4_and_frames(frames_pil, out_dir, stem, "offset", save_frames)
 
 
 def render_collage_views(dataset, method, out_dir, n_frames=30, radius=3.0,
                          half_angle_deg=30.0, orbit_axis="camera_up",
                          horiz_diameter=2.0, vert_diameter=2.0,
-                         n_cameras=100, sampling_rate=1):
+                         n_cameras=100, sampling_rate=1, save_frames=False):
     """Render orbit and offset side-by-side collage GIFs for each selected camera.
 
     Each frame is: orbit_render | border | offset_render.
-    Output: out_dir/{stem}_collage.gif
+    Output: out_dir/{stem}_collage.mp4  (and optionally {stem}_collage_frames/)
     """
     image_paths = dataset['image_paths']
     cameras     = dataset['cameras']
@@ -263,9 +263,7 @@ def render_collage_views(dataset, method, out_dir, n_frames=30, radius=3.0,
             offset_rgb = render_frame(method, make_camera(offset_pose, cam.intrinsics, cam.image_sizes, cam.camera_models))['color']
             frames_pil.append(_make_collage_frame(orbit_rgb, offset_rgb))
 
-        gif_path = os.path.join(out_dir, f"{stem}_collage.gif")
-        frames_pil[0].save(gif_path, save_all=True, append_images=frames_pil[1:],
-                           loop=0, duration=int(1000 / 5))
+        _save_mp4_and_frames(frames_pil, out_dir, stem, "collage", save_frames)
 
 
 def main(args):
@@ -296,6 +294,7 @@ def main(args):
                 n_cameras=args.last_n,
                 orbit_axis=args.orbit_axis,
                 sampling_rate=args.sampling_rate,
+                save_frames=args.save_frames,
             )
         if args.offset_frames > 0:
             render_offset_views(
@@ -305,6 +304,7 @@ def main(args):
                 vert_diameter=args.offset_vert,
                 n_cameras=args.last_n,
                 sampling_rate=args.sampling_rate,
+                save_frames=args.save_frames,
             )
         if collage_out and args.orbit_frames > 0 and args.offset_frames > 0:
             render_collage_views(
@@ -317,6 +317,7 @@ def main(args):
                 vert_diameter=args.offset_vert,
                 n_cameras=args.last_n,
                 sampling_rate=args.sampling_rate,
+                save_frames=args.save_frames,
             )
 
 
@@ -341,4 +342,5 @@ if __name__ == "__main__":
     parser.add_argument("--offset_vert", type=float, default=2.0, help="Full vertical diameter of the translation sweep")
     parser.add_argument("--sampling_rate", type=int, default=1, help="Use every Nth camera (1 = all cameras, 2 = every other, etc.)")
     parser.add_argument("--no_collage", action="store_true", help="Disable orbit/offset side-by-side collage GIFs")
+    parser.add_argument("--save_frames", action="store_true", help="Also save individual frames as PNGs alongside each GIF")
     main(parser.parse_args())
