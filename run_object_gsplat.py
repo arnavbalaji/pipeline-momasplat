@@ -361,7 +361,7 @@ def main():
             f"python simple_trainer.py default "
             f"--data_dir  {obj_model_root} "
             f"--data_factor {m['data_factor']} "
-            f"--result_dir {root}/{p['object_result_dir']}_iou_{m['iou_threshold']}_obj_{m['object_index']} "
+            f"--result_dir {root}/{p['object_result_dir']}_iou_{m['iou_threshold']}_obj_{m['object_index']}_{suffix} "
             f"--pose_opt "
             f"--max_steps {m['max_steps']} "
             f"--wandb_name {wandb_name} "

@@ -6,5 +6,6 @@
 *.bin
 *.json
 *.pyc
-*.sh
 *.html
+*.log
+*.wandb
