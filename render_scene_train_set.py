@@ -103,11 +103,9 @@ def _orbit_poses(pose, n_frames, radius, half_angle_deg, orbit_axis="camera_up")
 
         up = up / np.linalg.norm(up)
 
-        # world up -> camera right
         right = np.cross(up, fwd)
         right = right / np.linalg.norm(right)
 
-        # complete OpenCV basis: X=right, Y=down, Z=forward
         down = np.cross(fwd, right)
         down = down / np.linalg.norm(down)
 
@@ -332,7 +330,7 @@ if __name__ == "__main__":
     parser.add_argument("--last_n", type=int, default=100, help="Use the last N cameras for orbit and offset GIFs (-1 = all)")
     parser.add_argument("--orbit_radius", type=float, default=3.0, help="Distance from camera to focal point (half the 6-unit diameter)")
     parser.add_argument("--orbit_angle", type=float, default=30.0, help="Half-sweep angle in degrees (orbit spans ±this value)")
-    parser.add_argument("--orbit_axis", default="camera_up",
+    parser.add_argument("--orbit_axis", default="world_y",
                         choices=list(_ORBIT_AXES),
                         help="Axis to orbit around. camera_up=-R[:,1] (default), camera_right=R[:,0], "
                              "world_y/world_z/world_x for fixed world axes. "
