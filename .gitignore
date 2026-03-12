@@ -10,3 +10,7 @@
 *.log
 *.wandb
 *.txt
+utility_scripts/
+debugging_scripts/
+claude_prompts/
+*.sh

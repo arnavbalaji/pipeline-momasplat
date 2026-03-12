@@ -1,0 +1,243 @@
+# 3D-MoMa Pipeline Documentation
+
+Pipeline for reconstructing static scenes and dynamic objects using Gaussian Splatting, then compositing them for novel-view synthesis.
+
+## Pipeline Overview
+
+```
+Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
+```
+
+1. **Segmentation** (`run_segmentation.py`): GSAM + SAM2 → masks
+2. **Scene** (`run_scene_gsplat_with_gsam.py`): COLMAP + Gaussian Splatting
+3. **Object** (`run_object_gsplat.py`): COLMAP + Sim3 align + Gaussian Splatting  
+4. **Synthesis** (`test_composed_novel_view_synthesis.py`): Render + composite
+
+---
+
+## Key Scripts
+
+### Segmentation
+**`run_segmentation.py`** - Generate object/scene masks using GSAM + SAM2
+- **Input**: `il_frames_padded/`, `merged.mp4`, `global_start_end_frames.json`
+- **Output**: Masks in `il_frames_padded/demo_*/masks_{obj_id}/`, scene masks in `{colmap_dir}/scene_masks/`
+- **Usage**: `python run_segmentation.py --config config_scene.yaml`
+
+### Scene Reconstruction
+**`run_scene_gsplat_with_gsam.py`** - Full scene reconstruction
+- **Input**: `merged.mp4`, `global_start_end_frames.json`, scene masks
+- **Output**: COLMAP model, gsplat checkpoint, interpolated poses
+- **Usage**: `python run_scene_gsplat_with_gsam.py --config config_scene.yaml`
+
+**`render_scene_train_set.py`** - Verify scene reconstruction
+- **Args**: `--colmap_dir`, `--checkpoint`, `--out_dir`, `--images_dir`, `--orbit_frames`, `--offset_frames`
+- **Output**: Training renders, orbit/offset videos
+
+### Pose Interpolation (standalone)
+**`interpolate_poses_smooth.py`** - Dense pose interpolation with smoothness, cyclic outlier removal, and ease-in
+- **Input**: COLMAP data dir, JSON `{key: [start_frame_id, end_frame_id]}`
+- **Output**: `.npz` with `camtoworld (N,4,4)`, `frame_indices`, `image_names`, `segment_meta`
+- **Key args**:
+  - `--ease_power` (default 2.0): ease-in exponent; >1 = slow start, bigger changes at end
+  - `--cyclic_ratio` (default 0.45): drops keyframe K if `d(prev,next) < ratio*d(prev,K)` (backtracking)
+  - `--smooth_trans_thr` (default 0.03) + `--smooth_rot_thr` (default 2.0°): drop near-stationary keyframes
+  - `--se3_rot_weight` (default 1.0): rotation weight in SE(3) distance
+  - `--k`, `--perc`: global kNN outlier detection (same as original)
+  - `--interpolate_to_end`: hold last pose to desired end frame
+- **Usage**:
+  ```bash
+  conda run -n wg python interpolate_poses_smooth.py \
+    --data_dir <colmap_dir> \
+    --il_start_end_frames_path <frames.json> \
+    --out_npz poses.npz
+  ```
+
+### Object Reconstruction
+**`run_object_gsplat.py`** - Per-object reconstruction pipeline
+- **Input**: `merged_demos_{obj_idx}/`, scene COLMAP, `global_start_end_frames.json`
+- **Output**: Filtered images, aligned COLMAP, gsplat checkpoint, interpolated poses
+- **Usage**: `python run_object_gsplat.py --config config_sim3.yaml`
+- **Key params**: `object_index`, `iou_threshold`, `skip` (filter|crop|vggt|sim3|gsplat|interpolation)
+
+**`render_object_train_set.py`** - Verify object reconstruction
+- **Modes**: Orbit (camera moves) / Turntable (`--turntable`, object rotates)
+- **Args**: `--ckpt`, `--data_dir`, `--out_dir`, `--orbit_frames`, `--offset_frames`, `--orbit_360`, `--white_bg`
+
+### Synthesis & Evaluation
+**`test_object_gsplat.py`** - Unified object evaluation (turntable + paste + wandb)
+- **Args**: `--render_train`, `--render_paste`, `--turntable_frames`, `--offset_frames`, `--background_dir`, `--poses`, `--wandb_project`
+
+**`test_composed_novel_view_synthesis.py`** - Composed scene+object NVS
+- **Args**: `--scene_checkpoint`, `--scene_colmap_dir`, `--scene_images_dir`, `--object_ckpt`, `--object_data_dir`, `--object_poses`, `--start_stop_json`, `--orbit_radius` (1.0), `--orbit_angle` (15.0), `--orbit_axis`, `--offset_horiz` (0.2), `--offset_vert` (0.2), `--reconstruction`, `--recon_sample_rate`
+- **Output**: Orbit/offset videos per demo, reconstruction videos, logged to wandb
+- **Orbit**: Scene-centric (focal point along camera forward axis), identical to `render_scene_train_set.py`
+
+**`render_and_paste_object.py`** - Render object and composite onto background
+- **Args**: `--ckpt`, `--data_dir`, `--background_dir`, `--out_dir`, `--poses` (optional)
+- **Output**: Composited videos per segment
+
+**`reconstruct_scene_object_robot.py`** - Per-demo reconstruction compositing scene + object + robot
+- **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, robot images dir (`robot_dir/demo_*/XXXXXX.png`), `global_start_end_frames.json`
+- **Config**: `config_reconstruct_27th_feb_exp3.yaml` (example); all fields overridable via CLI
+- **Args**: `--config` (required), `--robot_alpha` (0.8), `--obj_alpha` (1.0), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--no_depth`
+- **Compositing**: depth-based by default — object always on top of scene (no depth test); robot depth-tested against scene+object (only shown where robot is closer). `--no_depth` reverts to naive alpha-blend
+- **Depth scale**: gsplat scene/object depths are divided by `depth_scale` to match robot depth units (robot `_depth.npy` files)
+- **Output**: `out_dir/videos/demo_name.mp4`; optionally `out_dir/frames/demo_name/XXXXXX.png` and `out_dir/depth_maps/demo_name/XXXXXX_depth.npy` (when `--save_frames` with depth enabled)
+- **Skips**: demos with no robot images in `robot_dir/demo_name/`; frames missing any of scene/object/robot
+- **Usage**:
+  ```bash
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat_wg \
+  python reconstruct_scene_object_robot.py --config config_reconstruct_27th_feb_exp3.yaml
+  ```
+
+---
+
+## Utilities
+
+### `pipeline_utils.py`
+- `load_config(path)` - Load YAML with inheritance
+- `run_command(cmd, env_name, work_dir, ...)` - Run in conda env with CUDA control
+
+### `processing_utils/scene_render_utils.py`
+- `load_colmap_cameras()`, `make_camera()`, `render_frame()`
+
+### `processing_utils/object_render_utils.py`
+- `load_runner()`, `render_single_pose()`, `composite_frame()`, `log_video_to_wandb()`
+
+---
+
+## Config Structure
+
+```yaml
+base_config: /path/to/base.yaml  # scene scripts
+# base: /path/to/base.yaml       # object scripts only
+
+paths:
+  input_dir: /data/scene_name
+  epic_fields_code_dir: /data/epic-fields-code
+
+data:
+  nav_demo: demo_0
+  colmap_dir_name: scene_colmap
+
+env:
+  colmap_env: epic_fields
+  nerf_env: wg
+  gsplat_env: wg
+  cuda_devices: "0"
+
+params:
+  method: wild-gaussians
+  skip: ""  # comma/space separated
+  object_indices: [0, 1]
+```
+
+---
+
+## Data Conventions
+
+### `global_start_end_frames.json`
+Maps demo names to `[man_start, man_end, nav_end, end_exclusive]`
+- **man_start/end**: Manipulation phase frames
+- **nav_end**: Last navigation frame  
+- **end_exclusive**: First frame of next demo
+
+### File formats
+- **Images**: 6-digit zero-padded (`000123.png`), BGR channel order
+- **Poses**: Camera-to-world `[3, 4]`, saved as `.npz` with keys `image_names`, `camtoworld`
+- **Intrinsics**: `[fx, fy, cx, cy]`
+
+---
+
+## Quick Reference
+
+### Segmentation
+```bash
+python run_segmentation.py --config config_scene.yaml
+```
+
+### Scene Reconstruction
+```bash
+python run_scene_gsplat_with_gsam.py --config config_scene.yaml
+
+# Verify with orbit videos
+python render_scene_train_set.py \
+  --colmap_dir <colmap_dir> --checkpoint <ckpt> \
+  --images_dir <images> --out_dir <out> \
+  --orbit_frames 30 --last_n 50 --skip_train
+```
+
+### Pose Interpolation (standalone)
+```bash
+# With all three improvements (calibrated for 27th_feb_exp3 scale)
+conda run -n wg python interpolate_poses_smooth.py \
+  --data_dir <colmap_dir> \
+  --il_start_end_frames_path <frames.json> \
+  --out_npz poses.npz \
+  --ease_power 2.0 --cyclic_ratio 0.45 \
+  --smooth_trans_thr 0.03 --smooth_rot_thr 2.0
+
+# Linear interpolation only (disable new features)
+conda run -n wg python interpolate_poses_smooth.py \
+  --data_dir <colmap_dir> \
+  --il_start_end_frames_path <frames.json> \
+  --ease_power 1.0 --cyclic_ratio 0.0 \
+  --smooth_trans_thr 0.0 --smooth_rot_thr 0.0
+```
+
+### Object Reconstruction
+```bash
+python run_object_gsplat.py --config config_sim3.yaml
+
+# Verify (turntable mode)
+CUDA_HOME=/lusr/cuda-12.1.1 conda run -n gsplat3 \
+python render_object_train_set.py \
+  --ckpt <ckpt.pt> --data_dir <data> --out_dir <out> \
+  --orbit_frames 60 --orbit_360 --turntable \
+  --offset_frames 30 --white_bg --fps 10
+```
+
+### Unified Evaluation
+```bash
+# Object only
+CUDA_HOME=/lusr/cuda-12.1.1 conda run -n gsplat3 \
+python test_object_gsplat.py \
+  --ckpt <ckpt.pt> --data_dir <data> --out_dir <out> \
+  --render_train --turntable_frames 60 --turntable_360 \
+  --offset_frames 30 --wandb_project 3dmoma_pipeline
+
+# Paste onto background
+CUDA_HOME=/lusr/cuda-12.1.1 conda run -n gsplat3 \
+python test_object_gsplat.py \
+  --ckpt <ckpt.pt> --data_dir <data> --out_dir <out> \
+  --render_paste --background_dir <bg> --poses <poses.npz> \
+  --save_frames --wandb_project 3dmoma_pipeline
+
+# Composed NVS
+CUDA_HOME=/lusr/cuda-12.1.1 conda run -n gsplat3 \
+python test_composed_novel_view_synthesis.py \
+  --scene_checkpoint <scene_ckpt> --scene_colmap_dir <scene_colmap> \
+  --scene_images_dir <scene_images> --object_ckpt <obj.pt> \
+  --object_data_dir <obj_data> --object_poses <obj.npz> \
+  --start_stop_json <frames.json> --out_dir <out> \
+  --orbit_frames 30 --orbit_radius 1.0 --offset_frames 30 --fps 10
+
+# Per-demo scene+object+robot reconstruction (depth compositing on by default)
+CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat_wg \
+python reconstruct_scene_object_robot.py \
+  --config config_reconstruct_27th_feb_exp3.yaml \
+  [--robot_alpha 0.8] [--fps 5] [--save_frames] [--depth_scale 14.0] [--no_depth]
+```
+
+---
+
+## Conda Environments
+
+| Env | Purpose |
+|---|---|
+| `epic_fields` | COLMAP extraction |
+| `wg` | nerfbaselines, interpolation |
+| `sam2` / `gsam` | Segmentation |
+| `gsplat3` | Object rendering (requires `CUDA_HOME=/lusr/cuda-12.1.1`) |
+| `gsplat_wg` | Scene+object+robot reconstruction |
+| `fastvggt` | VGGT structure estimation |
