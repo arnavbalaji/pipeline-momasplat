@@ -76,6 +76,23 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Args**: `--ckpt`, `--data_dir`, `--background_dir`, `--out_dir`, `--poses` (optional)
 - **Output**: Composited videos per segment
 
+**`render_cam_delta_nvs.py`** - Camera-delta NVS: scene + object (+ optional robot) at perturbed camera poses
+- **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `cam_base_deltas.json`, `global_start_end_frames.json`; optionally `robot_dir/demo_*/` for robot compositing
+- **Config**: YAML config (all fields overridable via CLI)
+- **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`
+- **Camera delta convention** (camera-local frame, matches `render_scene_images.py` in wild-gaussians):
+  - Delta format: `[dx, dy, dz, yaw]` — translation in camera X/Y/Z (right/down/forward), yaw in radians about camera Y
+  - `dx, dy, dz` scaled by `delta_scale`; yaw is not scaled
+  - Order: translate first (in original camera frame), then rotate: `t_new = t + R_old @ (delta[:3]*s)`, `R_new = R_old @ R_y(yaw)`
+- **Compositing**: same as `reconstruct_scene_object_robot.py` — depth-based by default; robot optional
+- **Output**: `out_dir/frames/demo_name/XXXXXX_delta_I.png`, `out_dir/videos/demo_name/demo_name_delta_I.mp4`, `out_dir/cam_deltas/demo_name/cam_deltas.npy`
+- **Usage**:
+  ```bash
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
+    [--sample_rate 10] [--delta_scale 19.6] [--save_videos]
+  ```
+
 **`reconstruct_scene_object_robot.py`** - Per-demo reconstruction compositing scene + object + robot
 - **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, robot images dir (`robot_dir/demo_*/XXXXXX.png`), `global_start_end_frames.json`
 - **Config**: `config_reconstruct_27th_feb_exp3.yaml` (example); all fields overridable via CLI
@@ -103,6 +120,12 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 
 ### `processing_utils/object_render_utils.py`
 - `load_runner()`, `render_single_pose()`, `composite_frame()`, `log_video_to_wandb()`
+
+### `processing_utils/compose_utils.py`
+- `compute_T_WO()`, `derive_object_pose()` — object pose derivation from scene/object c2w
+- `render_composed_frame()`, `render_composed_frame_with_depth()` — scene+object compositing
+- `build_pose_dict()` — load interpolated poses NPZ → dict
+- `get_robot_frames()`, `composite_robot()`, `composite_with_depth()` — robot compositing
 
 ---
 
@@ -221,6 +244,11 @@ python test_composed_novel_view_synthesis.py \
   --object_data_dir <obj_data> --object_poses <obj.npz> \
   --start_stop_json <frames.json> --out_dir <out> \
   --orbit_frames 30 --orbit_radius 1.0 --offset_frames 30 --fps 10
+
+# Camera-delta NVS (scene + object + optional robot at perturbed poses)
+CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
+  [--sample_rate 10] [--delta_scale 19.6] [--save_videos] [--no_depth]
 
 # Per-demo scene+object+robot reconstruction (depth compositing on by default)
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat_wg \

@@ -47,13 +47,12 @@ from nerfbaselines import load_checkpoint
 from processing_utils.object_render_utils import (
     load_runner,
     get_intrinsics,
-    render_single_pose_raw,
     offset_poses,
-    composite_frame,
     log_video_to_wandb,
     save_mp4_and_frames,
 )
-from processing_utils.scene_render_utils import load_colmap_cameras, make_camera, render_frame
+from processing_utils.scene_render_utils import load_colmap_cameras
+from processing_utils.compose_utils import compute_T_WO, derive_object_pose, render_composed_frame
 
 
 # ---------------------------------------------------------------------------
@@ -142,56 +141,6 @@ def _orbit_poses(pose, n_frames, radius, half_angle_deg, orbit_axis="camera_up")
         p[:,  3] = new_t
         poses.append(p)
     return poses
-
-
-# ---------------------------------------------------------------------------
-# Object pose derivation
-# ---------------------------------------------------------------------------
-
-def compute_T_WO(T_WC, T_OC):
-    """Compute object-to-scene-world transform.
-
-    T_WC: (4,4) scene cam-to-world
-    T_OC: (4,4) object cam-to-world (in object's coordinate frame)
-    Returns T_WO (4,4): maps object-world points to scene-world points.
-    """
-    return T_WC @ np.linalg.inv(T_OC)
-
-
-def derive_object_pose(T_WO, T_WC_new):
-    """Compute new object cam-to-world given a perturbed scene camera.
-
-    T_WO:    (4,4) object-to-scene-world transform (fixed, scene-invariant)
-    T_WC_new: (4,4) new scene cam-to-world
-    Returns T_OC_new (4,4): object cam-to-world for the new camera.
-    """
-    return np.linalg.inv(T_WO) @ T_WC_new
-
-
-# ---------------------------------------------------------------------------
-# Single composed frame
-# ---------------------------------------------------------------------------
-
-def render_composed_frame(scene_method, scene_cam, nvs_pose34,
-                          runner, cfg, K, obj_h, obj_w, T_WO):
-    """Render scene + object at a novel camera pose and composite.
-
-    scene_cam: a camera object from load_colmap_cameras (provides intrinsics/image_size/model).
-    Returns merged BGR uint8 [H, W, 3].
-    """
-    # --- Scene ---
-    camera = make_camera(nvs_pose34, scene_cam.intrinsics, scene_cam.image_sizes, scene_cam.camera_models)
-    scene_rgb = render_frame(scene_method, camera)["color"]  # uint8 RGB [H, W, 3]
-    scene_bgr = scene_rgb[:, :, ::-1].copy()
-
-    # --- Object ---
-    T_WC_new = np.eye(4)
-    T_WC_new[:3, :] = nvs_pose34
-    T_OC_new = derive_object_pose(T_WO, T_WC_new)
-    obj_rgb, alpha, _ = render_single_pose_raw(runner, cfg, K, obj_h, obj_w, T_OC_new)
-
-    # --- Composite ---
-    return composite_frame(obj_rgb, alpha, scene_bgr)
 
 
 # ---------------------------------------------------------------------------
