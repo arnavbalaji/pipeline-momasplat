@@ -148,7 +148,12 @@ def format_delta_label(delta):
 
     Example: [0.1, 0.0, 0.0, 0.2] -> "0.1_0_0_0.2"
     """
-    parts = [str(round(v, 3)) if v != 0 else "0" for v in delta]
+    parts = []
+    for v in delta:
+        v = round(v, 3)
+        if v == 0:
+            v = 0.0          # canonicalize -0.0 → 0.0
+        parts.append(str(int(v)) if v == int(v) else str(v))
     return "_".join(parts)
 
 
@@ -222,7 +227,8 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             delta_frames_dir = os.path.join(frames_dir, demo_name, delta_label)
             os.makedirs(delta_frames_dir, exist_ok=True)
 
-        # Locate per-delta robot subdir (e.g., rendered_robot/demo_X/<dx_dy_dz_yaw>/)
+        # Locate per-delta robot subdir (e.g., rendered_robot/demo_X/<dx_dy_dz>/)
+        # Robot dirs use 3-component labels (yaw dropped).
         robot_delta_dir = None
         robot_delta_frames = set()
         if has_robot and robot_demo_dir is not None:
