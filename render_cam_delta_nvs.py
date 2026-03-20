@@ -12,14 +12,17 @@ Output structure:
   videos/<demo>/<demo>_delta_I.mp4            — per-delta video
   cam_deltas/<demo>/cam_deltas.npy            — applied deltas
 
-Camera delta convention (matches render_scene_images.py in wild-gaussians):
-  - Delta format: [dx, dy, dz, yaw]
-  - Translation [dx, dy, dz] is in the camera's local frame (X=right, Y=down, Z=forward)
-  - Translation is scaled by delta_scale before application
-  - Yaw (radians) rotates about the camera's local Y axis
-  - Order: translate first (in original camera frame), then rotate
-  - Math: t_new = t_wc + R_wc @ (delta[:3] * scale)
-          R_new = R_wc @ R_y(yaw)
+Camera delta conventions (auto-detected by length):
+
+  4-element [dx, dy, dz, yaw] (yaw-only, matches render_scene_images.py):
+  - Translation [dx, dy, dz] in camera-local optical frame, scaled by delta_scale
+  - Yaw (radians) rotates about camera Y axis
+  - Math: t_new = t_wc + R_wc @ (delta[:3] * scale), R_new = R_wc @ R_y(yaw)
+
+  6-element [tx, ty, tz, rx, ry, rz] (full rotation):
+  - Translation [tx, ty, tz] in camera-local optical frame, scaled by delta_scale
+  - Rotation [rx, ry, rz] Euler xyz angles in degrees (optical frame)
+  - Math: t_new = t_wc + R_wc @ (delta[:3] * scale), R_new = R_wc @ R_euler(rx,ry,rz)
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
@@ -131,7 +134,7 @@ def load_config_and_args():
     cfg.setdefault("robot_alpha", 0.8)
     cfg.setdefault("depth_scale", 14.0)
     cfg.setdefault("use_depth", True)
-    cfg.setdefault("fps", 5)
+    cfg.setdefault("fps", 4)
     cfg.setdefault("save_frames", True)
     cfg.setdefault("save_videos", True)
     cfg.setdefault("scene_images_dir", None)
@@ -150,11 +153,43 @@ def format_delta_label(delta):
     """
     parts = []
     for v in delta:
-        v = round(v, 3)
+        v = round(v, 4)
         if v == 0:
             v = 0.0          # canonicalize -0.0 → 0.0
         parts.append(str(int(v)) if v == int(v) else str(v))
     return "_".join(parts)
+
+
+def find_robot_delta_dir(robot_demo_dir, base_delta, tol=1e-3):
+    """Find the matching robot subdir by exact name, then fuzzy numeric match."""
+    if base_delta is None or robot_demo_dir is None:
+        return None
+    label = format_delta_label(base_delta)
+    exact = os.path.join(robot_demo_dir, label)
+    if os.path.isdir(exact):
+        return exact
+    # Fuzzy: parse existing dirs as float vectors and pick closest
+    target = np.array(base_delta, dtype=float)
+    best_dir, best_dist = None, float("inf")
+    try:
+        for entry in os.scandir(robot_demo_dir):
+            if not entry.is_dir():
+                continue
+            parts = entry.name.split("_")
+            if len(parts) != len(target):
+                continue
+            try:
+                vec = np.array([float(p) for p in parts])
+            except ValueError:
+                continue
+            dist = np.max(np.abs(vec - target))
+            if dist < best_dist:
+                best_dist, best_dir = dist, entry.path
+    except OSError:
+        pass
+    if best_dir is not None and best_dist <= tol:
+        return best_dir
+    return None
 
 
 
@@ -196,6 +231,45 @@ def apply_cam_delta(pose34, delta, scale=1.0):
     return pose_new
 
 
+def apply_cam_delta_full_rotation(pose34, delta, scale=1.0):
+    """Apply [tx, ty, tz, rx, ry, rz] delta to a 3x4 c2w pose.
+
+    Full-rotation variant: instead of yaw-only, applies a full 3-axis rotation.
+
+    Delta components (all in camera-local optical frame):
+      - Translation [tx, ty, tz] scaled by `scale`, applied in camera-local frame
+      - Rotation [rx, ry, rz] Euler xyz angles in **degrees**, not scaled
+
+    The rotation was computed as:
+      R_delta_opt = USD_TO_OPT @ (R_before.inv() * R_after) @ USD_TO_OPT.T
+      euler_opt   = Rotation.from_matrix(R_delta_opt).as_euler('xyz', degrees=True)
+
+    Args:
+        pose34: [3, 4] cam-to-world matrix
+        delta: [tx, ty, tz, rx, ry, rz] camera delta
+        scale: multiplier for translation components (not rotation)
+
+    Returns:
+        [3, 4] perturbed cam-to-world matrix
+    """
+    tx, ty, tz, rx, ry, rz = delta
+    R_wc = pose34[:3, :3].astype(np.float32)
+    t_wc = pose34[:3, 3].astype(np.float32)
+
+    # 1. Translate in camera-local frame (using original R)
+    delta_cam = np.array([tx, ty, tz], dtype=np.float32) * scale
+    t_new = t_wc + R_wc @ delta_cam
+
+    # 2. Full rotation: post-multiply in camera frame
+    R_delta = Rotation.from_euler('xyz', [rx, ry, rz], degrees=True).as_matrix().astype(np.float32)
+    R_new = R_wc @ R_delta
+
+    pose_new = np.zeros((3, 4), dtype=np.float32)
+    pose_new[:3, :3] = R_new
+    pose_new[:3, 3] = t_new
+    return pose_new
+
+
 # ---------------------------------------------------------------------------
 # Per-demo processing
 # ---------------------------------------------------------------------------
@@ -228,16 +302,12 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             os.makedirs(delta_frames_dir, exist_ok=True)
 
         # Locate per-delta robot subdir (e.g., rendered_robot/demo_X/<dx_dy_dz>/)
-        # Robot dirs use 3-component labels (yaw dropped).
         robot_delta_dir = None
         robot_delta_frames = set()
         if has_robot and robot_demo_dir is not None:
-            robot_label = format_delta_label(base_delta) if base_delta is not None else None
-            if robot_label is not None:
-                candidate = os.path.join(robot_demo_dir, robot_label)
-                if os.path.isdir(candidate):
-                    robot_delta_dir = candidate
-                    robot_delta_frames = get_robot_frames(robot_delta_dir)
+            robot_delta_dir = find_robot_delta_dir(robot_demo_dir, base_delta)
+            if robot_delta_dir is not None:
+                robot_delta_frames = get_robot_frames(robot_delta_dir)
 
         # When robot_dir exists, only render frames that are in robot_dir.
         # Skip delta entirely if no robot subdir or no matching frames.
@@ -268,7 +338,10 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             T_WO = compute_T_WO(T_WC, T_OC)
 
             # Apply camera delta to scene pose
-            perturbed_pose34 = apply_cam_delta(scene_c2w[:3, :], cam_delta, delta_scale)
+            if len(cam_delta) == 6:
+                perturbed_pose34 = apply_cam_delta_full_rotation(scene_c2w[:3, :], cam_delta, delta_scale)
+            else:
+                perturbed_pose34 = apply_cam_delta(scene_c2w[:3, :], cam_delta, delta_scale)
 
             # Always render with depth for composed depth map
             scene_bgr, scene_depth, obj_rgb, obj_alpha_arr, obj_depth = \
