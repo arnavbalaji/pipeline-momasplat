@@ -80,10 +80,10 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `cam_base_deltas.json`, `global_start_end_frames.json`; optionally `robot_dir/demo_*/` for robot compositing
 - **Config**: YAML config (all fields overridable via CLI)
 - **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`
-- **Camera delta convention** (camera-local frame, matches `render_scene_images.py` in wild-gaussians):
-  - Delta format: `[dx, dy, dz, yaw]` — translation in camera X/Y/Z (right/down/forward), yaw in radians about camera Y
-  - `dx, dy, dz` scaled by `delta_scale`; yaw is not scaled
-  - Order: translate first (in original camera frame), then rotate: `t_new = t + R_old @ (delta[:3]*s)`, `R_new = R_old @ R_y(yaw)`
+- **Camera delta conventions** (auto-detected by length):
+  - 4-element `[dx, dy, dz, yaw]`: translation in camera optical frame (right/down/forward), yaw in radians about camera Y. `dx,dy,dz` scaled by `delta_scale`; yaw not scaled
+  - 6-element `[tx, ty, tz, rx, ry, rz]`: translation in camera optical frame + full Euler xyz rotation in **degrees**. Translation scaled by `delta_scale`; rotation not scaled
+  - Both: translate first, then rotate: `t_new = t + R_old @ (delta_t * s)`, `R_new = R_old @ R_delta`
 - **Compositing**: same as `reconstruct_scene_object_robot.py` — depth-based by default; robot optional
 - **Output**: `out_dir/frames/demo_name/XXXXXX_delta_I.png`, `out_dir/videos/demo_name/demo_name_delta_I.mp4`, `out_dir/cam_deltas/demo_name/cam_deltas.npy`
 - **Usage**:
@@ -91,6 +91,20 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
   CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
   python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
     [--sample_rate 10] [--delta_scale 19.6] [--save_videos]
+  ```
+
+**`circular_trajectory_sampler.py`** - Offline circular trajectory sampler (no OmniGibson)
+- **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `global_start_end_frames.json`, object gsplat checkpoint, segmentation masks in `il_frames_padded/demo_*/masks_0/`
+- **Config**: YAML config (all fields overridable via CLI)
+- **Args**: `--config` (required), `--num_deltas` (100), `--max_angle_deg` (45), `--out_dir`, `--demo_names`
+- **How it works**: For each demo's first frame, renders object depth via gsplat, loads segmentation mask, back-projects masked pixels to 3D to find the object centroid, then generates a CW+ACW circular sweep trajectory (with 3 torso offset rounds) around the centroid
+- **Base delta format**: `[dx, dy, dtorso, dyaw]` — XY displacement in world frame, torso lift offset, yaw to face object
+- **Output**: `out_dir/circular_traj_deltas.json` (per-demo centroid + base_deltas), `out_dir/visualizations/{demo}_centroid_vis.png`
+- **Usage**:
+  ```bash
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml \
+    [--demo_names demo_21] [--num_deltas 100]
   ```
 
 **`reconstruct_scene_object_robot.py`** - Per-demo reconstruction compositing scene + object + robot
@@ -244,6 +258,11 @@ python test_composed_novel_view_synthesis.py \
   --object_data_dir <obj_data> --object_poses <obj.npz> \
   --start_stop_json <frames.json> --out_dir <out> \
   --orbit_frames 30 --orbit_radius 1.0 --offset_frames 30 --fps 10
+
+# Circular trajectory sampler (offline, no OmniGibson)
+CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml \
+  [--demo_names demo_21] [--num_deltas 100] [--max_angle_deg 45]
 
 # Camera-delta NVS (scene + object + optional robot at perturbed poses)
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
