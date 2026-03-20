@@ -1,0 +1,68 @@
+"""
+Utility for calling the IK pipeline (ik_pipeline.py or ik_pipeline_rpc.py) as a subprocess.
+"""
+
+import os
+import subprocess
+
+IK_BASE_DIR = "/data/sateesh/3D-moma/3dmoma-action-generation"
+
+
+def call_ik_pipeline(cfg, demo_names):
+    """Run the IK pipeline as a subprocess using the given config.
+
+    Reads cfg["cam_deltas_json"] (with base_deltas) as poses_json.
+    Renders robot images to cfg["ik_root_out_dir"].
+    Expected to write a cam_deltas.json under ik_root_out_dir upon completion.
+
+    Args:
+        cfg: config dict (from render_cam_delta_nvs load_config_and_args)
+        demo_names: list of demo names to process
+    """
+    script = "ik_pipeline_rpc.py" if cfg.get("use_rpc", True) else "ik_pipeline.py"
+    script_path = os.path.join(IK_BASE_DIR, script)
+
+    cmd = [
+        "/data/sateesh/miniconda3/bin/conda", "run", "-n", cfg["ik_conda_env"],
+        "python", script_path,
+        "--data_dir", cfg["ik_data_dir"],
+        "--root_out_dir", cfg["ik_root_out_dir"],
+        "--poses_json", cfg["cam_deltas_json"],
+        "--demo_name", ",".join(demo_names) if demo_names else "",
+        "--scale", str(cfg["ik_scale"]),
+        "--save_every", str(cfg["ik_save_every"]),
+        "--use_depth_start_index", str(cfg["ik_use_depth_start_index"]),
+        "--start_index_offset", str(cfg["ik_start_index_offset"]),
+        # Note: start_end_json is intentionally NOT passed — the pipeline_scripts JSON has a
+        # 4-value format [man_start, man_end, nav_end, end_exclusive] while ik_pipeline expects 3.
+        # The IK pipeline falls back to full-H5-range which is correct behavior here.
+    ]
+
+    if cfg.get("ik_original_rgb_path"):
+        cmd += ["--original_rgb_path", cfg["ik_original_rgb_path"]]
+    if cfg.get("cam_extrinsics_json"):
+        cmd += ["--cam_extrinsics_json", cfg["cam_extrinsics_json"]]
+    if cfg.get("cam_offset_json"):
+        cmd += ["--cam_offset_json", cfg["cam_offset_json"]]
+    if cfg.get("ik_save_images", True):
+        cmd.append("--save_images")
+    if cfg.get("ik_debug", False):
+        cmd.append("--debug")
+    if cfg.get("ik_overwrite", False):
+        cmd.append("--overwrite")
+    if cfg.get("ik_single_frame", False):
+        cmd.append("--single_frame")
+
+    if cfg.get("use_rpc", True):
+        cmd += [
+            "--host", str(cfg.get("ik_host", "127.0.0.1")),
+            "--port", str(cfg.get("ik_port", 5556)),
+            "--connect_retry_interval", str(cfg.get("ik_connect_retry_interval", 5.0)),
+        ]
+    else:
+        if cfg.get("ik_real_scene", False):
+            cmd.append("--real_scene")
+        cmd += ["--resolution", str(cfg.get("ik_resolution", 1080))]
+
+    print(f"[INFO] Calling IK pipeline: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, check=True, cwd=IK_BASE_DIR)

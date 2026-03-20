@@ -1,49 +1,24 @@
 """
 Camera-delta novel view synthesis: scene + object (+ optional robot) at perturbed camera poses.
 
-For each demo's frames (or a sampled subset), applies each camera delta from a JSON
-file to the scene camera pose, renders the composed scene + object, and optionally
-composites the robot layer. Outputs per-frame images, composed depth maps (.npy),
-and per-delta videos.
-
-Output structure:
-  frames/<demo>/<delta_I>/XXXXXX.png          — composed BGR image
-  frames/<demo>/<delta_I>/XXXXXX_depth.npy    — composed depth map (float32)
-  videos/<demo>/<demo>_delta_I.mp4            — per-delta video
-  cam_deltas/<demo>/cam_deltas.npy            — applied deltas
-
-Camera delta conventions (auto-detected by length):
-
-  4-element [dx, dy, dz, yaw] (yaw-only, matches render_scene_images.py):
-  - Translation [dx, dy, dz] in camera-local optical frame, scaled by delta_scale
-  - Yaw (radians) rotates about camera Y axis
-  - Math: t_new = t_wc + R_wc @ (delta[:3] * scale), R_new = R_wc @ R_y(yaw)
-
-  6-element [tx, ty, tz, rx, ry, rz] (full rotation):
-  - Translation [tx, ty, tz] in camera-local optical frame, scaled by delta_scale
-  - Rotation [rx, ry, rz] Euler xyz angles in degrees (optical frame)
-  - Math: t_new = t_wc + R_wc @ (delta[:3] * scale), R_new = R_wc @ R_euler(rx,ry,rz)
+Applies 6-element [tx, ty, tz, rx, ry, rz] camera deltas to scene poses, renders
+composed scene + object (+ optional robot), outputs per-frame images and videos.
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
       /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
       python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml
-
-    # Override config values via CLI:
-    python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \\
-        --out_dir /tmp/delta_test --sample_rate 10
 """
 
 import sys
 sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
 
-import argparse
 import json
 import os
 
 import cv2
+import h5py
 import numpy as np
-import yaml
 from PIL import Image
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
@@ -66,85 +41,9 @@ from processing_utils.compose_utils import (
     composite_robot,
     composite_with_depth,
 )
-
-
-# ---------------------------------------------------------------------------
-# Config loading (YAML + CLI overrides, same pattern as reconstruct_scene_object_robot.py)
-# ---------------------------------------------------------------------------
-
-def load_config_and_args():
-    """Load YAML config then override with any explicitly provided CLI args."""
-    parser = argparse.ArgumentParser(
-        description="Camera-delta NVS: scene + object (+ robot) at perturbed camera poses."
-    )
-    parser.add_argument("--config", required=True, help="Path to YAML config file")
-
-    # All config fields as optional CLI overrides
-    parser.add_argument("--scene_checkpoint",  default=None)
-    parser.add_argument("--scene_colmap_dir",  default=None)
-    parser.add_argument("--scene_images_dir",  default=None)
-    parser.add_argument("--scene_poses",       default=None)
-    parser.add_argument("--object_ckpt",       default=None)
-    parser.add_argument("--object_data_dir",   default=None)
-    parser.add_argument("--object_poses",      default=None)
-    parser.add_argument("--cam_deltas_json",   default=None)
-    parser.add_argument("--delta_scale", type=float, default=None)
-    parser.add_argument("--robot_dir",         default=None)
-    parser.add_argument("--start_stop_json",   default=None)
-    parser.add_argument("--out_dir",           default=None)
-    parser.add_argument("--demo_names", nargs="+", default=None)
-    parser.add_argument("--sample_rate", type=int, default=None)
-    parser.add_argument("--skip_initial_frames", type=int, default=None)
-    parser.add_argument("--obj_alpha",   type=float, default=None)
-    parser.add_argument("--robot_alpha", type=float, default=None)
-    parser.add_argument("--depth_scale", type=float, default=None)
-    parser.add_argument("--no_depth",    action="store_true", default=False)
-    parser.add_argument("--fps",         type=int,   default=None)
-    parser.add_argument("--save_frames", action="store_true", default=None)
-    parser.add_argument("--save_videos", action="store_true", default=None)
-
-    cli = parser.parse_args()
-
-    with open(cli.config) as f:
-        cfg = yaml.safe_load(f)
-
-    # Apply CLI overrides
-    for key in ["scene_checkpoint", "scene_colmap_dir", "scene_images_dir", "scene_poses",
-                "object_ckpt", "object_data_dir", "object_poses", "cam_deltas_json",
-                "delta_scale", "robot_dir", "start_stop_json", "out_dir", "demo_names",
-                "sample_rate", "skip_initial_frames", "obj_alpha", "robot_alpha",
-                "depth_scale", "fps"]:
-        val = getattr(cli, key)
-        if val is not None:
-            cfg[key] = val
-    if cli.save_frames:
-        cfg["save_frames"] = True
-    if cli.save_videos:
-        cfg["save_videos"] = True
-    if cli.no_depth:
-        cfg["use_depth"] = False
-
-    # Defaults
-    cfg.setdefault("delta_scale", 19.6)
-    cfg.setdefault("robot_dir", None)
-    cfg.setdefault("demo_names", [])
-    cfg.setdefault("sample_rate", 1)
-    cfg.setdefault("skip_initial_frames", 0)
-    cfg.setdefault("obj_alpha", 1.0)
-    cfg.setdefault("robot_alpha", 0.8)
-    cfg.setdefault("depth_scale", 14.0)
-    cfg.setdefault("use_depth", True)
-    cfg.setdefault("fps", 4)
-    cfg.setdefault("save_frames", True)
-    cfg.setdefault("save_videos", True)
-    cfg.setdefault("scene_images_dir", None)
-
-    return cfg
-
-
-# ---------------------------------------------------------------------------
-# Utility: format delta as label
-# ---------------------------------------------------------------------------
+from processing_utils.h5_writer import HDF5Writer
+from processing_utils.ik_utils import call_ik_pipeline
+from processing_utils.config_utils import load_config_and_args
 
 def format_delta_label(delta):
     """Format a delta [dx, dy, dz, yaw] as a string label.
@@ -192,75 +91,33 @@ def find_robot_delta_dir(robot_demo_dir, base_delta, tol=1e-3):
     return None
 
 
+def _check_ik_output(cam_deltas_path, rendered_robot_dir, demo_names):
+    """Return True if cam_deltas.json and all per-demo/delta dirs exist."""
+    if not os.path.isfile(cam_deltas_path):
+        return False
+    with open(cam_deltas_path) as f:
+        data = json.load(f)
+    for bd in data.get("base_deltas", []):
+        label = format_delta_label(bd)
+        for demo in demo_names:
+            if not os.path.isdir(os.path.join(rendered_robot_dir, demo, label)):
+                return False
+    return True
 
-# ---------------------------------------------------------------------------
-# Camera delta application
-# ---------------------------------------------------------------------------
 
 def apply_cam_delta(pose34, delta, scale=1.0):
-    """Apply [dx, dy, dz, yaw] delta to a 3x4 c2w pose.
-
-    Camera-frame convention (from render_scene_images.py):
-      - Translation [dx,dy,dz]*scale applied in camera-local frame using original rotation
-      - Yaw (radians) applied as post-multiply rotation about camera Y axis
-      - Order: translate first (in original frame), then rotate
-
-    Args:
-        pose34: [3, 4] cam-to-world matrix
-        delta: [dx, dy, dz, yaw] camera delta
-        scale: multiplier for translation components (not yaw)
-
-    Returns:
-        [3, 4] perturbed cam-to-world matrix
-    """
-    dx, dy, dz, yaw = delta
-    R_wc = pose34[:3, :3].astype(np.float32)
-    t_wc = pose34[:3, 3].astype(np.float32)
-
-    # 1. Translate in camera-local frame (using original R)
-    delta_cam = np.array([dx, dy, dz], dtype=np.float32) * scale
-    t_new = t_wc + R_wc @ delta_cam
-
-    # 2. Rotate: post-multiply yaw about camera Y
-    R_delta = Rotation.from_euler('y', yaw, degrees=False).as_matrix().astype(np.float32)
-    R_new = R_wc @ R_delta
-
-    pose_new = np.zeros((3, 4), dtype=np.float32)
-    pose_new[:3, :3] = R_new
-    pose_new[:3, 3] = t_new
-    return pose_new
-
-
-def apply_cam_delta_full_rotation(pose34, delta, scale=1.0):
     """Apply [tx, ty, tz, rx, ry, rz] delta to a 3x4 c2w pose.
 
-    Full-rotation variant: instead of yaw-only, applies a full 3-axis rotation.
-
-    Delta components (all in camera-local optical frame):
-      - Translation [tx, ty, tz] scaled by `scale`, applied in camera-local frame
-      - Rotation [rx, ry, rz] Euler xyz angles in **degrees**, not scaled
-
-    The rotation was computed as:
-      R_delta_opt = USD_TO_OPT @ (R_before.inv() * R_after) @ USD_TO_OPT.T
-      euler_opt   = Rotation.from_matrix(R_delta_opt).as_euler('xyz', degrees=True)
-
-    Args:
-        pose34: [3, 4] cam-to-world matrix
-        delta: [tx, ty, tz, rx, ry, rz] camera delta
-        scale: multiplier for translation components (not rotation)
-
-    Returns:
-        [3, 4] perturbed cam-to-world matrix
+    Translation [tx,ty,tz]*scale in camera-local frame, rotation [rx,ry,rz]
+    Euler xyz degrees post-multiplied in camera frame.
     """
     tx, ty, tz, rx, ry, rz = delta
     R_wc = pose34[:3, :3].astype(np.float32)
     t_wc = pose34[:3, 3].astype(np.float32)
 
-    # 1. Translate in camera-local frame (using original R)
     delta_cam = np.array([tx, ty, tz], dtype=np.float32) * scale
     t_new = t_wc + R_wc @ delta_cam
 
-    # 2. Full rotation: post-multiply in camera frame
     R_delta = Rotation.from_euler('xyz', [rx, ry, rz], degrees=True).as_matrix().astype(np.float32)
     R_new = R_wc @ R_delta
 
@@ -269,27 +126,22 @@ def apply_cam_delta_full_rotation(pose34, delta, scale=1.0):
     pose_new[:3, 3] = t_new
     return pose_new
 
-
-# ---------------------------------------------------------------------------
-# Per-demo processing
-# ---------------------------------------------------------------------------
-
 def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  cam_deltas, base_deltas, method, ref_cam,
                  runner, cfg_gsplat, K, height, width,
                  robot_demo_dir, robot_offset, has_robot,
                  frames_dir, videos_dir,
                  delta_scale, obj_alpha, robot_alpha, depth_scale,
-                 use_depth, save_frames, save_videos, fps):
-    """Render composed frames at camera-delta perturbed poses for one demo.
-
-    For each camera delta, iterates over all sampled frames, applies the delta,
-    renders scene+object (+ optional robot), and saves images/videos.
-    Base deltas are used for output directory naming.
-    """
+                 use_depth, save_frames, save_videos, fps,
+                 save_h5=False, source_dsets=None, h5_out_dir=None,
+                 overwrite_h5=False, all_common_frames=None):
+    """Render composed frames at camera-delta perturbed poses for one demo."""
     if save_videos:
         demo_videos_dir = os.path.join(videos_dir, demo_name)
         os.makedirs(demo_videos_dir, exist_ok=True)
+
+    # Build set of sampled frames for PNG/video output
+    sampled_set = set(common_frames)
 
     for delta_i, cam_delta in enumerate(cam_deltas):
         # Use base_delta values for labeling, camera delta for rendering
@@ -309,9 +161,29 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             if robot_delta_dir is not None:
                 robot_delta_frames = get_robot_frames(robot_delta_dir)
 
-        # When robot_dir exists, only render frames that are in robot_dir.
-        # Skip delta entirely if no robot subdir or no matching frames.
-        if has_robot:
+        # --- HDF5 writer setup ---
+        h5_writer = None
+        if save_h5 and base_delta is not None:
+            h5_writer = HDF5Writer(h5_out_dir, demo_name, base_delta, overwrite_h5)
+            if h5_writer.should_skip():
+                print(f"  [SKIP-H5] {demo_name} {delta_label}: h5 already complete", flush=True)
+                h5_writer = None  # still render for PNG/video if needed
+                if not save_frames and not save_videos:
+                    continue
+
+        # --- Determine which frames to iterate ---
+        if save_h5 and h5_writer is not None:
+            # h5 mode: iterate ALL frames (no sampling)
+            # Require robot frames for every frame — skip delta if any are missing
+            required_local = {f - robot_offset for f in all_common_frames}
+            missing = required_local - robot_delta_frames
+            if missing:
+                print(f"  [SKIP] {demo_name} {delta_label}: {len(missing)} robot frames missing for h5, skipping delta", flush=True)
+                h5_writer = None
+                continue
+            delta_frames = all_common_frames
+        elif has_robot:
+            # Non-h5 robot mode: only frames present in robot dir
             if not robot_delta_frames:
                 print(f"  [SKIP] {demo_name} {delta_label}: no robot dir/frames, skipping delta", flush=True)
                 continue
@@ -326,100 +198,115 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
         else:
             delta_frames = common_frames
 
-        for frame_idx in tqdm(delta_frames, desc=f"  {demo_name} {delta_label}", leave=False):
-            # Get original poses
-            scene_c2w = scene_pose_dict[frame_idx]
-            obj_c2w = obj_pose_dict[frame_idx]
+        # --- Open h5 file ---
+        if h5_writer is not None:
+            gen_start = delta_frames[0] - robot_offset
+            gen_end = delta_frames[-1] + 1 - robot_offset
+            try:
+                h5_writer.open(source_dsets, gen_start, gen_end, height, width)
+            except Exception as e:
+                print(f"  [ERROR] {demo_name} {delta_label}: failed to open h5: {e}", flush=True)
+                h5_writer = None
 
-            # Compute T_WO from original (unperturbed) poses
-            T_WC = np.eye(4)
-            T_WC[:3, :] = scene_c2w[:3, :]
-            T_OC = obj_c2w.astype(np.float64)
-            T_WO = compute_T_WO(T_WC, T_OC)
+        try:
+            for frame_idx in tqdm(delta_frames, desc=f"  {demo_name} {delta_label}", leave=False):
+                # Get original poses
+                scene_c2w = scene_pose_dict[frame_idx]
+                obj_c2w = obj_pose_dict[frame_idx]
 
-            # Apply camera delta to scene pose
-            if len(cam_delta) == 6:
-                perturbed_pose34 = apply_cam_delta_full_rotation(scene_c2w[:3, :], cam_delta, delta_scale)
-            else:
+                # Compute T_WO from original (unperturbed) poses
+                T_WC = np.eye(4)
+                T_WC[:3, :] = scene_c2w[:3, :]
+                T_OC = obj_c2w.astype(np.float64)
+                T_WO = compute_T_WO(T_WC, T_OC)
+
+                # Apply camera delta to scene pose
                 perturbed_pose34 = apply_cam_delta(scene_c2w[:3, :], cam_delta, delta_scale)
 
-            # Always render with depth for composed depth map
-            scene_bgr, scene_depth, obj_rgb, obj_alpha_arr, obj_depth = \
-                render_composed_frame_with_depth(
-                    method, ref_cam, perturbed_pose34,
-                    runner, cfg_gsplat, K, height, width, T_WO)
+                # Always render with depth for composed depth map
+                scene_bgr, scene_depth, obj_rgb, obj_alpha_arr, obj_depth = \
+                    render_composed_frame_with_depth(
+                        method, ref_cam, perturbed_pose34,
+                        runner, cfg_gsplat, K, height, width, T_WO)
 
-            scene_depth_scaled = scene_depth / depth_scale
-            obj_depth_scaled = obj_depth / depth_scale
-           # import pdb; pdb.set_trace()
-            # Render composed frame (with or without robot)
-            if has_robot and robot_delta_dir is not None:
-                # Check if robot frame exists for this delta
-                local_robot_idx = frame_idx - robot_offset
-                robot_bgr = None
-                if local_robot_idx in robot_delta_frames:
-                    robot_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}.png")
-                    robot_bgr = cv2.imread(robot_path)
+                scene_depth_scaled = scene_depth / depth_scale
+                obj_depth_scaled = obj_depth / depth_scale
 
-                if robot_bgr is not None and use_depth:
-                    # Depth-aware compositing
-                    mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
-                    robot_mask = np.load(mask_path)
-                    depth_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_depth.npy")
-                    robot_depth = np.load(depth_path)
+                # Track robot mask for h5 output
+                cur_robot_mask = np.zeros((height, width), dtype=np.uint8)
 
-                    result_bgr, composed_depth = composite_with_depth(
-                        scene_bgr, scene_depth_scaled,
-                        obj_rgb, obj_alpha_arr, obj_depth_scaled,
-                        robot_bgr, robot_mask, robot_depth,
-                        obj_alpha, robot_alpha)
+                # Render composed frame (with or without robot)
+                if has_robot and robot_delta_dir is not None:
+                    local_robot_idx = frame_idx - robot_offset
+                    robot_bgr = None
+                    if local_robot_idx in robot_delta_frames:
+                        robot_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}.png")
+                        robot_bgr = cv2.imread(robot_path)
 
-                elif robot_bgr is not None:
-                    # Naive compositing (no depth test for robot)
-                    merged_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
-                    mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
-                    robot_mask = np.load(mask_path)
-                    result_bgr = composite_robot(merged_bgr, robot_bgr, robot_alpha, robot_mask)
+                    if robot_bgr is not None and use_depth:
+                        mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
+                        cur_robot_mask = np.load(mask_path)
+                        depth_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_depth.npy")
+                        robot_depth = np.load(depth_path)
 
-                    # Compose depth: object over scene
-                    alpha_2d = obj_alpha_arr[..., 0]
-                    composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
+                        result_bgr, composed_depth = composite_with_depth(
+                            scene_bgr, scene_depth_scaled,
+                            obj_rgb, obj_alpha_arr, obj_depth_scaled,
+                            robot_bgr, cur_robot_mask, robot_depth,
+                            obj_alpha, robot_alpha)
+
+                    elif robot_bgr is not None:
+                        merged_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
+                        mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
+                        cur_robot_mask = np.load(mask_path)
+                        result_bgr = composite_robot(merged_bgr, robot_bgr, robot_alpha, cur_robot_mask)
+                        alpha_2d = obj_alpha_arr[..., 0]
+                        composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
+                    else:
+                        result_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
+                        alpha_2d = obj_alpha_arr[..., 0]
+                        composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
                 else:
-                    # Robot frame missing, render without
                     result_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
                     alpha_2d = obj_alpha_arr[..., 0]
                     composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
-            else:
-                # No robot
-                result_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
-                alpha_2d = obj_alpha_arr[..., 0]
-                composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
 
-            # Save frame and depth (using local frame index within demo)
-            if save_frames:
-                local_idx = frame_idx - robot_offset
-                cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx:06d}.png"), result_bgr)
-                np.save(os.path.join(delta_frames_dir, f"{local_idx:06d}_depth.npy"), composed_depth)
+                # --- Write to h5 ---
+                if h5_writer is not None:
+                    local_idx = frame_idx - robot_offset - gen_start
+                    rgb_uint8 = result_bgr[:, :, ::-1]  # BGR → RGB
+                    h5_writer.write_frame(local_idx, rgb_uint8, composed_depth,
+                                          cur_robot_mask.astype(np.uint8))
+                    source_idx = frame_idx - robot_offset
+                    h5_writer.write_ee_pose(local_idx, source_dsets["left"][source_idx],
+                                            base_delta)
 
-            # Collect for video (BGR → RGB → PIL)
-            frames_pil.append(Image.fromarray(result_bgr[:, :, ::-1]))
+                # --- Save PNG/depth (only for sampled frames) ---
+                if save_frames and frame_idx in sampled_set:
+                    local_idx_png = frame_idx - robot_offset
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}.png"), result_bgr)
+                    np.save(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth.npy"), composed_depth)
 
-        # Save per-delta video
-        if save_videos and frames_pil:
-            mp4_path = save_mp4_and_frames(
-                frames_pil, demo_videos_dir, demo_name, delta_label,
-                save_frames=False, fps=fps)
-            print(f"  [INFO] Saved {mp4_path}", flush=True)
+                # Collect for video (only for sampled frames)
+                if frame_idx in sampled_set:
+                    frames_pil.append(Image.fromarray(result_bgr[:, :, ::-1]))
+
+            # Save per-delta video
+            if save_videos and frames_pil:
+                mp4_path = save_mp4_and_frames(
+                    frames_pil, demo_videos_dir, demo_name, delta_label,
+                    save_frames=False, fps=fps)
+                print(f"  [INFO] Saved {mp4_path}", flush=True)
+
+        finally:
+            if h5_writer is not None:
+                h5_writer.close()
 
     # Save which deltas were used
     deltas_dir = os.path.join(os.path.dirname(frames_dir), "cam_deltas", demo_name)
     os.makedirs(deltas_dir, exist_ok=True)
     np.save(os.path.join(deltas_dir, "cam_deltas.npy"), np.array(cam_deltas))
 
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main():
     cfg = load_config_and_args()
@@ -428,18 +315,46 @@ def main():
     for k, v in cfg.items():
         print(f"  {k}: {v}", flush=True)
 
-    # Load camera deltas and base deltas
+    # Load demo frame boundaries first (needed for IK pipeline call)
+    with open(cfg["start_stop_json"]) as f:
+        start_stop = json.load(f)
+
+    demo_names = cfg["demo_names"] if cfg["demo_names"] else list(start_stop.keys())
+
+    # IK pipeline: render robot images and generate cam_deltas.json before synthesis
+    cfg.setdefault("ik_root_out_dir", os.path.join(cfg["out_dir"], "robot_renderings"))
+    if cfg.get("render_robot", False):
+        assert cfg.get("ik_data_dir"), "ik_data_dir is required when render_robot=True"
+        assert cfg.get("ik_conda_env"), "ik_conda_env is required when render_robot=True"
+        os.makedirs(cfg["ik_root_out_dir"], exist_ok=True)
+
+        ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
+            os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+        rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+        ik_complete = _check_ik_output(ik_cam_deltas_path, rendered_robot_dir, demo_names)
+        if not cfg.get("ik_overwrite", False) and ik_complete:
+            print(f"[INFO] IK output already complete, skipping IK pipeline", flush=True)
+        else:
+            call_ik_pipeline(cfg, demo_names)
+
+        # Update cam_deltas_json to the file written by IK pipeline (contains final cam_deltas)
+        ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
+            os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+        assert os.path.isfile(ik_cam_deltas_out), \
+            f"IK pipeline did not produce expected cam_deltas file: {ik_cam_deltas_out}"
+        cfg["cam_deltas_json"] = ik_cam_deltas_out
+        print(f"[INFO] Updated cam_deltas_json → {ik_cam_deltas_out}", flush=True)
+
+        # Auto-enable robot compositing from IK output directory
+        # IK pipeline writes frames under <ik_root_out_dir>/rendered_robot/
+        cfg["robot_dir"] = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+
+    # Load camera deltas and base deltas (from possibly updated cam_deltas_json)
     with open(cfg["cam_deltas_json"]) as f:
         deltas_data = json.load(f)
     cam_deltas = np.array(deltas_data["cam_deltas"])
     base_deltas = np.array(deltas_data.get("base_deltas", []))
     print(f"[INFO] Loaded {len(cam_deltas)} camera deltas and {len(base_deltas)} base deltas", flush=True)
-
-    # Load demo frame boundaries
-    with open(cfg["start_stop_json"]) as f:
-        start_stop = json.load(f)
-
-    demo_names = cfg["demo_names"] if cfg["demo_names"] else list(start_stop.keys())
 
     # Build per-frame pose dicts
     print("[INFO] Loading scene poses...", flush=True)
@@ -471,6 +386,19 @@ def main():
     # Check robot availability
     has_robot_global = cfg["robot_dir"] is not None and os.path.isdir(cfg.get("robot_dir", ""))
 
+    # HDF5 mode validation
+    save_h5 = cfg["save_h5"]
+    h5_out_dir = cfg["h5_out_dir"] or os.path.join(out_dir, "h5_saved")
+    if save_h5:
+        assert cfg["source_h5_dir"] is not None, \
+            "--source_h5_dir is required when --save_h5 is enabled"
+        assert os.path.isdir(cfg["source_h5_dir"]), \
+            f"source_h5_dir does not exist: {cfg['source_h5_dir']}"
+        assert has_robot_global, \
+            "robot_dir must exist when --save_h5 is enabled"
+        os.makedirs(h5_out_dir, exist_ok=True)
+        print(f"[INFO] HDF5 output enabled → {h5_out_dir}", flush=True)
+
     # Compute robot_offset per demo (same logic as reconstruct_scene_object_robot.py).
     # Always built so frame naming uses local (demo-relative) indices matching robot files.
     sorted_demos = sorted(start_stop.keys(), key=lambda k: start_stop[k][0])
@@ -487,7 +415,7 @@ def main():
         runner, cfg_gsplat = load_runner(cfg["object_ckpt"], cfg["object_data_dir"], out_dir)
         K, height, width = get_intrinsics(runner)
         print(f"[INFO] Object render size: {width}x{height}", flush=True)
-        
+
         demos_processed = 0
         for demo_name in tqdm(demo_names, desc="Demos"):
             if demo_name not in start_stop:
@@ -500,7 +428,7 @@ def main():
             # Find common frames with both scene + object poses
             scene_frames = {f for f in scene_pose_dict if man_start <= f < end_exclusive}
             obj_frames = {f for f in obj_pose_dict if man_start <= f < end_exclusive}
-            common_frames = sorted(scene_frames & obj_frames)
+            all_common_frames = sorted(scene_frames & obj_frames)
 
             # Check robot availability for this demo
             has_robot = False
@@ -512,30 +440,51 @@ def main():
                     robot_demo_dir = candidate
                     has_robot = True
 
-            if not common_frames:
+            # Validate robot dir exists for this demo when save_h5
+            if save_h5 and not has_robot:
+                print(f"[ERROR] {demo_name}: robot_dir/{demo_name} missing but save_h5 requires it, skipping.", flush=True)
+                continue
+
+            if not all_common_frames:
                 print(f"[SKIP] {demo_name}: no common frames in range "
                       f"[{man_start}, {end_exclusive})", flush=True)
                 continue
 
-            # Skip initial frames
+            # Sampled frames for PNG/video output
+            sampled_frames = list(all_common_frames)
             skip_n = cfg["skip_initial_frames"]
             if skip_n > 0:
-                common_frames = common_frames[skip_n:]
-
-            # Sample frames
+                sampled_frames = sampled_frames[skip_n:]
             sample_rate = cfg["sample_rate"]
             if sample_rate > 1:
-                common_frames = common_frames[::sample_rate]
+                sampled_frames = sampled_frames[::sample_rate]
 
-            if not common_frames:
+            if not sampled_frames and not save_h5:
                 print(f"[SKIP] {demo_name}: no frames after sampling", flush=True)
                 continue
 
-            print(f"[INFO] {demo_name}: {len(common_frames)} frames, "
+            # Load source h5 datasets for this demo (once per demo)
+            source_dsets = None
+            if save_h5:
+                h5_src_path = os.path.join(cfg["source_h5_dir"], f"{demo_name}.h5")
+                if not os.path.isfile(h5_src_path):
+                    print(f"[ERROR] {demo_name}: source h5 not found at {h5_src_path}, skipping.", flush=True)
+                    continue
+                with h5py.File(h5_src_path, "r") as hf:
+                    source_dsets = {
+                        "left": hf["obs"]["left"][...],
+                        "right": hf["obs"]["right"][...],
+                        "actions": hf["actions"][...],
+                    }
+                print(f"[INFO] Loaded source h5: {h5_src_path} "
+                      f"(left={source_dsets['left'].shape}, actions={source_dsets['actions'].shape})", flush=True)
+
+            print(f"[INFO] {demo_name}: {len(all_common_frames)} total frames, "
+                  f"{len(sampled_frames)} sampled, "
                   f"{len(cam_deltas)} deltas, robot={'yes' if has_robot else 'no'}", flush=True)
 
             process_demo(
-                demo_name, common_frames, scene_pose_dict, obj_pose_dict,
+                demo_name, sampled_frames, scene_pose_dict, obj_pose_dict,
                 cam_deltas, base_deltas, method, ref_cam,
                 runner, cfg_gsplat, K, height, width,
                 robot_demo_dir, offset, has_robot,
@@ -548,6 +497,11 @@ def main():
                 save_frames=cfg["save_frames"],
                 save_videos=cfg["save_videos"],
                 fps=cfg["fps"],
+                save_h5=save_h5,
+                source_dsets=source_dsets,
+                h5_out_dir=h5_out_dir,
+                overwrite_h5=cfg["overwrite_h5"],
+                all_common_frames=all_common_frames,
             )
             demos_processed += 1
 

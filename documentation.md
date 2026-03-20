@@ -79,18 +79,22 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 **`render_cam_delta_nvs.py`** - Camera-delta NVS: scene + object (+ optional robot) at perturbed camera poses
 - **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `cam_base_deltas.json`, `global_start_end_frames.json`; optionally `robot_dir/demo_*/` for robot compositing
 - **Config**: YAML config (all fields overridable via CLI)
-- **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`
-- **Camera delta conventions** (auto-detected by length):
-  - 4-element `[dx, dy, dz, yaw]`: translation in camera optical frame (right/down/forward), yaw in radians about camera Y. `dx,dy,dz` scaled by `delta_scale`; yaw not scaled
-  - 6-element `[tx, ty, tz, rx, ry, rz]`: translation in camera optical frame + full Euler xyz rotation in **degrees**. Translation scaled by `delta_scale`; rotation not scaled
-  - Both: translate first, then rotate: `t_new = t + R_old @ (delta_t * s)`, `R_new = R_old @ R_delta`
+- **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`, `--save_h5`, `--source_h5_dir`, `--h5_out_dir`, `--overwrite_h5`, `--render_robot`, `--use_rpc`, `--ik_root_out_dir`
+- **Camera delta convention**: 6-element `[tx, ty, tz, rx, ry, rz]` — translation in camera optical frame scaled by `delta_scale`, rotation as Euler xyz in degrees (not scaled). `t_new = t + R_old @ (delta_t * s)`, `R_new = R_old @ R_delta`
 - **Compositing**: same as `reconstruct_scene_object_robot.py` — depth-based by default; robot optional
-- **Output**: `out_dir/frames/demo_name/XXXXXX_delta_I.png`, `out_dir/videos/demo_name/demo_name_delta_I.mp4`, `out_dir/cam_deltas/demo_name/cam_deltas.npy`
+- **HDF5 output** (`--save_h5`): produces per-(demo, delta) HDF5 files matching the IK pipeline format. Requires `--source_h5_dir` (directory with source `demo_*.h5` files) and `robot_dir` to be set. When enabled, all frames are rendered (ignoring `sample_rate`/`skip_initial_frames` for h5; PNG/video sampling still applies). EE poses are rebased via `processing_utils/rebase_utils.py` (pure numpy/scipy, no OmniGibson dependency). Output: `h5_out_dir/demo_{name}_pose_{dx}_{dy}_{dz}_{yaw}.h5` with `obs/{left,right,left_original,tiago_head_image,robot_depth,robot_mask}`, `actions`, `actions_original`
+- **IK pipeline integration** (`render_robot: true`): calls `ik_pipeline_rpc.py` (or `ik_pipeline.py` when `use_rpc: false`) before synthesis. Renders robot images to `ik_root_out_dir/rendered_robot/<demo>/<delta_label>/`, writes `cam_deltas.json` there, then sets `robot_dir = ik_root_out_dir/rendered_robot` automatically. Skips IK if `ik_overwrite: false` and output already exists (checks `cam_deltas.json` + all per-demo/delta dirs). Key IK config fields: `ik_conda_env` (required), `ik_data_dir` (required), `cam_extrinsics_json`, `cam_offset_json`, `ik_root_out_dir` (default: `out_dir/robot_renderings`), `ik_single_frame` (render 1 frame per delta)
+- **Output**: `out_dir/frames/demo_name/XXXXXX_delta_I.png`, `out_dir/videos/demo_name/demo_name_delta_I.mp4`, `out_dir/cam_deltas/demo_name/cam_deltas.npy`, `out_dir/h5_saved/demo_*_pose_*.h5` (when `--save_h5`)
 - **Usage**:
   ```bash
   CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
   python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
     [--sample_rate 10] [--delta_scale 19.6] [--save_videos]
+
+  # With HDF5 output:
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
+    --save_h5 --source_h5_dir /path/to/original_il_data [--overwrite_h5]
   ```
 
 **`circular_trajectory_sampler.py`** - Offline circular trajectory sampler (no OmniGibson)
@@ -134,6 +138,9 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 
 ### `processing_utils/object_render_utils.py`
 - `load_runner()`, `render_single_pose()`, `composite_frame()`, `log_video_to_wandb()`
+
+### `processing_utils/config_utils.py`
+- `load_config_and_args()` — YAML config + CLI override loader for `render_cam_delta_nvs.py`
 
 ### `processing_utils/compose_utils.py`
 - `compute_T_WO()`, `derive_object_pose()` — object pose derivation from scene/object c2w
@@ -268,6 +275,11 @@ python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
 python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
   [--sample_rate 10] [--delta_scale 19.6] [--save_videos] [--no_depth]
+
+# Camera-delta NVS with HDF5 output (rebased EE poses + actions)
+CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
+  --save_h5 --source_h5_dir /path/to/original_il_data [--overwrite_h5]
 
 # Per-demo scene+object+robot reconstruction (depth compositing on by default)
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat_wg \
