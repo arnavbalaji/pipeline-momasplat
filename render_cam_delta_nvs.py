@@ -11,7 +11,7 @@ Usage:
 """
 
 import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import json
 import os
@@ -354,7 +354,13 @@ def main():
     if cfg.get("wandb_project"):
         import wandb
         run_name = cfg.get("wandb_run_name") or os.path.basename(cfg["out_dir"])
-        wandb_run = wandb.init(project=cfg["wandb_project"], name=run_name, config=cfg)
+        wandb_run = wandb.init(
+            project=cfg["wandb_project"],
+            name=run_name,
+            id=cfg.get("wandb_run_id") or None,
+            resume="allow",
+            config=cfg,
+        )
         print(f"[INFO] wandb run: {wandb_run.url}", flush=True)
 
     # Load demo frame boundaries first (needed for IK pipeline call)

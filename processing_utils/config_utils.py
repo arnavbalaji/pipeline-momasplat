@@ -58,6 +58,8 @@ def load_config_and_args():
                         help="Wandb project name (set to enable logging)")
     parser.add_argument("--wandb_run_name", default=None,
                         help="Wandb run name (default: basename of out_dir)")
+    parser.add_argument("--wandb_run_id", default=None,
+                        help="Wandb run ID for resuming/sharing a run across instances")
 
     cli = parser.parse_args()
 
@@ -99,6 +101,8 @@ def load_config_and_args():
         cfg["wandb_project"] = cli.wandb_project
     if cli.wandb_run_name is not None:
         cfg["wandb_run_name"] = cli.wandb_run_name
+    if cli.wandb_run_id is not None:
+        cfg["wandb_run_id"] = cli.wandb_run_id
 
     # Defaults
     cfg.setdefault("delta_scale", 19.6)
@@ -140,7 +144,7 @@ def load_config_and_args():
     cfg.setdefault("ik_host", "127.0.0.1")
     cfg.setdefault("ik_port", 5556)
     cfg.setdefault("ik_connect_retry_interval", 5.0)
-    cfg.setdefault("ik_real_scene", True)
+    cfg.setdefault("ik_real_scene", False)
     cfg.setdefault("ik_resolution", 1080)
 
     # Delta subsampling default
@@ -149,5 +153,6 @@ def load_config_and_args():
     # Wandb defaults
     cfg.setdefault("wandb_project", None)
     cfg.setdefault("wandb_run_name", None)
+    cfg.setdefault("wandb_run_id", None)
 
     return cfg
