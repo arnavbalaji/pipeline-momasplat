@@ -49,6 +49,16 @@ def load_config_and_args():
     parser.add_argument("--ik_root_out_dir", default=None,
                         help="Output dir for IK pipeline robot images; defaults to out_dir/robot_renderings")
 
+    # Delta subsampling
+    parser.add_argument("--max_deltas", type=int, default=None,
+                        help="Max deltas per demo (evenly subsample if more)")
+
+    # Wandb logging
+    parser.add_argument("--wandb_project", default=None,
+                        help="Wandb project name (set to enable logging)")
+    parser.add_argument("--wandb_run_name", default=None,
+                        help="Wandb run name (default: basename of out_dir)")
+
     cli = parser.parse_args()
 
     with open(cli.config) as f:
@@ -83,6 +93,12 @@ def load_config_and_args():
         cfg["use_rpc"] = True
     if cli.ik_root_out_dir is not None:
         cfg["ik_root_out_dir"] = cli.ik_root_out_dir
+    if cli.max_deltas is not None:
+        cfg["max_deltas"] = cli.max_deltas
+    if cli.wandb_project is not None:
+        cfg["wandb_project"] = cli.wandb_project
+    if cli.wandb_run_name is not None:
+        cfg["wandb_run_name"] = cli.wandb_run_name
 
     # Defaults
     cfg.setdefault("delta_scale", 19.6)
@@ -124,7 +140,14 @@ def load_config_and_args():
     cfg.setdefault("ik_host", "127.0.0.1")
     cfg.setdefault("ik_port", 5556)
     cfg.setdefault("ik_connect_retry_interval", 5.0)
-    cfg.setdefault("ik_real_scene", False)
+    cfg.setdefault("ik_real_scene", True)
     cfg.setdefault("ik_resolution", 1080)
+
+    # Delta subsampling default
+    cfg.setdefault("max_deltas", None)
+
+    # Wandb defaults
+    cfg.setdefault("wandb_project", None)
+    cfg.setdefault("wandb_run_name", None)
 
     return cfg

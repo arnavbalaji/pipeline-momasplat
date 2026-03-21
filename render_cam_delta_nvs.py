@@ -55,7 +55,7 @@ def format_delta_label(delta):
     for v in delta:
         v = round(v, 4)
         if v == 0:
-            v = 0.0          # canonicalize -0.0 → 0.0
+            v = 0.0          # canonicalize -0.0 -> 0.0
         parts.append(str(int(v)) if v == int(v) else str(v))
     return "_".join(parts)
 
@@ -138,9 +138,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  overwrite_h5=False, all_common_frames=None,
                  wandb_run=None):
     """Render composed frames at camera-delta perturbed poses for one demo."""
-    if save_videos:
-        demo_videos_dir = os.path.join(videos_dir, demo_name)
-        os.makedirs(demo_videos_dir, exist_ok=True)
+    demo_videos_dir = os.path.join(videos_dir, demo_name) if save_videos else None
 
     # Build set of sampled frames for PNG/video output
     sampled_set = set(common_frames)
@@ -177,7 +175,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
         # --- Determine which frames to iterate ---
         if save_h5 and h5_writer is not None:
             # h5 mode: iterate ALL frames (no sampling)
-            # Require robot frames for every frame — skip delta if any are missing
+            # Require robot frames for every frame -- skip delta if any are missing
             required_local = {f - robot_offset for f in all_common_frames}
             missing = required_local - robot_delta_frames
             if missing:
@@ -248,11 +246,19 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                         robot_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}.png")
                         robot_bgr = cv2.imread(robot_path)
 
+                    # Resize robot images to match scene resolution if needed
+                    if robot_bgr is not None and (robot_bgr.shape[0] != height or robot_bgr.shape[1] != width):
+                        robot_bgr = cv2.resize(robot_bgr, (width, height), interpolation=cv2.INTER_AREA)
+
                     if robot_bgr is not None and use_depth:
                         mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
                         cur_robot_mask = np.load(mask_path)
                         depth_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_depth.npy")
                         robot_depth = np.load(depth_path)
+                        if cur_robot_mask.shape != (height, width):
+                            cur_robot_mask = cv2.resize(cur_robot_mask, (width, height), interpolation=cv2.INTER_NEAREST)
+                        if robot_depth.shape != (height, width):
+                            robot_depth = cv2.resize(robot_depth, (width, height), interpolation=cv2.INTER_NEAREST)
 
                         result_bgr, composed_depth = composite_with_depth(
                             scene_bgr, scene_depth_scaled,
@@ -264,6 +270,8 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                         merged_bgr = composite_frame(obj_rgb, obj_alpha_arr, scene_bgr)
                         mask_path = os.path.join(robot_delta_dir, f"{local_robot_idx:06d}_robot_mask.npy")
                         cur_robot_mask = np.load(mask_path)
+                        if cur_robot_mask.shape != (height, width):
+                            cur_robot_mask = cv2.resize(cur_robot_mask, (width, height), interpolation=cv2.INTER_NEAREST)
                         result_bgr = composite_robot(merged_bgr, robot_bgr, robot_alpha, cur_robot_mask)
                         alpha_2d = obj_alpha_arr[..., 0]
                         composed_depth = np.where(alpha_2d > 0, obj_depth_scaled, scene_depth_scaled)
@@ -279,7 +287,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                 # --- Write to h5 ---
                 if h5_writer is not None:
                     local_idx = frame_idx - robot_offset - gen_start
-                    rgb_uint8 = result_bgr[:, :, ::-1]  # BGR → RGB
+                    rgb_uint8 = result_bgr[:, :, ::-1]  # BGR -> RGB
                     h5_writer.write_frame(local_idx, rgb_uint8, composed_depth,
                                           cur_robot_mask.astype(np.uint8))
                     source_idx = frame_idx - robot_offset
@@ -298,6 +306,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
 
             # Save per-delta video
             if save_videos and frames_pil:
+                os.makedirs(demo_videos_dir, exist_ok=True)
                 mp4_path = save_mp4_and_frames(
                     frames_pil, demo_videos_dir, demo_name, delta_label,
                     save_frames=False, fps=fps)
@@ -354,40 +363,97 @@ def main():
 
     demo_names = cfg["demo_names"] if cfg["demo_names"] else list(start_stop.keys())
 
-    # IK pipeline: render robot images and generate cam_deltas.json before synthesis
+    # Load camera deltas and base deltas -- detect flat vs per-demo format
+    with open(cfg["cam_deltas_json"]) as f:
+        deltas_data = json.load(f)
+
+    if "cam_deltas" in deltas_data:
+        # Flat format: same deltas for all demos
+        per_demo_deltas = None
+        cam_deltas = np.array(deltas_data["cam_deltas"])
+        base_deltas = np.array(deltas_data.get("base_deltas", []))
+        print(f"[INFO] Loaded {len(cam_deltas)} camera deltas (flat format)", flush=True)
+    else:
+        # Per-demo format: {demo_name: {cam_deltas, base_deltas, centroid_world, ...}}
+        per_demo_deltas = deltas_data
+        cam_deltas = None
+        base_deltas = None
+        demo_keys = list(per_demo_deltas.keys())
+        n_deltas = len(per_demo_deltas[demo_keys[0]].get("cam_deltas", []))
+        print(f"[INFO] Loaded per-demo deltas for {len(demo_keys)} demos "
+              f"({n_deltas} deltas each, per-demo format)", flush=True)
+
+    # Subsample deltas if max_deltas is set
+    max_deltas = cfg.get("max_deltas")
+    if max_deltas:
+        if per_demo_deltas is not None:
+            for demo_key in per_demo_deltas:
+                cd = per_demo_deltas[demo_key]["cam_deltas"]
+                bd = per_demo_deltas[demo_key].get("base_deltas", [])
+                if len(cd) > max_deltas:
+                    indices = np.linspace(0, len(cd) - 1, max_deltas, dtype=int).tolist()
+                    per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
+                    if bd:
+                        per_demo_deltas[demo_key]["base_deltas"] = [bd[i] for i in indices]
+            print(f"[INFO] Subsampled to {max_deltas} deltas per demo", flush=True)
+        else:
+            if len(cam_deltas) > max_deltas:
+                indices = np.linspace(0, len(cam_deltas) - 1, max_deltas, dtype=int).tolist()
+                cam_deltas = cam_deltas[indices]
+                if len(base_deltas) > 0:
+                    base_deltas = base_deltas[indices]
+                print(f"[INFO] Subsampled to {max_deltas} deltas", flush=True)
+
+    # IK pipeline: render robot images before synthesis
     cfg.setdefault("ik_root_out_dir", os.path.join(cfg["out_dir"], "robot_renderings"))
     if cfg.get("render_robot", False):
         assert cfg.get("ik_data_dir"), "ik_data_dir is required when render_robot=True"
         assert cfg.get("ik_conda_env"), "ik_conda_env is required when render_robot=True"
         os.makedirs(cfg["ik_root_out_dir"], exist_ok=True)
 
-        ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
-            os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
-        rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
-        ik_complete = _check_ik_output(ik_cam_deltas_path, rendered_robot_dir, demo_names)
-        if not cfg.get("ik_overwrite", False) and ik_complete:
-            print(f"[INFO] IK output already complete, skipping IK pipeline", flush=True)
+        if per_demo_deltas is not None:
+            # Per-demo format: call IK pipeline once per demo with demo-specific deltas
+            rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+            for demo in demo_names:
+                if demo not in per_demo_deltas:
+                    continue
+                # Skip if output already exists and ik_overwrite is false
+                demo_robot_dir = os.path.join(rendered_robot_dir, demo)
+                if not cfg.get("ik_overwrite", False) and os.path.isdir(demo_robot_dir) and \
+                        len(os.listdir(demo_robot_dir)) > 0:
+                    print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)
+                    continue
+                temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
+                with open(temp_json, "w") as f:
+                    json.dump({
+                        "base_deltas": per_demo_deltas[demo]["base_deltas"],
+                        "cam_deltas": per_demo_deltas[demo]["cam_deltas"],
+                    }, f)
+                cfg_copy = dict(cfg)
+                cfg_copy["cam_deltas_json"] = temp_json
+                call_ik_pipeline(cfg_copy, [demo])
+                print(f"[INFO] IK pipeline completed for {demo}", flush=True)
         else:
-            call_ik_pipeline(cfg, demo_names)
+            # Flat format: call IK pipeline once for all demos
+            ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
+                os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+            rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+            ik_complete = _check_ik_output(ik_cam_deltas_path, rendered_robot_dir, demo_names)
+            if not cfg.get("ik_overwrite", False) and ik_complete:
+                print(f"[INFO] IK output already complete, skipping IK pipeline", flush=True)
+            else:
+                call_ik_pipeline(cfg, demo_names)
 
-        # Update cam_deltas_json to the file written by IK pipeline (contains final cam_deltas)
-        ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
-            os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
-        assert os.path.isfile(ik_cam_deltas_out), \
-            f"IK pipeline did not produce expected cam_deltas file: {ik_cam_deltas_out}"
-        cfg["cam_deltas_json"] = ik_cam_deltas_out
-        print(f"[INFO] Updated cam_deltas_json → {ik_cam_deltas_out}", flush=True)
+            # Update cam_deltas_json to the file written by IK pipeline
+            ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
+                os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+            assert os.path.isfile(ik_cam_deltas_out), \
+                f"IK pipeline did not produce expected cam_deltas file: {ik_cam_deltas_out}"
+            cfg["cam_deltas_json"] = ik_cam_deltas_out
+            print(f"[INFO] Updated cam_deltas_json -> {ik_cam_deltas_out}", flush=True)
 
         # Auto-enable robot compositing from IK output directory
-        # IK pipeline writes frames under <ik_root_out_dir>/rendered_robot/
         cfg["robot_dir"] = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
-
-    # Load camera deltas and base deltas (from possibly updated cam_deltas_json)
-    with open(cfg["cam_deltas_json"]) as f:
-        deltas_data = json.load(f)
-    cam_deltas = np.array(deltas_data["cam_deltas"])
-    base_deltas = np.array(deltas_data.get("base_deltas", []))
-    print(f"[INFO] Loaded {len(cam_deltas)} camera deltas and {len(base_deltas)} base deltas", flush=True)
 
     # Build per-frame pose dicts
     print("[INFO] Loading scene poses...", flush=True)
@@ -406,15 +472,11 @@ def main():
     )
     ref_cam = dataset["cameras"][0]
 
-    # Output directories
+    # Output directories (created lazily — subdirs made in process_demo only when needed)
     out_dir = cfg["out_dir"]
     frames_dir = os.path.join(out_dir, "frames")
     videos_dir = os.path.join(out_dir, "videos")
     os.makedirs(out_dir, exist_ok=True)
-    if cfg["save_frames"]:
-        os.makedirs(frames_dir, exist_ok=True)
-    if cfg["save_videos"]:
-        os.makedirs(videos_dir, exist_ok=True)
 
     # Check robot availability
     has_robot_global = cfg["robot_dir"] is not None and os.path.isdir(cfg.get("robot_dir", ""))
@@ -512,13 +574,24 @@ def main():
                 print(f"[INFO] Loaded source h5: {h5_src_path} "
                       f"(left={source_dsets['left'].shape}, actions={source_dsets['actions'].shape})", flush=True)
 
+            # Extract per-demo deltas or use global
+            if per_demo_deltas is not None:
+                if demo_name not in per_demo_deltas:
+                    print(f"[WARN] {demo_name} not in deltas JSON, skipping.", flush=True)
+                    continue
+                demo_cam_deltas = np.array(per_demo_deltas[demo_name]["cam_deltas"])
+                demo_base_deltas = np.array(per_demo_deltas[demo_name].get("base_deltas", []))
+            else:
+                demo_cam_deltas = cam_deltas
+                demo_base_deltas = base_deltas
+
             print(f"[INFO] {demo_name}: {len(all_common_frames)} total frames, "
                   f"{len(sampled_frames)} sampled, "
-                  f"{len(cam_deltas)} deltas, robot={'yes' if has_robot else 'no'}", flush=True)
+                  f"{len(demo_cam_deltas)} deltas, robot={'yes' if has_robot else 'no'}", flush=True)
 
             process_demo(
                 demo_name, sampled_frames, scene_pose_dict, obj_pose_dict,
-                cam_deltas, base_deltas, method, ref_cam,
+                demo_cam_deltas, demo_base_deltas, method, ref_cam,
                 runner, cfg_gsplat, K, height, width,
                 robot_demo_dir, offset, has_robot,
                 frames_dir, videos_dir,

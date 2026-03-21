@@ -405,4 +405,5 @@ def log_video_to_wandb(wandb_run, key, mp4_path, fps, downsample=4):
         frames.append(small)
     reader.close()
     arr = np.stack(frames)  # [T, H, W, 3] RGB
+    arr = arr.transpose(0, 3, 1, 2)  # [T, 3, H, W] — wandb expects channels-first
     wandb_run.log({key: wandb.Video(arr, fps=fps, format="mp4")})

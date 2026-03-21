@@ -79,7 +79,9 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 **`render_cam_delta_nvs.py`** - Camera-delta NVS: scene + object (+ optional robot) at perturbed camera poses
 - **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `cam_base_deltas.json`, `global_start_end_frames.json`; optionally `robot_dir/demo_*/` for robot compositing
 - **Config**: YAML config (all fields overridable via CLI)
-- **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`, `--save_h5`, `--source_h5_dir`, `--h5_out_dir`, `--overwrite_h5`, `--render_robot`, `--use_rpc`, `--ik_root_out_dir`
+- **Args**: `--config` (required), `--delta_scale` (19.6), `--sample_rate` (1), `--obj_alpha` (1.0), `--robot_alpha` (0.8), `--depth_scale` (14.0), `--fps` (5), `--save_frames`, `--save_videos`, `--no_depth`, `--save_h5`, `--source_h5_dir`, `--h5_out_dir`, `--overwrite_h5`, `--render_robot`, `--use_rpc`, `--ik_root_out_dir`, `--max_deltas` (subsample), `--wandb_project`, `--wandb_run_name`
+- **Delta JSON formats**: Supports two formats: (1) **Flat**: `{"cam_deltas": [...], "base_deltas": [...]}` — same deltas for all demos. (2) **Per-demo**: `{demo_name: {"cam_deltas": [...], "base_deltas": [...], "centroid_world": [...], ...}}` — different deltas per demo (e.g., from `circular_trajectory_sampler.py`). Format is auto-detected.
+- **Delta subsampling** (`--max_deltas N`): Evenly subsample to N deltas per demo when the input has more than N.
 - **Camera delta convention**: 6-element `[tx, ty, tz, rx, ry, rz]` — translation in camera optical frame scaled by `delta_scale`, rotation as Euler xyz in degrees (not scaled). `t_new = t + R_old @ (delta_t * s)`, `R_new = R_old @ R_delta`
 - **Compositing**: same as `reconstruct_scene_object_robot.py` — depth-based by default; robot optional
 - **HDF5 output** (`--save_h5`): produces per-(demo, delta) HDF5 files matching the IK pipeline format. Requires `--source_h5_dir` (directory with source `demo_*.h5` files) and `robot_dir` to be set. When enabled, all frames are rendered (ignoring `sample_rate`/`skip_initial_frames` for h5; PNG/video sampling still applies). EE poses are rebased via `processing_utils/rebase_utils.py` (pure numpy/scipy, no OmniGibson dependency). Output: `h5_out_dir/demo_{name}_pose_{dx}_{dy}_{dz}_{yaw}.h5` with `obs/{left,right,left_original,tiago_head_image,robot_depth,robot_mask}`, `actions`, `actions_original`
@@ -97,18 +99,47 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
     --save_h5 --source_h5_dir /path/to/original_il_data [--overwrite_h5]
   ```
 
-**`circular_trajectory_sampler.py`** - Offline circular trajectory sampler (no OmniGibson)
-- **Input**: `scene_poses_interpolated.npz`, `obj_poses_interpolated.npz`, `global_start_end_frames.json`, object gsplat checkpoint, segmentation masks in `il_frames_padded/demo_*/masks_0/`
+**`circular_trajectory_sampler.py`** - OmniGibson-integrated circular trajectory sampler
+- **Env**: `behavior` (OmniGibson RPC client); automatically calls `compute_centroids.py` in `gsplat3` as subprocess
+- **Input**: Config YAML, H5 demo files (for joint states), OG RPC server running on specified port
 - **Config**: YAML config (all fields overridable via CLI)
-- **Args**: `--config` (required), `--num_deltas` (100), `--max_angle_deg` (45), `--out_dir`, `--demo_names`
-- **How it works**: For each demo's first frame, renders object depth via gsplat, loads segmentation mask, back-projects masked pixels to 3D to find the object centroid, then generates a CW+ACW circular sweep trajectory (with 3 torso offset rounds) around the centroid
-- **Base delta format**: `[dx, dy, dtorso, dyaw]` — XY displacement in world frame, torso lift offset, yaw to face object
-- **Output**: `out_dir/circular_traj_deltas.json` (per-demo centroid + base_deltas), `out_dir/visualizations/{demo}_centroid_vis.png`
+- **Args**: `--config` (required), `--num_deltas` (100), `--max_angle_deg` (45), `--out_dir`, `--demo_names`, `--og_host` (127.0.0.1), `--og_port` (5558), `--h5_demo_dir`, `--randomize_radius`, `--randomize_torso`, `--cam_extrinsics_json`, `--cam_offset_json`
+- **How it works**:
+  1. Invokes `compute_centroids.py` (gsplat3 subprocess) to get object centroids per demo
+  2. Connects to OG RPC server, loads joint states from H5 files
+  3. For each demo: sets up OG scene (joints, table, cameras), generates CW+ACW circular sweep around centroid (single round), renders robot + topdown views at each pose
+  4. Computes cam deltas from actual OG camera poses (more accurate than analytical)
+  5. Optional per-step radius randomization: N(0, 1.5cm) clamped ±5cm (radial base offset)
+  6. Optional per-step torso randomization: N(0, 1.5cm) clamped ±5cm
+- **Base delta format**: `[dx, dy, dtorso, dyaw]` — XY displacement in sim world, torso lift value, yaw to face object
+- **Cam delta format**: `[tx, ty, tz, rx, ry, rz]` — translation in optical frame, rotation as Euler xyz degrees (from actual OG camera poses)
+- **Output**: `out_dir/circular_traj_deltas.json` (per-demo centroid + base_deltas + cam_deltas), `out_dir/visualizations/{demo}_centroid_vis.png`, `out_dir/visualizations/{demo}_trajectory_collage.gif`
+- **Prerequisites**: OG RPC server running in tmux: `conda run -n behavior python tiago_topdown_rpc_server.py --port 5558`
 - **Usage**:
   ```bash
+  # Start OG server first (in tmux, on a free GPU)
+  CUDA_VISIBLE_DEVICES=4 conda run -n behavior python \
+    /data/sateesh/3D-moma/3dmoma-action-generation/tiago_topdown_rpc_server.py --port 5558
+
+  # Run sampler (behavior env)
+  conda run -n behavior python circular_trajectory_sampler.py \
+    --config configs/circular_traj_config.yaml \
+    [--demo_names demo_21] [--num_deltas 100] \
+    [--randomize_radius] [--randomize_torso]
+  ```
+
+**`compute_centroids.py`** - Object centroid computation via gsplat depth + segmentation masks
+- **Env**: `gsplat3` (requires CUDA); called as subprocess by `circular_trajectory_sampler.py`
+- **Input**: Object gsplat checkpoint, scene/object poses, segmentation masks, start_stop_json
+- **Config**: Same YAML config as `circular_trajectory_sampler.py`
+- **Args**: `--config` (required), `--out_dir`, `--demo_names`
+- **How it works**: For each demo's first frame, renders object depth via gsplat, loads segmentation mask, back-projects masked pixels to 3D to find the object centroid in COLMAP-world and sim-world coordinates
+- **Output**: `out_dir/centroids.json` (per-demo `centroid_world`, `centroid_sim`, `centroid_2d`, `first_frame`), `out_dir/visualizations/{demo}_centroid_vis.png`
+- **Usage** (typically called automatically, but can run standalone):
+  ```bash
   CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
-  python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml \
-    [--demo_names demo_21] [--num_deltas 100]
+  python compute_centroids.py --config configs/circular_traj_config.yaml \
+    [--demo_names demo_21] [--out_dir ...]
   ```
 
 **`reconstruct_scene_object_robot.py`** - Per-demo reconstruction compositing scene + object + robot
@@ -266,10 +297,15 @@ python test_composed_novel_view_synthesis.py \
   --start_stop_json <frames.json> --out_dir <out> \
   --orbit_frames 30 --orbit_radius 1.0 --offset_frames 30 --fps 10
 
-# Circular trajectory sampler (offline, no OmniGibson)
-CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
-python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml \
-  [--demo_names demo_21] [--num_deltas 100] [--max_angle_deg 45]
+# Circular trajectory sampler (OG-integrated, behavior env)
+# 1. Start OG server (tmux, free GPU)
+CUDA_VISIBLE_DEVICES=4 conda run -n behavior python \
+  /data/sateesh/3D-moma/3dmoma-action-generation/tiago_topdown_rpc_server.py --port 5558
+# 2. Run sampler (auto-calls compute_centroids.py in gsplat3)
+conda run -n behavior python circular_trajectory_sampler.py \
+  --config configs/circular_traj_config.yaml \
+  [--demo_names demo_21] [--num_deltas 100] [--max_angle_deg 45] \
+  [--randomize_radius] [--randomize_torso]
 
 # Camera-delta NVS (scene + object + optional robot at perturbed poses)
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
@@ -299,4 +335,5 @@ python reconstruct_scene_object_robot.py \
 | `sam2` / `gsam` | Segmentation |
 | `gsplat3` | Object rendering (requires `CUDA_HOME=/lusr/cuda-12.1.1`) |
 | `gsplat_wg` | Scene+object+robot reconstruction |
+| `behavior` | OmniGibson rendering (circular trajectory sampler) |
 | `fastvggt` | VGGT structure estimation |
