@@ -1,396 +1,525 @@
 """
-Circular trajectory sampler: compute base deltas offline (no OmniGibson).
+Circular trajectory sampler with OmniGibson rendering.
 
-For each demo, uses the first frame to:
-  1. Render object depth via the object gsplat model
-  2. Load the segmentation mask from il_frames_padded
-  3. Back-project masked pixels to 3D to find the object centroid
-  4. Generate a CW+ACW circular sweep trajectory around the centroid
-  5. Save base deltas [dx, dy, dtorso, dyaw] and a centroid visualization
+For each demo:
+  1. Reads pre-computed object centroid (from compute_centroids.py, auto-invoked)
+  2. Loads demo joints from HDF5
+  3. Generates a CW+ACW circular sweep around the centroid (single round)
+  4. For each step, moves the robot in OmniGibson, captures robot + top-down views
+  5. Computes cam deltas from actual OG camera poses
+  6. Saves collage GIF and deltas JSON
+
+Optional per-step randomizations:
+  --randomize_radius: radial base offset N(0, 1.5cm) clamped ±5cm
+  --randomize_torso:  torso offset N(0, 1.5cm) clamped ±5cm
 
 Output:
-  {out_dir}/circular_traj_deltas.json   — per-demo centroid + base_deltas
-  {out_dir}/visualizations/{demo}_centroid_vis.png — centroid overlaid on mask
+  {out_dir}/centroids.json                          — from compute_centroids.py
+  {out_dir}/circular_traj_deltas.json               — per-demo base_deltas + cam_deltas
+  {out_dir}/visualizations/{demo}_centroid_vis.png   — centroid on original RGB
+  {out_dir}/visualizations/{demo}_trajectory_collage.gif
 
-Usage:
-    CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
-      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
-      python circular_trajectory_sampler.py --config configs/circular_traj_config.yaml
+Usage (behavior env — server must be running):
+    /data/sateesh/miniconda3/bin/conda run -n behavior \\
+      python circular_trajectory_sampler.py \\
+        --config configs/circular_traj_config.yaml \\
+        [--demo_names demo_21] [--num_deltas 30]
 """
 
 import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/data/sateesh/3D-moma/3dmoma-action-generation")
 
 import argparse
 import json
 import os
+import subprocess
+import time
 
 import cv2
+import h5py
 import numpy as np
 import yaml
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
-from processing_utils.object_render_utils import (
-    load_runner,
-    get_intrinsics,
-    render_single_pose_raw,
-)
-from processing_utils.compose_utils import (
-    compute_T_WO,
-    derive_object_pose,
-    build_pose_dict,
-)
+from og_rpc import OGSession, RemoteObject
 
-# Torso → camera delta in camera optical frame, per unit torso delta.
-# Measured from OmniGibson torso_test logs (torso_delta=±0.1 → cam_t_opt).
-# These values are in sim-world scale; delta_scale cancels when converting
-# COLMAP→sim→COLMAP so they can be used directly as cam_delta entries.
-TORSO_CAM_T_OPT_PER_UNIT = np.array([-0.0213, -1.5406, -1.2751])
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# USD camera frame → optical frame (flip Y and Z)
+_USD_TO_OPT = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=np.float64)
+
+
+# ---------------------------------------------------------------------------
+# Inlined from h5_utils.parse_h5_from_dsets (avoid transitive images_utils import)
+# ---------------------------------------------------------------------------
+
+def _parse_h5_joints(h5_path, frame=0):
+    """Load one frame's joints from an HDF5 demo file."""
+    with h5py.File(h5_path, "r") as hf:
+        left_arm  = np.asarray(hf["obs"]["left_arm_joints"][frame],  dtype=np.float32)
+        right_arm = np.asarray(hf["obs"]["right_arm_joints"][frame], dtype=np.float32)
+        left_grip = np.asarray(hf["obs"]["left_gripper_joint"][frame], dtype=np.float32)
+        torso_joint = float(np.asarray(hf["obs"]["torso"][frame], dtype=np.float32))
+
+        if "head_joints" in hf["obs"]:
+            head_1 = float(np.asarray(hf["obs"]["head_joints"][frame][0], dtype=np.float32))
+            head_2 = float(np.asarray(hf["obs"]["head_joints"][frame][1], dtype=np.float32))
+        else:
+            head_1, head_2 = 0.0023, -0.727
+
+    if left_grip[0] < 0.0064:
+        left_grip[0] = 0.002
+    if left_grip[1] < 0.0064:
+        left_grip[1] = 0.002
+
+    joints = {
+        "head_1_joint":                    head_1,
+        "head_2_joint":                    head_2,
+        "torso_lift_joint":                torso_joint,
+        "gripper_left_left_finger_joint":  float(left_grip[0]),
+        "gripper_left_right_finger_joint": float(left_grip[1]),
+    }
+    left_keys = [f"arm_left_{i}_joint" for i in range(1, 8)]
+    right_keys = [f"arm_right_{i}_joint" for i in range(1, 8)]
+    for i, k in enumerate(left_keys):
+        joints[k] = float(left_arm[i])
+    for i, k in enumerate(right_keys):
+        joints[k] = float(right_arm[i])
+    return joints
+
+
+# ---------------------------------------------------------------------------
+# Observation helpers (from tiago_topdown_rpc_client.py)
+# ---------------------------------------------------------------------------
+
+def _get_obs_dict(obs_info):
+    return obs_info[0] if isinstance(obs_info, (list, tuple)) else obs_info
+
+def _get_rgb(obs):
+    return np.array(obs["rgb"], dtype=np.uint8)[:, :, :3]
+
+
+# ---------------------------------------------------------------------------
+# Main class
+# ---------------------------------------------------------------------------
 
 class CircularTrajectorySampler:
-    """Offline circular trajectory sampler using object gsplat depth + segmentation masks."""
+    """OG-integrated circular trajectory sampler."""
 
-    def __init__(self, config):
+    def __init__(self, config, config_path=None):
         if isinstance(config, str):
+            config_path = config
             with open(config) as f:
                 config = yaml.safe_load(f)
         self.config = config
+        self.config_path = config_path
 
         # Defaults
         config.setdefault("num_deltas", 100)
         config.setdefault("max_angle_deg", 45)
-        config.setdefault("torso_offsets", [0.0, 0.1, -0.1])
         config.setdefault("demo_names", [])
-
-        # Load object gsplat model
-        print("[INFO] Loading object gsplat model...", flush=True)
-        self.runner, self.cfg_gsplat = load_runner(
-            config["object_ckpt"], config["object_data_dir"], config["out_dir"]
-        )
-        self.K, self.obj_h, self.obj_w = get_intrinsics(self.runner)
-        print(f"[INFO] Object render size: {self.obj_w}x{self.obj_h}", flush=True)
-
-        # Extract intrinsics as numpy
-        K_np = self.K.squeeze(0).cpu().numpy()
-        self.fx = float(K_np[0, 0])
-        self.fy = float(K_np[1, 1])
-        self.cx = float(K_np[0, 2])
-        self.cy = float(K_np[1, 2])
-
-        # Load poses
-        print("[INFO] Loading scene poses...", flush=True)
-        self.scene_pose_dict = build_pose_dict(config["scene_poses"])
-        print(f"[INFO] Scene poses: {len(self.scene_pose_dict)} frames", flush=True)
-
-        print("[INFO] Loading object poses...", flush=True)
-        self.obj_pose_dict = build_pose_dict(config["object_poses"])
-        print(f"[INFO] Object poses: {len(self.obj_pose_dict)} frames", flush=True)
+        config.setdefault("og_host", "127.0.0.1")
+        config.setdefault("og_port", 5558)
+        config.setdefault("connect_retry_interval", 5.0)
+        config.setdefault("randomize_radius", False)
+        config.setdefault("radius_noise_std", 0.015)
+        config.setdefault("radius_noise_clamp", 0.05)
+        config.setdefault("randomize_torso", False)
+        config.setdefault("torso_noise_std", 0.015)
+        config.setdefault("torso_noise_clamp", 0.05)
+        config.setdefault("cam_extrinsics_json", None)
+        config.setdefault("cam_offset_json", None)
 
         # Load start/stop
         with open(config["start_stop_json"]) as f:
             self.start_stop = json.load(f)
 
     # ------------------------------------------------------------------
-    # Object depth rendering
+    # Centroid computation (subprocess in gsplat3)
     # ------------------------------------------------------------------
 
-    def _render_object_depth(self, scene_c2w_44, obj_c2w_44):
-        """Render object depth and alpha at the scene camera pose.
+    def _compute_centroids(self):
+        """Invoke compute_centroids.py in gsplat3 env, return centroids dict."""
+        centroids_path = os.path.join(self.config["out_dir"], "centroids.json")
 
-        Returns:
-            obj_depth: [H, W] float32
-            obj_alpha: [H, W, 1] float32
-        """
-        T_WO = compute_T_WO(scene_c2w_44, obj_c2w_44)
-        T_OC = derive_object_pose(T_WO, scene_c2w_44)
-        _, obj_alpha, obj_depth = render_single_pose_raw(
-            self.runner, self.cfg_gsplat, self.K,
-            self.obj_h, self.obj_w, T_OC,
-        )
-        return obj_depth, obj_alpha
-
-    # ------------------------------------------------------------------
-    # Mask loading
-    # ------------------------------------------------------------------
-
-    def _load_mask(self, demo_name):
-        """Load first-frame segmentation mask from il_frames_padded/{demo}/masks_0/000000.png."""
-        mask_path = os.path.join(
-            self.config["il_frames_dir"], demo_name, "masks_0", "000000.png"
-        )
-        mask_img = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-        if mask_img is None:
-            raise FileNotFoundError(f"Mask not found: {mask_path}")
-        return mask_img > 127
-
-    # ------------------------------------------------------------------
-    # Back-projection (OpenCV convention, matching gsplat/COLMAP)
-    # ------------------------------------------------------------------
-
-    def _backproject_centroid(self, mask, depth, alpha, c2w_44):
-        """Back-project masked object pixels to 3D and return the mean world point.
-
-        Uses OpenCV camera convention (X-right, Y-down, Z-forward) which matches
-        gsplat and COLMAP.
-
-        Args:
-            mask:  (H_mask, W_mask) bool — segmentation mask (original image res)
-            depth: (obj_h, obj_w) float32 — gsplat expected depth
-            alpha: (obj_h, obj_w, 1) float32 — gsplat alpha
-            c2w_44: (4, 4) scene camera-to-world
-
-        Returns:
-            centroid_world: (3,) float64 — centroid in scene world coordinates
-        """
-        # Resize mask to gsplat resolution if needed
-        if mask.shape[:2] != (self.obj_h, self.obj_w):
-            mask_resized = cv2.resize(
-                mask.astype(np.uint8), (self.obj_w, self.obj_h),
-                interpolation=cv2.INTER_NEAREST,
-            ).astype(bool)
+        if os.path.exists(centroids_path) and not self.config.get("recompute_centroids", False):
+            print(f"[INFO] Using existing centroids: {centroids_path}", flush=True)
         else:
-            mask_resized = mask
+            demo_arg = ""
+            if self.config.get("demo_names"):
+                demo_arg = " --demo_names " + " ".join(self.config["demo_names"])
 
-        # Valid pixels: mask AND alpha AND positive depth
-        alpha_2d = alpha[:, :, 0]
-        valid = mask_resized & (alpha_2d > 0.5) & (depth > 0)
+            gsplat_gpu = self.config.get("gsplat_cuda_device", "2")
+            cmd = (
+                f"CUDA_HOME=/lusr/cuda-12.1.1 "
+                f"PATH=/lusr/cuda-12.1.1/bin:$PATH "
+                f"CUDA_VISIBLE_DEVICES={gsplat_gpu} "
+                f"/data/sateesh/miniconda3/bin/conda run --no-capture-output -n gsplat3 "
+                f"python compute_centroids.py "
+                f"--config {self.config_path} "
+                f"--out_dir {self.config['out_dir']}"
+                f"{demo_arg}"
+            )
+            print(f"[INFO] Running compute_centroids.py in gsplat3 env...", flush=True)
+            print(f"  Command: {cmd}", flush=True)
 
-        ys, xs = np.where(valid)
-        if len(xs) == 0:
-            raise ValueError("No valid pixels — mask and gsplat alpha have no overlap")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            result = subprocess.run(cmd, shell=True, cwd=SCRIPT_DIR, env=env)
+            if result.returncode != 0:
+                raise RuntimeError(f"compute_centroids.py failed with code {result.returncode}")
 
-        z = depth[ys, xs].astype(np.float64)
-
-        # Back-project to camera frame (OpenCV: X-right, Y-down, Z-forward)
-        x_cam = (xs.astype(np.float64) - self.cx) / self.fx * z
-        y_cam = (ys.astype(np.float64) - self.cy) / self.fy * z
-        z_cam = z
-
-        p_cam_mean = np.array([x_cam.mean(), y_cam.mean(), z_cam.mean()])
-
-        # Transform to world frame
-        R_wc = c2w_44[:3, :3].astype(np.float64)
-        t_wc = c2w_44[:3, 3].astype(np.float64)
-        centroid_world = t_wc + R_wc @ p_cam_mean
-
-        print(f"    Centroid: {centroid_world.tolist()}, "
-              f"valid pixels: {len(xs)}, mean depth: {z.mean():.3f}", flush=True)
-
-        return centroid_world
+        with open(centroids_path) as f:
+            return json.load(f)
 
     # ------------------------------------------------------------------
-    # Circular trajectory generation
+    # OG connection
     # ------------------------------------------------------------------
 
-    def _circular_trajectory_deltas(self, obj_centroid, cam_pos, c2w_44,
-                                     num_deltas=100, max_angle_deg=45,
-                                     torso_offsets=None):
-        """Generate base + cam deltas for a circular trajectory.
+    def _connect_og(self):
+        """Connect to OmniGibson RPC server with retry."""
+        host = self.config["og_host"]
+        port = self.config["og_port"]
+        retry = self.config["connect_retry_interval"]
 
-        Adapted from circular_base_trajectory() in tiago_topdown_rpc_client.py.
-        Runs multiple torso rounds, each with a CW+ACW sweep around the centroid.
+        print(f"[INFO] Connecting to OG server at {host}:{port}...", flush=True)
+        while True:
+            try:
+                sess = OGSession(host, port)
+                print("[INFO] Connected to OG server.", flush=True)
+                return sess
+            except ConnectionRefusedError:
+                if retry <= 0:
+                    raise
+                print(f"  Connection refused — retrying in {retry:.0f}s...", flush=True)
+                time.sleep(retry)
 
-        Args:
-            obj_centroid: (3,) world position of the object centroid (COLMAP)
-            cam_pos: (3,) world position of the initial camera (COLMAP)
-            c2w_44: (4, 4) initial camera-to-world (COLMAP, OpenCV convention)
-            num_deltas: target total number of deltas across all rounds
-            max_angle_deg: max angular sweep per direction (degrees)
-            torso_offsets: list of torso offsets per round (default [0, +0.1, -0.1])
+    # ------------------------------------------------------------------
+    # OG scene setup per demo
+    # ------------------------------------------------------------------
 
-        Returns:
-            (base_deltas, cam_deltas) where:
-              base_deltas: list of [dx, dy, dtorso, dyaw]
-              cam_deltas:  list of [tx, ty, tz, rx, ry, rz] in camera optical frame
+    def _setup_og_demo(self, sess, joints, centroid_sim):
+        """Set up OG scene for one demo. Returns helpers dict."""
+        import torch as th
+
+        og    = sess.og
+        robot = sess.robot
+        cam   = sess.cam
+
+        # Set joints
+        print("  Setting joints...", flush=True)
+        sess._rpc({"cmd": "set_joints", "joints": joints})
+
+        # Optionally apply camera extrinsics
+        if self.config.get("cam_extrinsics_json"):
+            with open(self.config["cam_extrinsics_json"]) as f:
+                cam_ext = json.load(f)
+            cam.set_position_orientation(cam_ext[:3])
+            print(f"  Applied cam_extrinsics position: {cam_ext[:3]}", flush=True)
+
+        # Optionally apply camera offset
+        if self.config.get("cam_offset_json"):
+            from cam_utils import load_cam_offset, apply_cam_offset
+            R_off, t_off = load_cam_offset(self.config["cam_offset_json"])
+            cam_pos, cam_quat = cam.get_position_orientation()
+            cam_pos  = np.array(cam_pos, dtype=np.float64)
+            cam_quat = np.array(cam_quat, dtype=np.float64)
+            cam_pos, cam_quat = apply_cam_offset(cam_pos, cam_quat, R_off, t_off)
+            cam.set_position_orientation(cam_pos.tolist(), cam_quat.tolist())
+            print("  Applied cam_offset", flush=True)
+
+        # Get camera pose and compute yaw offset
+        _p, _q = cam.get_position_orientation()
+        _p = np.array(_p, dtype=np.float64)
+        _q = np.array(_q, dtype=np.float64)
+        _R_cam = Rotation.from_quat(_q).as_matrix()
+        _cam_fwd = _R_cam @ np.array([0.0, 0.0, -1.0])
+        _cam_yaw = float(np.arctan2(_cam_fwd[1], _cam_fwd[0]))
+        _base_quat = np.array(robot.get_position_orientation()[1], dtype=np.float64)
+        _base_yaw = float(Rotation.from_quat(_base_quat).as_euler("xyz")[2])
+        cam_yaw_offset = _cam_yaw - _base_yaw
+        print(f"  cam_yaw={np.degrees(_cam_yaw):.1f}°, base_yaw={np.degrees(_base_yaw):.1f}°, "
+              f"offset={np.degrees(cam_yaw_offset):.1f}°", flush=True)
+
+        # Position breakfast table near centroid
+        table = RemoteObject(sess, "table")
+        cx_sim, cy_sim, cz_sim = float(centroid_sim[0]), float(centroid_sim[1]), float(centroid_sim[2])
+        table_cx = cx_sim + 0.25
+        table_cy = cy_sim + 0.45
+        table_cz = cz_sim - 0.3
+        table.set_position_orientation(
+            th.tensor([table_cx, table_cy, table_cz], dtype=th.float32),
+            th.tensor([0.0, 0.0, 0.5, 0.866], dtype=th.float32),
+        )
+        print(f"  Table at [{table_cx:.3f}, {table_cy:.3f}, {table_cz:.3f}]", flush=True)
+
+        # Create top-down camera
+        print("  Creating top-down camera...", flush=True)
+        sess._rpc({
+            "cmd": "create_top_camera",
+            "pos": [0.5, 0.0, 3.0],
+            "quat": [0.0, 0.0, 0.0, 1.0],
+            "modalities": ["rgb", "depth_linear"],
+        })
+        top_cam = RemoteObject(sess, "top_cam")
+
+        # Settle physics
+        sim_step   = og.sim.step
+        sim_render = og.sim.render
+        set_robot_pos = robot.set_position_orientation
+
+        print("  Settling physics...", flush=True)
+        for _ in range(10):
+            sim_step()
+        # Re-pin table
+        table.set_position_orientation(
+            th.tensor([table_cx, table_cy, table_cz], dtype=th.float32),
+            th.tensor([0.0, 0.0, 0.5, 0.866], dtype=th.float32),
+        )
+        sim_step()
+        sim_render()
+
+        # Get original torso value
+        original_torso = joints["torso_lift_joint"]
+
+        return {
+            "sim_step": sim_step,
+            "sim_render": sim_render,
+            "set_robot_pos": set_robot_pos,
+            "cam": cam,
+            "top_cam": top_cam,
+            "table": table,
+            "table_pos": [table_cx, table_cy, table_cz],
+            "cam_yaw_offset": cam_yaw_offset,
+            "original_torso": original_torso,
+        }
+
+    # ------------------------------------------------------------------
+    # Trajectory generation
+    # ------------------------------------------------------------------
+
+    def _generate_trajectory_poses(self, centroid_sim, cam_yaw_offset, original_torso):
+        """Generate circular trajectory poses in sim world. Single round.
+
+        Returns list of (pos_3, quat_4, torso_value, base_delta_4).
         """
-        if torso_offsets is None:
-            torso_offsets = [0.0, 0.1, -0.1]
+        cx_sim, cy_sim = float(centroid_sim[0]), float(centroid_sim[1])
+        radius = np.sqrt(cx_sim ** 2 + cy_sim ** 2)
+        start_angle = np.arctan2(-cy_sim, -cx_sim)
+        origin_yaw = np.arctan2(cy_sim, cx_sim)
 
-        scale = float(self.config.get("delta_scale", 1.0))
+        max_angle = np.radians(self.config["max_angle_deg"])
+        num_deltas = self.config["num_deltas"]
 
-        cx, cy = float(obj_centroid[0]), float(obj_centroid[1])
-        cam_x, cam_y = float(cam_pos[0]), float(cam_pos[1])
+        # CW+ACW pattern produces 4*num_steps - 3 poses
+        num_steps = (num_deltas + 3) // 4
 
-        # Radius = XY distance from camera to centroid (COLMAP units)
-        radius = np.sqrt((cam_x - cx) ** 2 + (cam_y - cy) ** 2)
-
-        # Starting angle: direction from centroid to camera
-        start_angle = np.arctan2(cam_y - cy, cam_x - cx)
-
-        # Origin yaw: direction from camera to centroid (facing the object)
-        origin_yaw = np.arctan2(cy - cam_y, cx - cam_x)
-
-        max_angle = np.radians(max_angle_deg)
-
-        # Compute num_steps per round to hit ~num_deltas total
-        n_rounds = len(torso_offsets)
-        deltas_per_round = num_deltas // n_rounds
-        # CW+ACW pattern produces 4*num_steps - 3 poses per round
-        num_steps = (deltas_per_round + 3) // 4
-
-        # Build angular sweep (same pattern as tiago client)
         cw_angles = np.linspace(0, -max_angle, num_steps)
         cw_angles = np.concatenate([cw_angles, cw_angles[-2::-1]])
         acw_angles = np.linspace(0, max_angle, num_steps)
         acw_angles = np.concatenate([acw_angles, acw_angles[-2::-1]])
         all_angles = np.concatenate([cw_angles, acw_angles[1:]])
 
-        # Camera rotation matrix (COLMAP OpenCV c2w)
-        R_wc = c2w_44[:3, :3].astype(np.float64)
+        print(f"    Centroid sim: [{cx_sim:.4f}, {cy_sim:.4f}], radius={radius:.4f}, "
+              f"{len(all_angles)} angular steps", flush=True)
+
+        randomize_radius = self.config["randomize_radius"]
+        randomize_torso = self.config["randomize_torso"]
+        radius_std = self.config["radius_noise_std"]
+        radius_clamp = self.config["radius_noise_clamp"]
+        torso_std = self.config["torso_noise_std"]
+        torso_clamp = self.config["torso_noise_clamp"]
+
+        poses = []
+        for delta_angle in all_angles:
+            angle = start_angle + delta_angle
+
+            # Radius randomization: radial offset
+            r = radius
+            if randomize_radius:
+                noise = np.clip(np.random.normal(0, radius_std), -radius_clamp, radius_clamp)
+                r = radius + noise
+
+            bx_sim = cx_sim + r * np.cos(angle)
+            by_sim = cy_sim + r * np.sin(angle)
+            yaw = np.arctan2(cy_sim - by_sim, cx_sim - bx_sim) - cam_yaw_offset
+
+            # Torso randomization
+            torso = original_torso
+            dtorso = 0.0
+            if randomize_torso:
+                dtorso = np.clip(np.random.normal(0, torso_std), -torso_clamp, torso_clamp)
+                torso = original_torso + dtorso
+
+            pos = [float(bx_sim), float(by_sim), 0.0]
+            quat = [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
+
+            # Base delta relative to origin (base at sim origin)
+            dyaw_from_origin = yaw - (origin_yaw - cam_yaw_offset)
+            base_delta = [
+                round(float(bx_sim), 6),
+                round(float(by_sim), 6),
+                round(float(dtorso), 4),
+                round(float(dyaw_from_origin), 6),
+            ]
+
+            poses.append((pos, quat, torso, base_delta))
+
+        print(f"    Generated {len(poses)} trajectory poses", flush=True)
+        return poses
+
+    # ------------------------------------------------------------------
+    # OG rendering loop
+    # ------------------------------------------------------------------
+
+    def _render_trajectory(self, sess, poses, helpers, demo_name):
+        """Render trajectory in OG, compute cam deltas from actual poses.
+
+        Returns (base_deltas, cam_deltas, video_frames).
+        """
+        import torch as th
+
+        sim_step = helpers["sim_step"]
+        sim_render = helpers["sim_render"]
+        set_robot_pos = helpers["set_robot_pos"]
+        cam = helpers["cam"]
+        top_cam = helpers["top_cam"]
+        table = helpers["table"]
+        table_pos = helpers["table_pos"]
 
         base_deltas = []
         cam_deltas = []
-        for torso_offset in torso_offsets:
-            for delta_angle in all_angles:
-                angle = start_angle + delta_angle
-                bx = cx + radius * np.cos(angle)
-                by = cy + radius * np.sin(angle)
-                yaw = np.arctan2(cy - by, cx - bx)
+        video_frames = []
 
-                # Base delta (COLMAP world, scaled to sim units)
-                dx = (bx - cam_x) / scale
-                dy = (by - cam_y) / scale
-                dyaw = yaw - origin_yaw
+        origin_cam_pos = None
+        origin_cam_quat = None
 
-                base_deltas.append([
-                    round(float(dx), 6),
-                    round(float(dy), 6),
-                    round(float(torso_offset), 4),
-                    round(float(dyaw), 6),
-                ])
+        for i, (pos, quat, torso, base_delta) in enumerate(poses):
+            # Set torso
+            sess._rpc({"cmd": "set_joints", "joints": {"torso_lift_joint": torso}})
 
-                # --- Camera delta in optical frame ---
-                # 1. Orbit translation: COLMAP world displacement → optical frame
-                #    render_cam_delta_nvs does: t_new = t + R_wc @ (delta_t * scale)
-                #    so delta_t = R_wc.T @ displacement_colmap / scale
-                disp_world = np.array([bx - cam_x, by - cam_y, 0.0])
-                cam_t = R_wc.T @ disp_world / scale
+            # Move robot
+            set_robot_pos(pos, quat)
 
-                # 2. Torso translation in optical frame (from OmniGibson logs)
-                cam_t += TORSO_CAM_T_OPT_PER_UNIT * torso_offset
+            # Settle physics
+            for _ in range(5):
+                sim_step()
+            # Re-pin table
+            table.set_position_orientation(
+                th.tensor(table_pos, dtype=th.float32),
+                th.tensor([0.0, 0.0, 0.5, 0.866], dtype=th.float32),
+            )
+            sim_render()
 
-                # 3. Rotation: yaw change around COLMAP world vertical
-                #    Compute R_delta_local = R_wc.T @ R_yaw_world @ R_wc
-                #    where R_yaw_world rotates around the COLMAP Z axis by dyaw
-                #    (COLMAP Z is approximately world vertical for this dataset)
-                c_y, s_y = np.cos(dyaw), np.sin(dyaw)
-                R_yaw_world = np.array([
-                    [c_y, -s_y, 0],
-                    [s_y,  c_y, 0],
-                    [0,    0,   1],
-                ], dtype=np.float64)
-                R_delta_local = R_wc.T @ R_yaw_world @ R_wc
-                euler_deg = Rotation.from_matrix(R_delta_local).as_euler(
-                    'xyz', degrees=True
-                )
+            # Get actual camera pose
+            pC, qC = cam.get_position_orientation()
+            pC = np.array(pC, dtype=np.float64)
+            qC = np.array(qC, dtype=np.float64)
 
-                cam_deltas.append([
-                    round(float(cam_t[0]), 6),
-                    round(float(cam_t[1]), 6),
-                    round(float(cam_t[2]), 6),
-                    round(float(euler_deg[0]), 6),
-                    round(float(euler_deg[1]), 6),
-                    round(float(euler_deg[2]), 6),
-                ])
+            # Store origin on first pose
+            if origin_cam_pos is None:
+                origin_cam_pos = pC.copy()
+                origin_cam_quat = qC.copy()
 
-        print(f"    Generated {len(base_deltas)} base + cam deltas "
-              f"({n_rounds} rounds x {len(all_angles)} angles, "
-              f"radius={radius/scale:.3f})", flush=True)
+            # Compute cam delta from actual poses (optical frame)
+            R_origin = Rotation.from_quat(origin_cam_quat)
+            cam_delta_local = R_origin.as_matrix().T @ (pC - origin_cam_pos)
+            cam_delta_opt = _USD_TO_OPT @ cam_delta_local
 
-        return base_deltas, cam_deltas
+            R_cur = Rotation.from_quat(qC)
+            R_delta = R_origin.inv() * R_cur
+            R_delta_opt = _USD_TO_OPT @ R_delta.as_matrix() @ _USD_TO_OPT.T
+            euler_opt = Rotation.from_matrix(R_delta_opt).as_euler("xyz", degrees=True)
+
+            cam_delta = (
+                [round(float(v), 6) for v in cam_delta_opt]
+                + [round(float(v), 6) for v in euler_opt]
+            )
+
+            base_deltas.append(base_delta)
+            cam_deltas.append(cam_delta)
+
+            # Capture observations
+            r_obs = _get_obs_dict(cam.get_obs())
+            t_obs = _get_obs_dict(top_cam.get_obs())
+            robot_rgb = _get_rgb(r_obs)
+            top_rgb = _get_rgb(t_obs)
+            video_frames.append((robot_rgb, top_rgb))
+
+            if i % 10 == 0 or i == len(poses) - 1:
+                print(f"    Pose {i:3d}/{len(poses)-1}: "
+                      f"pos=[{pos[0]:.3f}, {pos[1]:.3f}], torso={torso:.3f}", flush=True)
+
+        return base_deltas, cam_deltas, video_frames
 
     # ------------------------------------------------------------------
-    # Visualization
+    # Collage GIF
     # ------------------------------------------------------------------
 
-    def _project_centroid_to_2d(self, centroid_world, c2w_44):
-        """Project 3D centroid to 2D pixel coords (gsplat render resolution)."""
-        w2c = np.linalg.inv(c2w_44.astype(np.float64))
-        p_cam = w2c[:3, :3] @ centroid_world + w2c[:3, 3]
-        u = self.fx * p_cam[0] / p_cam[2] + self.cx
-        v = self.fy * p_cam[1] / p_cam[2] + self.cy
-        return float(u), float(v)
-
-    def _save_visualization(self, mask, centroid_world, c2w_44, demo_name):
-        """Save mask image with centroid projected as a red circle."""
-        u_obj, v_obj = self._project_centroid_to_2d(centroid_world, c2w_44)
-
-        # Scale from gsplat resolution to mask resolution
-        scale_x = mask.shape[1] / self.obj_w
-        scale_y = mask.shape[0] / self.obj_h
-        u_mask = u_obj * scale_x
-        v_mask = v_obj * scale_y
-
-        # Create visualization image
-        vis = (mask.astype(np.uint8) * 255)
-        vis_bgr = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
-
-        # Red circle with yellow outline
-        center = (int(round(u_mask)), int(round(v_mask)))
-        cv2.circle(vis_bgr, center, 10, (0, 0, 255), -1)
-        cv2.circle(vis_bgr, center, 12, (0, 255, 255), 2)
+    def _save_collage_gif(self, video_frames, demo_name):
+        """Save side-by-side robot + topdown collage as animated GIF."""
+        gif_frames = []
+        for robot_rgb, top_rgb in video_frames:
+            r_img = Image.fromarray(robot_rgb)
+            t_img = Image.fromarray(top_rgb)
+            hw, hh = r_img.width // 2, r_img.height // 2
+            collage = Image.new("RGB", (hw * 2, hh))
+            collage.paste(r_img.resize((hw, hh), Image.LANCZOS), (0, 0))
+            collage.paste(t_img.resize((hw, hh), Image.LANCZOS), (hw, 0))
+            gif_frames.append(collage.quantize(colors=256, method=Image.Quantize.MEDIANCUT))
 
         vis_dir = os.path.join(self.config["out_dir"], "visualizations")
         os.makedirs(vis_dir, exist_ok=True)
-        vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
-        cv2.imwrite(vis_path, vis_bgr)
-        print(f"    Saved visualization: {vis_path}", flush=True)
-        return vis_path
+        gif_path = os.path.join(vis_dir, f"{demo_name}_trajectory_collage.gif")
+        gif_frames[0].save(
+            gif_path, save_all=True, append_images=gif_frames[1:],
+            duration=200, loop=0,
+        )
+        print(f"    Saved collage GIF ({len(gif_frames)} frames): {gif_path}", flush=True)
 
     # ------------------------------------------------------------------
     # Per-demo processing
     # ------------------------------------------------------------------
 
-    def process_demo(self, demo_name):
-        """Process one demo: render depth, backproject centroid, generate deltas.
+    def process_demo(self, demo_name, sess, centroids):
+        """Process one demo: set up OG, generate trajectory, render, save.
 
-        Returns:
-            dict with 'centroid_world', 'base_deltas', 'cam_deltas', or None on failure.
+        Returns dict with centroid_world, base_deltas, cam_deltas, or None.
         """
-        first_frame = int(self.start_stop[demo_name][0])
-
-        if first_frame not in self.scene_pose_dict:
-            print(f"  [SKIP] {demo_name}: frame {first_frame} not in scene poses", flush=True)
-            return None
-        if first_frame not in self.obj_pose_dict:
-            print(f"  [SKIP] {demo_name}: frame {first_frame} not in object poses", flush=True)
+        if demo_name not in centroids:
+            print(f"  [SKIP] {demo_name}: no centroid computed", flush=True)
             return None
 
-        scene_c2w = self.scene_pose_dict[first_frame]  # (4, 4)
-        obj_c2w = self.obj_pose_dict[first_frame]      # (4, 4)
+        centroid_info = centroids[demo_name]
+        centroid_sim = np.array(centroid_info["centroid_sim"])
 
-        # 1. Render object depth
-        obj_depth, obj_alpha = self._render_object_depth(scene_c2w, obj_c2w)
-
-        # 2. Load segmentation mask
-        try:
-            mask = self._load_mask(demo_name)
-        except FileNotFoundError as e:
-            print(f"  [SKIP] {demo_name}: {e}", flush=True)
+        # Load demo joints
+        h5_path = os.path.join(self.config["h5_demo_dir"], f"{demo_name}.h5")
+        if not os.path.exists(h5_path):
+            print(f"  [SKIP] {demo_name}: H5 file not found: {h5_path}", flush=True)
             return None
+        joints = _parse_h5_joints(h5_path, frame=0)
 
-        # 3. Back-project centroid
-        try:
-            centroid = self._backproject_centroid(mask, obj_depth, obj_alpha, scene_c2w)
-        except ValueError as e:
-            print(f"  [SKIP] {demo_name}: {e}", flush=True)
-            return None
+        # Set up OG scene
+        helpers = self._setup_og_demo(sess, joints, centroid_sim)
 
-        # 4. Generate circular trajectory deltas (base + cam)
-        cam_pos = scene_c2w[:3, 3].astype(np.float64)
-        base_deltas, cam_deltas = self._circular_trajectory_deltas(
-            centroid, cam_pos, scene_c2w,
-            num_deltas=self.config["num_deltas"],
-            max_angle_deg=self.config["max_angle_deg"],
-            torso_offsets=self.config["torso_offsets"],
+        # Generate trajectory poses
+        poses = self._generate_trajectory_poses(
+            centroid_sim, helpers["cam_yaw_offset"], helpers["original_torso"],
         )
 
-        # 5. Save visualization
-        self._save_visualization(mask, centroid, scene_c2w, demo_name)
+        # Render trajectory
+        base_deltas, cam_deltas, video_frames = self._render_trajectory(
+            sess, poses, helpers, demo_name,
+        )
+
+        # Save collage GIF
+        self._save_collage_gif(video_frames, demo_name)
 
         return {
-            "centroid_world": centroid.tolist(),
+            "centroid_world": centroid_info["centroid_world"],
+            "centroid_sim": centroid_info["centroid_sim"],
             "base_deltas": base_deltas,
             "cam_deltas": cam_deltas,
         }
@@ -400,29 +529,54 @@ class CircularTrajectorySampler:
     # ------------------------------------------------------------------
 
     def run(self):
-        """Run the sampler for all demos. Returns and saves results."""
+        """Run the sampler: compute centroids, connect to OG, process demos."""
+        # Step 1: Compute centroids (subprocess in gsplat3)
+        centroids = self._compute_centroids()
+        print(f"[INFO] Loaded centroids for {len(centroids)} demos", flush=True)
+
+        # Step 2: Determine demos to process
         demo_names = self.config["demo_names"]
         if not demo_names:
-            demo_names = sorted(self.start_stop.keys(),
-                                key=lambda k: self.start_stop[k][0])
+            # Process demos that have both centroids and H5 files
+            h5_dir = self.config["h5_demo_dir"]
+            all_demos = sorted(self.start_stop.keys(),
+                               key=lambda k: self.start_stop[k][0])
+            demo_names = [d for d in all_demos
+                          if d in centroids
+                          and os.path.exists(os.path.join(h5_dir, f"{d}.h5"))]
+        print(f"[INFO] Will process {len(demo_names)} demos: {demo_names}", flush=True)
+
+        # Step 3: Connect to OG
+        sess = self._connect_og()
 
         results = {}
-        for demo_name in demo_names:
-            if demo_name not in self.start_stop:
-                print(f"[WARN] {demo_name} not in start_stop_json, skipping", flush=True)
-                continue
+        try:
+            for idx, demo_name in enumerate(demo_names):
+                if demo_name not in self.start_stop:
+                    print(f"[WARN] {demo_name} not in start_stop_json, skipping", flush=True)
+                    continue
 
-            print(f"[INFO] Processing {demo_name}...", flush=True)
-            result = self.process_demo(demo_name)
-            if result is not None:
-                results[demo_name] = result
+                print(f"\n[INFO] Processing {demo_name} ({idx+1}/{len(demo_names)})...",
+                      flush=True)
+
+                result = self.process_demo(demo_name, sess, centroids)
+                if result is not None:
+                    results[demo_name] = result
+
+                # Reset OG between demos (except after last)
+                if idx < len(demo_names) - 1:
+                    print(f"  Resetting OG for next demo...", flush=True)
+                    sess._rpc({"cmd": "reinit"})
+        finally:
+            sess.close()
+            print("[INFO] OG session closed.", flush=True)
 
         # Save combined results
         os.makedirs(self.config["out_dir"], exist_ok=True)
         out_path = os.path.join(self.config["out_dir"], "circular_traj_deltas.json")
         with open(out_path, "w") as f:
             json.dump(results, f, indent=2)
-        print(f"[DONE] Saved results for {len(results)} demos to {out_path}", flush=True)
+        print(f"\n[DONE] Saved results for {len(results)} demos to {out_path}", flush=True)
 
         return results
 
@@ -433,25 +587,39 @@ class CircularTrajectorySampler:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Circular trajectory sampler (offline, no OmniGibson)"
+        description="Circular trajectory sampler with OmniGibson rendering"
     )
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument("--out_dir", default=None)
     parser.add_argument("--demo_names", nargs="+", default=None)
     parser.add_argument("--num_deltas", type=int, default=None)
     parser.add_argument("--max_angle_deg", type=float, default=None)
+    parser.add_argument("--og_host", default=None)
+    parser.add_argument("--og_port", type=int, default=None)
+    parser.add_argument("--h5_demo_dir", default=None)
+    parser.add_argument("--randomize_radius", action="store_true", default=None)
+    parser.add_argument("--randomize_torso", action="store_true", default=None)
+    parser.add_argument("--cam_extrinsics_json", default=None)
+    parser.add_argument("--cam_offset_json", default=None)
 
     cli = parser.parse_args()
 
     with open(cli.config) as f:
         config = yaml.safe_load(f)
 
-    for key in ["out_dir", "demo_names", "num_deltas", "max_angle_deg"]:
+    # CLI overrides
+    override_keys = [
+        "out_dir", "demo_names", "num_deltas", "max_angle_deg",
+        "og_host", "og_port", "h5_demo_dir",
+        "randomize_radius", "randomize_torso",
+        "cam_extrinsics_json", "cam_offset_json",
+    ]
+    for key in override_keys:
         val = getattr(cli, key)
         if val is not None:
             config[key] = val
 
-    sampler = CircularTrajectorySampler(config)
+    sampler = CircularTrajectorySampler(config, config_path=os.path.abspath(cli.config))
     sampler.run()
 
 

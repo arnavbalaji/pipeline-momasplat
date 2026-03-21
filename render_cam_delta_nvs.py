@@ -31,6 +31,7 @@ from processing_utils.object_render_utils import (
     render_single_pose_raw,
     composite_frame,
     save_mp4_and_frames,
+    log_video_to_wandb,
 )
 from processing_utils.compose_utils import (
     compute_T_WO,
@@ -134,7 +135,8 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  delta_scale, obj_alpha, robot_alpha, depth_scale,
                  use_depth, save_frames, save_videos, fps,
                  save_h5=False, source_dsets=None, h5_out_dir=None,
-                 overwrite_h5=False, all_common_frames=None):
+                 overwrite_h5=False, all_common_frames=None,
+                 wandb_run=None):
     """Render composed frames at camera-delta perturbed poses for one demo."""
     if save_videos:
         demo_videos_dir = os.path.join(videos_dir, demo_name)
@@ -142,6 +144,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
 
     # Build set of sampled frames for PNG/video output
     sampled_set = set(common_frames)
+    wandb_videos = {}  # collect {key: (mp4_path, fps)} for single batch log
 
     for delta_i, cam_delta in enumerate(cam_deltas):
         # Use base_delta values for labeling, camera delta for rendering
@@ -195,6 +198,8 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             if not delta_frames:
                 print(f"  [SKIP] {demo_name} {delta_label}: no frames with pose coverage", flush=True)
                 continue
+            # Robot frames have their own spacing; include all for PNG/video
+            sampled_set = set(delta_frames)
         else:
             delta_frames = common_frames
 
@@ -297,10 +302,30 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                     frames_pil, demo_videos_dir, demo_name, delta_label,
                     save_frames=False, fps=fps)
                 print(f"  [INFO] Saved {mp4_path}", flush=True)
+                if wandb_run is not None:
+                    wandb_videos[f"{demo_name}/{delta_label}"] = (mp4_path, fps)
 
         finally:
             if h5_writer is not None:
                 h5_writer.close()
+
+    # Log all videos for this demo in one wandb step (no per-video step slider)
+    if wandb_run is not None and wandb_videos:
+        import wandb as _wandb
+        import imageio
+        log_dict = {}
+        for key, (mp4_path, vid_fps) in wandb_videos.items():
+            reader = imageio.get_reader(mp4_path)
+            frames_rgb = []
+            for frame in reader:
+                h, w = frame.shape[:2]
+                small = cv2.resize(frame, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+                frames_rgb.append(small)
+            reader.close()
+            arr = np.stack(frames_rgb).transpose(0, 3, 1, 2)
+            log_dict[key] = _wandb.Video(arr, fps=vid_fps, format="mp4")
+        wandb_run.log(log_dict)
+        print(f"  [INFO] Logged {len(log_dict)} videos to wandb for {demo_name}", flush=True)
 
     # Save which deltas were used
     deltas_dir = os.path.join(os.path.dirname(frames_dir), "cam_deltas", demo_name)
@@ -314,6 +339,14 @@ def main():
     print("[INFO] Config:", flush=True)
     for k, v in cfg.items():
         print(f"  {k}: {v}", flush=True)
+
+    # Wandb init
+    wandb_run = None
+    if cfg.get("wandb_project"):
+        import wandb
+        run_name = cfg.get("wandb_run_name") or os.path.basename(cfg["out_dir"])
+        wandb_run = wandb.init(project=cfg["wandb_project"], name=run_name, config=cfg)
+        print(f"[INFO] wandb run: {wandb_run.url}", flush=True)
 
     # Load demo frame boundaries first (needed for IK pipeline call)
     with open(cfg["start_stop_json"]) as f:
@@ -502,8 +535,13 @@ def main():
                 h5_out_dir=h5_out_dir,
                 overwrite_h5=cfg["overwrite_h5"],
                 all_common_frames=all_common_frames,
+                wandb_run=wandb_run,
             )
             demos_processed += 1
+
+    if wandb_run is not None:
+        import wandb
+        wandb.finish()
 
     print(f"[DONE] Processed {demos_processed} demos. Output: {out_dir}", flush=True)
 
