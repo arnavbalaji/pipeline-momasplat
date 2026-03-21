@@ -523,12 +523,17 @@ def main():
                 print(f"[WARN] {demo_name} not in start_stop_json, skipping.", flush=True)
                 continue
 
-            man_start = int(start_stop[demo_name][0])
+            man_start     = int(start_stop[demo_name][0])
+            man_end       = int(start_stop[demo_name][1])
             end_exclusive = int(start_stop[demo_name][3])
 
+            # H5 mode: cap at man_end (IK only renders up to man_end)
+            # non-H5 mode: use end_exclusive (includes nav frames for video)
+            frame_upper = man_end if save_h5 else end_exclusive
+
             # Find common frames with both scene + object poses
-            scene_frames = {f for f in scene_pose_dict if man_start <= f < end_exclusive}
-            obj_frames = {f for f in obj_pose_dict if man_start <= f < end_exclusive}
+            scene_frames = {f for f in scene_pose_dict if man_start <= f < frame_upper}
+            obj_frames = {f for f in obj_pose_dict if man_start <= f < frame_upper}
             all_common_frames = sorted(scene_frames & obj_frames)
 
             # Check robot availability for this demo
@@ -548,7 +553,7 @@ def main():
 
             if not all_common_frames:
                 print(f"[SKIP] {demo_name}: no common frames in range "
-                      f"[{man_start}, {end_exclusive})", flush=True)
+                      f"[{man_start}, {frame_upper})", flush=True)
                 continue
 
             # Sampled frames for PNG/video output
