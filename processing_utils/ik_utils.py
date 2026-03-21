@@ -33,10 +33,10 @@ def call_ik_pipeline(cfg, demo_names):
         "--save_every", str(cfg["ik_save_every"]),
         "--use_depth_start_index", str(cfg["ik_use_depth_start_index"]),
         "--start_index_offset", str(cfg["ik_start_index_offset"]),
-        # Note: start_end_json is intentionally NOT passed — the pipeline_scripts JSON has a
-        # 4-value format [man_start, man_end, nav_end, end_exclusive] while ik_pipeline expects 3.
-        # The IK pipeline falls back to full-H5-range which is correct behavior here.
     ]
+
+    if cfg.get("ik_start_end_json"):
+        cmd += ["--start_end_json", cfg["ik_start_end_json"]]
 
     if cfg.get("ik_original_rgb_path"):
         cmd += ["--original_rgb_path", cfg["ik_original_rgb_path"]]

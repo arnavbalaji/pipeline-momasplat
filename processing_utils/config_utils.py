@@ -48,6 +48,8 @@ def load_config_and_args():
                         help="Use ik_pipeline_rpc.py (RPC) instead of ik_pipeline.py (local)")
     parser.add_argument("--ik_root_out_dir", default=None,
                         help="Output dir for IK pipeline robot images; defaults to out_dir/robot_renderings")
+    parser.add_argument("--ik_start_end_json", default=None,
+                        help="Path to start_end_frames.json (3-value format) passed directly to ik_pipeline")
 
     # Delta subsampling
     parser.add_argument("--max_deltas", type=int, default=None,
@@ -95,6 +97,8 @@ def load_config_and_args():
         cfg["use_rpc"] = True
     if cli.ik_root_out_dir is not None:
         cfg["ik_root_out_dir"] = cli.ik_root_out_dir
+    if cli.ik_start_end_json is not None:
+        cfg["ik_start_end_json"] = cli.ik_start_end_json
     if cli.max_deltas is not None:
         cfg["max_deltas"] = cli.max_deltas
     if cli.wandb_project is not None:
@@ -146,6 +150,7 @@ def load_config_and_args():
     cfg.setdefault("ik_connect_retry_interval", 5.0)
     cfg.setdefault("ik_real_scene", False)
     cfg.setdefault("ik_resolution", 1080)
+    cfg.setdefault("ik_start_end_json", None)
 
     # Delta subsampling default
     cfg.setdefault("max_deltas", None)
