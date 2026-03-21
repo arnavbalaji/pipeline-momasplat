@@ -141,7 +141,7 @@ def load_config_and_args():
     cfg.setdefault("ik_save_images", True)
     cfg.setdefault("ik_save_every", 1)
     cfg.setdefault("ik_use_depth_start_index", 120)
-    cfg.setdefault("ik_start_index_offset", 100)
+    cfg.setdefault("ik_start_index_offset", 0)
     cfg.setdefault("ik_debug", False)
     cfg.setdefault("ik_overwrite", False)
     cfg.setdefault("ik_single_frame", False)
