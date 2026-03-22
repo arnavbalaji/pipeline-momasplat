@@ -62,6 +62,10 @@ def load_config_and_args():
                         help="Wandb run name (default: basename of out_dir)")
     parser.add_argument("--wandb_run_id", default=None,
                         help="Wandb run ID for resuming/sharing a run across instances")
+    parser.add_argument("--wandb_group", default=None,
+                        help="Wandb group name to group related runs together")
+    parser.add_argument("--wandb_job_type", default=None,
+                        help="Wandb job type for filtering (e.g. rendering)")
 
     cli = parser.parse_args()
 
@@ -107,6 +111,10 @@ def load_config_and_args():
         cfg["wandb_run_name"] = cli.wandb_run_name
     if cli.wandb_run_id is not None:
         cfg["wandb_run_id"] = cli.wandb_run_id
+    if cli.wandb_group is not None:
+        cfg["wandb_group"] = cli.wandb_group
+    if cli.wandb_job_type is not None:
+        cfg["wandb_job_type"] = cli.wandb_job_type
 
     # Defaults
     cfg.setdefault("delta_scale", 19.6)
@@ -159,5 +167,7 @@ def load_config_and_args():
     cfg.setdefault("wandb_project", None)
     cfg.setdefault("wandb_run_name", None)
     cfg.setdefault("wandb_run_id", None)
+    cfg.setdefault("wandb_group", None)
+    cfg.setdefault("wandb_job_type", None)
 
     return cfg

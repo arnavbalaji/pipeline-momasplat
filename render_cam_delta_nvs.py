@@ -353,12 +353,19 @@ def main():
     wandb_run = None
     if cfg.get("wandb_project"):
         import wandb
-        run_name = cfg.get("wandb_run_name") or os.path.basename(cfg["out_dir"])
+        if cfg.get("wandb_run_name"):
+            run_name = cfg["wandb_run_name"]
+        elif cfg.get("demo_names"):
+            run_name = f"{os.path.basename(cfg['out_dir'])}_{cfg['demo_names'][0]}"
+        else:
+            run_name = os.path.basename(cfg["out_dir"])
         wandb_run = wandb.init(
             project=cfg["wandb_project"],
             name=run_name,
             id=cfg.get("wandb_run_id") or None,
             resume="allow",
+            group=cfg.get("wandb_group") or None,
+            job_type=cfg.get("wandb_job_type") or None,
             config=cfg,
         )
         print(f"[INFO] wandb run: {wandb_run.url}", flush=True)

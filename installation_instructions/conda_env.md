@@ -1,0 +1,288 @@
+# `gsplat_wg_og` Conda Environment Setup
+
+This environment merges the gsplat/WildGaussians rendering stack with OmniGibson/IsaacSim (BEHAVIOR-1K) into a single Python 3.10 conda env.
+
+**Key versions:**
+- Python 3.10
+- torch 2.6.0+cu124 (CUDA 12.4)
+- numpy < 2.0
+- OmniGibson 3.7.2 / IsaacSim 4.5.0.0
+
+---
+
+## Prerequisites
+
+- CUDA 12.4 available (`nvcc --version`)
+- Miniconda installed
+- Access to the following repos already cloned:
+  - `/home/ec2-user/object-gsplat`
+  - `/home/ec2-user/wild-gaussians`
+  - `/home/ec2-user/BEHAVIOR-1K`
+
+---
+
+## Step 1 — Create the conda environment
+
+```bash
+conda create -n gsplat_wg_og python=3.10 -c conda-forge -y
+```
+
+Install GLM (required to compile gsplat CUDA extensions):
+
+```bash
+conda install -n gsplat_wg_og -c conda-forge glm -y
+```
+
+---
+
+## Step 2 — Install PyTorch (CUDA 12.4)
+
+Must be done before any CUDA extension builds:
+
+```bash
+conda run -n gsplat_wg_og pip install \
+    torch==2.6.0+cu124 \
+    torchvision==0.21.0+cu124 \
+    torchaudio==2.6.0+cu124 \
+    --index-url https://download.pytorch.org/whl/cu124
+```
+
+Pin triton to the version compatible with torch 2.6.0:
+
+```bash
+conda run -n gsplat_wg_og pip install triton==3.2.0
+```
+
+---
+
+## Step 3 — Install core Python packages
+
+Install numpy pinned below 2.0 (required by OmniGibson and IsaacSim):
+
+```bash
+conda run -n gsplat_wg_og pip install "numpy<2"
+```
+
+Install the rest of the gsplat_wg package set:
+
+```bash
+conda run -n gsplat_wg_og pip install \
+    absl-py annotated-types antlr4-python3-runtime anyio attrs \
+    certifi charset-normalizer click colorlog contourpy cycler \
+    docstring_parser embreex filelock fonttools fsspec gitdb GitPython \
+    grpcio h11 h5py httpcore httpx idna ImageIO imageio-ffmpeg \
+    jaxtyping Jinja2 joblib jsonschema jsonschema-specifications \
+    kiwisolver lightning-utilities lxml manifold3d mapbox_earcut \
+    Markdown markdown-it-py MarkupSafe matplotlib mdurl mpmath msgspec \
+    nerfbaselines nerfview networkx ninja omegaconf \
+    opencv-python opencv-python-headless packaging pillow platformdirs \
+    plyfile protobuf pycollada pydantic pydantic_core Pygments pyparsing \
+    python-dateutil PyYAML referencing requests rich rpds-py rtree \
+    scikit-learn scipy sentry-sdk shapely six smmap splines svg.path \
+    sympy tensorboard tensorboard-data-server tensorly threadpoolctl \
+    tqdm trimesh typeguard typing_extensions typing-inspection tyro \
+    urllib3 vhacdx viser wadler_lindig wandb websockets Werkzeug \
+    xxhash yourdfpy zstandard natsort
+```
+
+Install the old pure-Python pycolmap (not the newer C++ bindings on PyPI):
+
+```bash
+conda run -n gsplat_wg_og pip install \
+    "git+https://github.com/rmbrualla/pycolmap@cc7ea4b7301720ac29287dbe450952511b32125e"
+```
+
+---
+
+## Step 4 — Install BEHAVIOR-1K (OmniGibson + BDDL + JoyLo + Eval + Primitives)
+
+Run the setup script from inside the BEHAVIOR-1K directory, **without** `--new-env` (to install into the already-active env) and **without** `--dataset` (to skip the large asset download):
+
+```bash
+cd /home/ec2-user/BEHAVIOR-1K
+conda run -n gsplat_wg_og bash setup.sh \
+    --omnigibson --bddl --joylo --eval --primitives \
+    --accept-nvidia-eula --accept-conda-tos --accept-dataset-tos
+```
+
+> **Note:** The setup script will upgrade torch. Re-pin it immediately after (see Step 5).
+
+---
+
+## Step 5 — Re-pin torch after BEHAVIOR-1K install
+
+The BEHAVIOR setup's `conda install av` step and/or `torchcodec` pull in a newer torch. Re-pin and fix:
+
+```bash
+# Set cusparseLt path (needed for torch 2.6.0 on this system)
+export CUSPARSELT_LIB=/home/ec2-user/miniconda3/envs/gsplat_wg_og/lib/python3.10/site-packages/nvidia/cusparselt/lib
+export LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH"
+
+# Remove torchcodec (it forces torch >= 2.10) and reinstall a compatible version
+conda run -n gsplat_wg_og pip uninstall torchcodec -y
+conda run -n gsplat_wg_og pip install "torchcodec==0.4.0"
+
+# Re-pin torch 2.6.0
+conda run -n gsplat_wg_og pip install \
+    torch==2.6.0+cu124 \
+    torchvision==0.21.0+cu124 \
+    torchaudio==2.6.0+cu124 \
+    "numpy<2" \
+    triton==3.2.0 \
+    --index-url https://download.pytorch.org/whl/cu124
+```
+
+Install torch-cluster for the eval suite (pyg wheel for torch 2.6.0+cu124):
+
+```bash
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install torch-cluster -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
+```
+
+---
+
+## Step 6 — Build and install CUDA extensions
+
+All CUDA extensions must be compiled against torch 2.6.0. Use `--no-build-isolation` so the build subprocess can find torch.
+
+### GLM path fix for gsplat
+
+The gsplat build looks for GLM at `gsplat/cuda/csrc/third_party/glm/glm/`:
+
+```bash
+mkdir -p /home/ec2-user/object-gsplat/gsplat/cuda/csrc/third_party/glm
+ln -sf /home/ec2-user/miniconda3/envs/gsplat_wg_og/include/glm \
+    /home/ec2-user/object-gsplat/gsplat/cuda/csrc/third_party/glm/glm
+```
+
+### Install gsplat (editable)
+
+```bash
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install -e /home/ec2-user/object-gsplat --no-build-isolation
+```
+
+> **Tip:** If pip fails with `No such file or directory: .../bin/isympy`, the sympy entry-point is broken. Fix it:
+> ```bash
+> rm -f /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
+> printf '#!/home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/python\nimport sympy\n' \
+>     > /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
+> chmod +x /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
+> ```
+> Then retry the gsplat install.
+
+### Install WildGaussians (editable)
+
+```bash
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install -e /home/ec2-user/wild-gaussians --no-build-isolation
+```
+
+### Install diff-gaussian-rasterization and simple-knn
+
+Sources live in the wild-gaussians submodules:
+
+```bash
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install /home/ec2-user/wild-gaussians/submodules/diff-gaussian-rasterization \
+    --no-build-isolation
+
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install /home/ec2-user/wild-gaussians/submodules/simple-knn \
+    --no-build-isolation
+```
+
+### Install fused-ssim
+
+Clone at the exact commit used in gsplat_wg, then build with `--no-deps` to prevent torch from being upgraded:
+
+```bash
+git clone https://github.com/rahul-goel/fused-ssim.git /tmp/fused-ssim
+cd /tmp/fused-ssim && git checkout a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38
+
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    pip install /tmp/fused-ssim --no-build-isolation --no-deps
+```
+
+After installing fused-ssim, re-pin torch one final time in case it was bumped:
+
+```bash
+conda run -n gsplat_wg_og pip install \
+    torch==2.6.0+cu124 "numpy<2" triton==3.2.0 \
+    --index-url https://download.pytorch.org/whl/cu124 --no-deps
+```
+
+---
+
+## Step 7 — Verify
+
+```bash
+export CUSPARSELT_LIB=/home/ec2-user/miniconda3/envs/gsplat_wg_og/lib/python3.10/site-packages/nvidia/cusparselt/lib
+export LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH"
+
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
+    OMNI_KIT_ACCEPT_EULA=YES OMNIGIBSON_HEADLESS=1 \
+    python -c "
+import torch; print('torch:', torch.__version__, '| CUDA:', torch.cuda.is_available())
+import numpy as np; print('numpy:', np.__version__)
+import omnigibson; print('omnigibson: OK')
+import gsplat; print('gsplat: OK')
+import diff_gaussian_rasterization; print('diff_gaussian_rasterization: OK')
+import simple_knn; print('simple_knn: OK')
+import fused_ssim; print('fused_ssim: OK')
+import bddl; print('bddl: OK')
+print('ALL OK')
+"
+```
+
+Expected output:
+```
+torch: 2.6.0+cu124 | CUDA: True
+numpy: 1.26.4
+omnigibson: OK
+gsplat: OK
+diff_gaussian_rasterization: OK
+simple_knn: OK
+fused_ssim: OK
+bddl: OK
+ALL OK
+```
+
+---
+
+## Running scripts (required env vars)
+
+Always set these when running scripts in this env:
+
+```bash
+export CUSPARSELT_LIB=/home/ec2-user/miniconda3/envs/gsplat_wg_og/lib/python3.10/site-packages/nvidia/cusparselt/lib
+export LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH"
+export OMNI_KIT_ACCEPT_EULA=YES
+export OMNIGIBSON_HEADLESS=1   # omit if you need a display
+
+conda run -n gsplat_wg_og \
+    env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
+    OMNI_KIT_ACCEPT_EULA=YES OMNIGIBSON_HEADLESS=1 \
+    python /home/ec2-user/3dmoma-action-generation/ik_pipeline.py [args...]
+```
+
+---
+
+## Known pitfalls
+
+| Issue | Cause | Fix |
+|-------|-------|-----|
+| `torch` upgraded to 2.10+ after BEHAVIOR setup | `torchcodec` requires newer torch | Remove torchcodec, install 0.4.0, re-pin torch |
+| `numpy` upgraded to 2.x | conda/pip resolves a newer version | `pip install "numpy<2"` |
+| `triton` incompatible | wrong triton version pulled in | `pip install triton==3.2.0` |
+| `libcusparseLt.so.0` not found | torch 2.6 requires cusparselt | Set `LD_LIBRARY_PATH` as above |
+| `glm/gtc/type_ptr.hpp` missing | GLM submodule not initialized | Create symlink per Step 6 |
+| `bin/isympy` missing | broken sympy entry-point after reinstall | Re-create the script per Step 6 note |
+| fused_ssim undefined symbol | ABI mismatch (compiled against wrong torch) | Rebuild from clean source with `--no-build-isolation --no-deps` |
