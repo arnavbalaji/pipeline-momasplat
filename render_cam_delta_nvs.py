@@ -195,6 +195,10 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                 if robot_offset + i in scene_pose_dict
                 and robot_offset + i in obj_pose_dict
             )
+            if not delta_frames:
+                print(f"  [SKIP] {demo_name} {delta_label}: IK produced 0 robot frames, skipping delta", flush=True)
+                h5_writer = None
+                continue
         elif has_robot:
             # Non-h5 robot mode: only frames present in robot dir
             if not robot_delta_frames:
