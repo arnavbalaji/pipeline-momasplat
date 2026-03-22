@@ -48,6 +48,8 @@ def call_ik_pipeline(cfg, demo_names):
         cmd.append("--save_images")
     if cfg.get("ik_debug", False):
         cmd.append("--debug")
+    if cfg.get("ik_debug_step") is not None:
+        cmd += ["--debug_step", str(cfg["ik_debug_step"])]
     if cfg.get("ik_overwrite", False):
         cmd.append("--overwrite")
     if cfg.get("ik_single_frame", False):
