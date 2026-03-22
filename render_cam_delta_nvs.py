@@ -162,6 +162,14 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             if robot_delta_dir is not None:
                 robot_delta_frames = get_robot_frames(robot_delta_dir)
 
+        if save_h5 and robot_delta_frames:
+            sorted_frames = sorted(robot_delta_frames)
+            expected = set(range(sorted_frames[0], sorted_frames[-1] + 1))
+            if robot_delta_frames != expected:
+                missing = sorted(expected - robot_delta_frames)
+                print(f"  [SKIP] {demo_name} {delta_label}: robot_delta_frames not continuous, missing: {missing}", flush=True)
+                continue
+
         # --- HDF5 writer setup ---
         h5_writer = None
         if save_h5 and base_delta is not None:
@@ -174,15 +182,19 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
 
         # --- Determine which frames to iterate ---
         if save_h5 and h5_writer is not None:
-            # h5 mode: iterate ALL frames (no sampling)
-            # Require robot frames for every frame -- skip delta if any are missing
-            required_local = {f - robot_offset for f in all_common_frames}
-            missing = required_local - robot_delta_frames
-            if missing:
-                print(f"  [SKIP] {demo_name} {delta_label}: {len(missing)} robot frames missing for h5, skipping delta", flush=True)
-                h5_writer = None
-                continue
-            delta_frames = all_common_frames
+            # # h5 mode: iterate ALL frames (no sampling)
+            # # Require robot frames for every frame -- skip delta if any are missing
+            # required_local = {f - robot_offset for f in all_common_frames}
+            # missing = required_local - robot_delta_frames
+            # if missing:
+            #     print(f"  [SKIP] {demo_name} {delta_label}: {len(missing)} robot frames missing for h5, skipping delta", flush=True)
+            #     h5_writer = None
+            #     continue
+            delta_frames = sorted(
+                robot_offset + i for i in robot_delta_frames
+                if robot_offset + i in scene_pose_dict
+                and robot_offset + i in obj_pose_dict
+            )
         elif has_robot:
             # Non-h5 robot mode: only frames present in robot dir
             if not robot_delta_frames:
@@ -401,11 +413,13 @@ def main():
     if max_deltas:
         if per_demo_deltas is not None:
             for demo_key in per_demo_deltas:
-                cd = per_demo_deltas[demo_key]["cam_deltas"]
+                cd = per_demo_deltas[demo_key].get("cam_deltas", [])
                 bd = per_demo_deltas[demo_key].get("base_deltas", [])
-                if len(cd) > max_deltas:
-                    indices = np.linspace(0, len(cd) - 1, max_deltas, dtype=int).tolist()
-                    per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
+                items = cd if cd else bd
+                if len(items) > max_deltas:
+                    indices = np.linspace(0, len(items) - 1, max_deltas, dtype=int).tolist()
+                    if cd:
+                        per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
                     if bd:
                         per_demo_deltas[demo_key]["base_deltas"] = [bd[i] for i in indices]
             print(f"[INFO] Subsampled to {max_deltas} deltas per demo", flush=True)
@@ -438,14 +452,29 @@ def main():
                     continue
                 temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
                 with open(temp_json, "w") as f:
-                    json.dump({
-                        "base_deltas": per_demo_deltas[demo]["base_deltas"],
-                        "cam_deltas": per_demo_deltas[demo]["cam_deltas"],
-                    }, f)
+                    temp_data = {"base_deltas": per_demo_deltas[demo].get("base_deltas", [])}
+                    if "cam_deltas" in per_demo_deltas[demo]:
+                        temp_data["cam_deltas"] = per_demo_deltas[demo]["cam_deltas"]
+                    json.dump(temp_data, f)
                 cfg_copy = dict(cfg)
                 cfg_copy["cam_deltas_json"] = temp_json
                 call_ik_pipeline(cfg_copy, [demo])
                 print(f"[INFO] IK pipeline completed for {demo}", flush=True)
+
+            # Reload cam_deltas produced by IK and inject into per_demo_deltas
+            ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
+                os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+            if os.path.isfile(ik_cam_deltas_out):
+                with open(ik_cam_deltas_out) as f:
+                    ik_data = json.load(f)
+                ik_cam_deltas = ik_data.get("cam_deltas", [])
+                ik_base_deltas = ik_data.get("base_deltas", [])
+                for demo in per_demo_deltas:
+                    per_demo_deltas[demo]["cam_deltas"] = ik_cam_deltas
+                    per_demo_deltas[demo]["base_deltas"] = ik_base_deltas
+                print(f"[INFO] Injected {len(ik_cam_deltas)} cam_deltas from IK output into per_demo_deltas", flush=True)
+            else:
+                print(f"[WARN] IK cam_deltas file not found: {ik_cam_deltas_out}", flush=True)
         else:
             # Flat format: call IK pipeline once for all demos
             ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
