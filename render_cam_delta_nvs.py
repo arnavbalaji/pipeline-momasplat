@@ -465,20 +465,29 @@ def main():
                 call_ik_pipeline(cfg_copy, [demo])
                 print(f"[INFO] IK pipeline completed for {demo}", flush=True)
 
-            # Reload cam_deltas produced by IK and inject into per_demo_deltas
-            ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
-                os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
-            if os.path.isfile(ik_cam_deltas_out):
-                with open(ik_cam_deltas_out) as f:
-                    ik_data = json.load(f)
-                ik_cam_deltas = ik_data.get("cam_deltas", [])
-                ik_base_deltas = ik_data.get("base_deltas", [])
-                for demo in per_demo_deltas:
-                    per_demo_deltas[demo]["cam_deltas"] = ik_cam_deltas
-                    per_demo_deltas[demo]["base_deltas"] = ik_base_deltas
-                print(f"[INFO] Injected {len(ik_cam_deltas)} cam_deltas from IK output into per_demo_deltas", flush=True)
-            else:
-                print(f"[WARN] IK cam_deltas file not found: {ik_cam_deltas_out}", flush=True)
+                # Load per-demo cam_deltas.json saved by IK pipeline inside the demo dir
+                demo_cam_deltas_path = os.path.join(rendered_robot_dir, demo, "cam_deltas.json")
+                if os.path.isfile(demo_cam_deltas_path):
+                    with open(demo_cam_deltas_path) as f:
+                        ik_data = json.load(f)
+                    per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
+                    per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                    print(f"[INFO] Loaded {len(per_demo_deltas[demo]['cam_deltas'])} cam_deltas "
+                          f"from per-demo IK output for {demo}", flush=True)
+                else:
+                    # Fallback: global cam_deltas.json
+                    ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
+                        os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+                    if os.path.isfile(ik_cam_deltas_out):
+                        with open(ik_cam_deltas_out) as f:
+                            ik_data = json.load(f)
+                        per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
+                        per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                        print(f"[WARN] Per-demo cam_deltas.json not found for {demo}; "
+                              f"fell back to global {ik_cam_deltas_out}", flush=True)
+                    else:
+                        print(f"[WARN] No cam_deltas.json found for {demo} "
+                              f"(checked {demo_cam_deltas_path} and {ik_cam_deltas_out})", flush=True)
         else:
             # Flat format: call IK pipeline once for all demos
             ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
