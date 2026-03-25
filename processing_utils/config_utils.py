@@ -48,6 +48,8 @@ def load_config_and_args():
                         help="Use ik_pipeline_rpc.py (RPC) instead of ik_pipeline.py (local)")
     parser.add_argument("--ik_root_out_dir", default=None,
                         help="Output dir for IK pipeline robot images; defaults to out_dir/robot_renderings")
+    parser.add_argument("--ik_start_end_json", default=None,
+                        help="Path to start_end_frames.json (3-value format) passed directly to ik_pipeline")
 
     # Delta subsampling
     parser.add_argument("--max_deltas", type=int, default=None,
@@ -58,6 +60,12 @@ def load_config_and_args():
                         help="Wandb project name (set to enable logging)")
     parser.add_argument("--wandb_run_name", default=None,
                         help="Wandb run name (default: basename of out_dir)")
+    parser.add_argument("--wandb_run_id", default=None,
+                        help="Wandb run ID for resuming/sharing a run across instances")
+    parser.add_argument("--wandb_group", default=None,
+                        help="Wandb group name to group related runs together")
+    parser.add_argument("--wandb_job_type", default=None,
+                        help="Wandb job type for filtering (e.g. rendering)")
 
     cli = parser.parse_args()
 
@@ -93,12 +101,20 @@ def load_config_and_args():
         cfg["use_rpc"] = True
     if cli.ik_root_out_dir is not None:
         cfg["ik_root_out_dir"] = cli.ik_root_out_dir
+    if cli.ik_start_end_json is not None:
+        cfg["ik_start_end_json"] = cli.ik_start_end_json
     if cli.max_deltas is not None:
         cfg["max_deltas"] = cli.max_deltas
     if cli.wandb_project is not None:
         cfg["wandb_project"] = cli.wandb_project
     if cli.wandb_run_name is not None:
         cfg["wandb_run_name"] = cli.wandb_run_name
+    if cli.wandb_run_id is not None:
+        cfg["wandb_run_id"] = cli.wandb_run_id
+    if cli.wandb_group is not None:
+        cfg["wandb_group"] = cli.wandb_group
+    if cli.wandb_job_type is not None:
+        cfg["wandb_job_type"] = cli.wandb_job_type
 
     # Defaults
     cfg.setdefault("delta_scale", 19.6)
@@ -133,15 +149,16 @@ def load_config_and_args():
     cfg.setdefault("ik_save_images", True)
     cfg.setdefault("ik_save_every", 1)
     cfg.setdefault("ik_use_depth_start_index", 120)
-    cfg.setdefault("ik_start_index_offset", 100)
+    cfg.setdefault("ik_start_index_offset", 0)
     cfg.setdefault("ik_debug", False)
     cfg.setdefault("ik_overwrite", False)
     cfg.setdefault("ik_single_frame", False)
     cfg.setdefault("ik_host", "127.0.0.1")
     cfg.setdefault("ik_port", 5556)
     cfg.setdefault("ik_connect_retry_interval", 5.0)
-    cfg.setdefault("ik_real_scene", True)
+    cfg.setdefault("ik_real_scene", False)
     cfg.setdefault("ik_resolution", 1080)
+    cfg.setdefault("ik_start_end_json", None)
 
     # Delta subsampling default
     cfg.setdefault("max_deltas", None)
@@ -149,5 +166,8 @@ def load_config_and_args():
     # Wandb defaults
     cfg.setdefault("wandb_project", None)
     cfg.setdefault("wandb_run_name", None)
+    cfg.setdefault("wandb_run_id", None)
+    cfg.setdefault("wandb_group", None)
+    cfg.setdefault("wandb_job_type", None)
 
     return cfg

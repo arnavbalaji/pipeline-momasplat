@@ -5,7 +5,7 @@ Utility for calling the IK pipeline (ik_pipeline.py or ik_pipeline_rpc.py) as a 
 import os
 import subprocess
 
-IK_BASE_DIR = "/data/sateesh/3D-moma/3dmoma-action-generation"
+IK_BASE_DIR = "/home/ec2-user/3dmoma-action-generation"
 
 
 def call_ik_pipeline(cfg, demo_names):
@@ -23,7 +23,7 @@ def call_ik_pipeline(cfg, demo_names):
     script_path = os.path.join(IK_BASE_DIR, script)
 
     cmd = [
-        "/data/sateesh/miniconda3/bin/conda", "run", "-n", cfg["ik_conda_env"],
+        "/home/ec2-user/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
         "python", script_path,
         "--data_dir", cfg["ik_data_dir"],
         "--root_out_dir", cfg["ik_root_out_dir"],
@@ -33,10 +33,10 @@ def call_ik_pipeline(cfg, demo_names):
         "--save_every", str(cfg["ik_save_every"]),
         "--use_depth_start_index", str(cfg["ik_use_depth_start_index"]),
         "--start_index_offset", str(cfg["ik_start_index_offset"]),
-        # Note: start_end_json is intentionally NOT passed — the pipeline_scripts JSON has a
-        # 4-value format [man_start, man_end, nav_end, end_exclusive] while ik_pipeline expects 3.
-        # The IK pipeline falls back to full-H5-range which is correct behavior here.
     ]
+
+    if cfg.get("ik_start_end_json"):
+        cmd += ["--start_end_json", cfg["ik_start_end_json"]]
 
     if cfg.get("ik_original_rgb_path"):
         cmd += ["--original_rgb_path", cfg["ik_original_rgb_path"]]
@@ -48,6 +48,8 @@ def call_ik_pipeline(cfg, demo_names):
         cmd.append("--save_images")
     if cfg.get("ik_debug", False):
         cmd.append("--debug")
+    if cfg.get("ik_debug_step") is not None:
+        cmd += ["--debug_step", str(cfg["ik_debug_step"])]
     if cfg.get("ik_overwrite", False):
         cmd.append("--overwrite")
     if cfg.get("ik_single_frame", False):
@@ -64,5 +66,20 @@ def call_ik_pipeline(cfg, demo_names):
             cmd.append("--real_scene")
         cmd += ["--resolution", str(cfg.get("ik_resolution", 1080))]
 
+    log_dir = os.path.join(cfg["ik_root_out_dir"], "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "ik_subprocess.log")
+
     print(f"[INFO] Calling IK pipeline: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True, cwd=IK_BASE_DIR)
+    print(f"[INFO] IK subprocess log -> {log_path}", flush=True)
+
+    with open(log_path, "a") as log_f:
+        log_f.write(f"\n=== IK call: {' '.join(cmd)} ===\n")
+        log_f.flush()
+        subprocess.run(
+            cmd,
+            check=True,
+            cwd=IK_BASE_DIR,
+            stdout=log_f,
+            stderr=log_f,
+        )

@@ -11,7 +11,7 @@ Usage:
 """
 
 import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import json
 import os
@@ -162,6 +162,14 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
             if robot_delta_dir is not None:
                 robot_delta_frames = get_robot_frames(robot_delta_dir)
 
+        if save_h5 and robot_delta_frames:
+            sorted_frames = sorted(robot_delta_frames)
+            expected = set(range(sorted_frames[0], sorted_frames[-1] + 1))
+            if robot_delta_frames != expected:
+                missing = sorted(expected - robot_delta_frames)
+                print(f"  [SKIP] {demo_name} {delta_label}: robot_delta_frames not continuous, missing: {missing}", flush=True)
+                continue
+
         # --- HDF5 writer setup ---
         h5_writer = None
         if save_h5 and base_delta is not None:
@@ -174,15 +182,23 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
 
         # --- Determine which frames to iterate ---
         if save_h5 and h5_writer is not None:
-            # h5 mode: iterate ALL frames (no sampling)
-            # Require robot frames for every frame -- skip delta if any are missing
-            required_local = {f - robot_offset for f in all_common_frames}
-            missing = required_local - robot_delta_frames
-            if missing:
-                print(f"  [SKIP] {demo_name} {delta_label}: {len(missing)} robot frames missing for h5, skipping delta", flush=True)
+            # # h5 mode: iterate ALL frames (no sampling)
+            # # Require robot frames for every frame -- skip delta if any are missing
+            # required_local = {f - robot_offset for f in all_common_frames}
+            # missing = required_local - robot_delta_frames
+            # if missing:
+            #     print(f"  [SKIP] {demo_name} {delta_label}: {len(missing)} robot frames missing for h5, skipping delta", flush=True)
+            #     h5_writer = None
+            #     continue
+            delta_frames = sorted(
+                robot_offset + i for i in robot_delta_frames
+                if robot_offset + i in scene_pose_dict
+                and robot_offset + i in obj_pose_dict
+            )
+            if not delta_frames:
+                print(f"  [SKIP] {demo_name} {delta_label}: IK produced 0 robot frames, skipping delta", flush=True)
                 h5_writer = None
                 continue
-            delta_frames = all_common_frames
         elif has_robot:
             # Non-h5 robot mode: only frames present in robot dir
             if not robot_delta_frames:
@@ -353,8 +369,21 @@ def main():
     wandb_run = None
     if cfg.get("wandb_project"):
         import wandb
-        run_name = cfg.get("wandb_run_name") or os.path.basename(cfg["out_dir"])
-        wandb_run = wandb.init(project=cfg["wandb_project"], name=run_name, config=cfg)
+        if cfg.get("wandb_run_name"):
+            run_name = cfg["wandb_run_name"]
+        elif cfg.get("demo_names"):
+            run_name = f"{os.path.basename(cfg['out_dir'])}_{cfg['demo_names'][0]}"
+        else:
+            run_name = os.path.basename(cfg["out_dir"])
+        wandb_run = wandb.init(
+            project=cfg["wandb_project"],
+            name=run_name,
+            id=cfg.get("wandb_run_id") or None,
+            resume="allow",
+            group=cfg.get("wandb_group") or None,
+            job_type=cfg.get("wandb_job_type") or None,
+            config=cfg,
+        )
         print(f"[INFO] wandb run: {wandb_run.url}", flush=True)
 
     # Load demo frame boundaries first (needed for IK pipeline call)
@@ -388,11 +417,13 @@ def main():
     if max_deltas:
         if per_demo_deltas is not None:
             for demo_key in per_demo_deltas:
-                cd = per_demo_deltas[demo_key]["cam_deltas"]
+                cd = per_demo_deltas[demo_key].get("cam_deltas", [])
                 bd = per_demo_deltas[demo_key].get("base_deltas", [])
-                if len(cd) > max_deltas:
-                    indices = np.linspace(0, len(cd) - 1, max_deltas, dtype=int).tolist()
-                    per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
+                items = cd if cd else bd
+                if len(items) > max_deltas:
+                    indices = np.linspace(0, len(items) - 1, max_deltas, dtype=int).tolist()
+                    if cd:
+                        per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
                     if bd:
                         per_demo_deltas[demo_key]["base_deltas"] = [bd[i] for i in indices]
             print(f"[INFO] Subsampled to {max_deltas} deltas per demo", flush=True)
@@ -425,14 +456,38 @@ def main():
                     continue
                 temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
                 with open(temp_json, "w") as f:
-                    json.dump({
-                        "base_deltas": per_demo_deltas[demo]["base_deltas"],
-                        "cam_deltas": per_demo_deltas[demo]["cam_deltas"],
-                    }, f)
+                    temp_data = {"base_deltas": per_demo_deltas[demo].get("base_deltas", [])}
+                    if "cam_deltas" in per_demo_deltas[demo]:
+                        temp_data["cam_deltas"] = per_demo_deltas[demo]["cam_deltas"]
+                    json.dump(temp_data, f)
                 cfg_copy = dict(cfg)
                 cfg_copy["cam_deltas_json"] = temp_json
                 call_ik_pipeline(cfg_copy, [demo])
                 print(f"[INFO] IK pipeline completed for {demo}", flush=True)
+
+                # Load per-demo cam_deltas.json saved by IK pipeline inside the demo dir
+                demo_cam_deltas_path = os.path.join(rendered_robot_dir, demo, "cam_deltas.json")
+                if os.path.isfile(demo_cam_deltas_path):
+                    with open(demo_cam_deltas_path) as f:
+                        ik_data = json.load(f)
+                    per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
+                    per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                    print(f"[INFO] Loaded {len(per_demo_deltas[demo]['cam_deltas'])} cam_deltas "
+                          f"from per-demo IK output for {demo}", flush=True)
+                else:
+                    # Fallback: global cam_deltas.json
+                    ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \
+                        os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
+                    if os.path.isfile(ik_cam_deltas_out):
+                        with open(ik_cam_deltas_out) as f:
+                            ik_data = json.load(f)
+                        per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
+                        per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                        print(f"[WARN] Per-demo cam_deltas.json not found for {demo}; "
+                              f"fell back to global {ik_cam_deltas_out}", flush=True)
+                    else:
+                        print(f"[WARN] No cam_deltas.json found for {demo} "
+                              f"(checked {demo_cam_deltas_path} and {ik_cam_deltas_out})", flush=True)
         else:
             # Flat format: call IK pipeline once for all demos
             ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
@@ -517,12 +572,17 @@ def main():
                 print(f"[WARN] {demo_name} not in start_stop_json, skipping.", flush=True)
                 continue
 
-            man_start = int(start_stop[demo_name][0])
+            man_start     = int(start_stop[demo_name][0])
+            man_end       = int(start_stop[demo_name][1])
             end_exclusive = int(start_stop[demo_name][3])
 
+            # H5 mode: cap at man_end (IK only renders up to man_end)
+            # non-H5 mode: use end_exclusive (includes nav frames for video)
+            frame_upper = man_end if save_h5 else end_exclusive
+
             # Find common frames with both scene + object poses
-            scene_frames = {f for f in scene_pose_dict if man_start <= f < end_exclusive}
-            obj_frames = {f for f in obj_pose_dict if man_start <= f < end_exclusive}
+            scene_frames = {f for f in scene_pose_dict if man_start <= f < frame_upper}
+            obj_frames = {f for f in obj_pose_dict if man_start <= f < frame_upper}
             all_common_frames = sorted(scene_frames & obj_frames)
 
             # Check robot availability for this demo
@@ -542,7 +602,7 @@ def main():
 
             if not all_common_frames:
                 print(f"[SKIP] {demo_name}: no common frames in range "
-                      f"[{man_start}, {end_exclusive})", flush=True)
+                      f"[{man_start}, {frame_upper})", flush=True)
                 continue
 
             # Sampled frames for PNG/video output
