@@ -136,11 +136,11 @@ class CircularTrajectorySampler:
             self.start_stop = json.load(f)
 
     # ------------------------------------------------------------------
-    # Centroid computation (subprocess in gsplat3)
+    # Centroid computation (subprocess in gsplat_wg)
     # ------------------------------------------------------------------
 
     def _compute_centroids(self):
-        """Invoke compute_centroids.py in gsplat3 env, return centroids dict."""
+        """Invoke compute_centroids.py in gsplat_wg env, return centroids dict."""
         centroids_path = os.path.join(self.config["out_dir"], "centroids.json")
 
         if os.path.exists(centroids_path) and not self.config.get("recompute_centroids", False):
@@ -155,13 +155,13 @@ class CircularTrajectorySampler:
                 f"CUDA_HOME=/lusr/cuda-12.1.1 "
                 f"PATH=/lusr/cuda-12.1.1/bin:$PATH "
                 f"CUDA_VISIBLE_DEVICES={gsplat_gpu} "
-                f"/data/sateesh/miniconda3/bin/conda run --no-capture-output -n gsplat3 "
+                f"/data/sateesh/miniconda3/bin/conda run --no-capture-output -n gsplat_wg "
                 f"python compute_centroids.py "
                 f"--config {self.config_path} "
                 f"--out_dir {self.config['out_dir']}"
                 f"{demo_arg}"
             )
-            print(f"[INFO] Running compute_centroids.py in gsplat3 env...", flush=True)
+            print(f"[INFO] Running compute_centroids.py in gsplat_wg env...", flush=True)
             print(f"  Command: {cmd}", flush=True)
 
             env = os.environ.copy()
@@ -530,7 +530,7 @@ class CircularTrajectorySampler:
 
     def run(self):
         """Run the sampler: compute centroids, connect to OG, process demos."""
-        # Step 1: Compute centroids (subprocess in gsplat3)
+        # Step 1: Compute centroids (subprocess in gsplat_wg)
         centroids = self._compute_centroids()
         print(f"[INFO] Loaded centroids for {len(centroids)} demos", flush=True)
 

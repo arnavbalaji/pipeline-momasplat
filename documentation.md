@@ -87,25 +87,26 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **HDF5 output** (`--save_h5`): produces per-(demo, delta) HDF5 files matching the IK pipeline format. Requires `--source_h5_dir` (directory with source `demo_*.h5` files) and `robot_dir` to be set. When enabled, all frames are rendered (ignoring `sample_rate`/`skip_initial_frames` for h5; PNG/video sampling still applies). EE poses are rebased via `processing_utils/rebase_utils.py` (pure numpy/scipy, no OmniGibson dependency). Output: `h5_out_dir/demo_{name}_pose_{dx}_{dy}_{dz}_{yaw}.h5` with `obs/{left,right,left_original,tiago_head_image,robot_depth,robot_mask}`, `actions`, `actions_original`
 - **IK pipeline integration** (`render_robot: true`): calls `ik_pipeline_rpc.py` (or `ik_pipeline.py` when `use_rpc: false`) before synthesis. Renders robot images to `ik_root_out_dir/rendered_robot/<demo>/<delta_label>/`, writes `cam_deltas.json` there, then sets `robot_dir = ik_root_out_dir/rendered_robot` automatically. Skips IK if `ik_overwrite: false` and output already exists (checks `cam_deltas.json` + all per-demo/delta dirs). Key IK config fields: `ik_conda_env` (required), `ik_data_dir` (required), `cam_extrinsics_json`, `cam_offset_json`, `ik_root_out_dir` (default: `out_dir/robot_renderings`), `ik_single_frame` (render 1 frame per delta)
 - **Output**: `out_dir/frames/demo_name/XXXXXX_delta_I.png`, `out_dir/videos/demo_name/demo_name_delta_I.mp4`, `out_dir/cam_deltas/demo_name/cam_deltas.npy`, `out_dir/h5_saved/demo_*_pose_*.h5` (when `--save_h5`)
+- **Note**: Always use `conda run --no-capture-output` so script output streams to the terminal. Without it, output is buffered/suppressed and nothing is logged until the process exits.
 - **Usage**:
   ```bash
-  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run --no-capture-output -n gsplat_wg \
   python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
     [--sample_rate 10] [--delta_scale 19.6] [--save_videos]
 
   # With HDF5 output:
-  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run --no-capture-output -n gsplat_wg \
   python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml \
     --save_h5 --source_h5_dir /path/to/original_il_data [--overwrite_h5]
   ```
 
 **`circular_trajectory_sampler.py`** - OmniGibson-integrated circular trajectory sampler
-- **Env**: `behavior` (OmniGibson RPC client); automatically calls `compute_centroids.py` in `gsplat3` as subprocess
+- **Env**: `behavior` (OmniGibson RPC client); automatically calls `compute_centroids.py` in `gsplat_wg` as subprocess
 - **Input**: Config YAML, H5 demo files (for joint states), OG RPC server running on specified port
 - **Config**: YAML config (all fields overridable via CLI)
 - **Args**: `--config` (required), `--num_deltas` (100), `--max_angle_deg` (45), `--out_dir`, `--demo_names`, `--og_host` (127.0.0.1), `--og_port` (5558), `--h5_demo_dir`, `--randomize_radius`, `--randomize_torso`, `--cam_extrinsics_json`, `--cam_offset_json`
 - **How it works**:
-  1. Invokes `compute_centroids.py` (gsplat3 subprocess) to get object centroids per demo
+  1. Invokes `compute_centroids.py` (gsplat_wg subprocess) to get object centroids per demo
   2. Connects to OG RPC server, loads joint states from H5 files
   3. For each demo: sets up OG scene (joints, table, cameras), generates CW+ACW circular sweep around centroid (single round), renders robot + topdown views at each pose
   4. Computes cam deltas from actual OG camera poses (more accurate than analytical)
@@ -129,7 +130,7 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
   ```
 
 **`compute_centroids.py`** - Object centroid computation via gsplat depth + segmentation masks
-- **Env**: `gsplat3` (requires CUDA); called as subprocess by `circular_trajectory_sampler.py`
+- **Env**: `gsplat_wg` (requires CUDA); called as subprocess by `circular_trajectory_sampler.py`
 - **Input**: Object gsplat checkpoint, scene/object poses, segmentation masks, start_stop_json
 - **Config**: Same YAML config as `circular_trajectory_sampler.py`
 - **Args**: `--config` (required), `--out_dir`, `--demo_names`
@@ -137,7 +138,7 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Output**: `out_dir/centroids.json` (per-demo `centroid_world`, `centroid_sim`, `centroid_2d`, `first_frame`), `out_dir/visualizations/{demo}_centroid_vis.png`
 - **Usage** (typically called automatically, but can run standalone):
   ```bash
-  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat_wg \
   python compute_centroids.py --config configs/circular_traj_config.yaml \
     [--demo_names demo_21] [--out_dir ...]
   ```
@@ -301,7 +302,7 @@ python test_composed_novel_view_synthesis.py \
 # 1. Start OG server (tmux, free GPU)
 CUDA_VISIBLE_DEVICES=4 conda run -n behavior python \
   /data/sateesh/3D-moma/3dmoma-action-generation/tiago_topdown_rpc_server.py --port 5558
-# 2. Run sampler (auto-calls compute_centroids.py in gsplat3)
+# 2. Run sampler (auto-calls compute_centroids.py in gsplat_wg)
 conda run -n behavior python circular_trajectory_sampler.py \
   --config configs/circular_traj_config.yaml \
   [--demo_names demo_21] [--num_deltas 100] [--max_angle_deg 45] \
@@ -333,7 +334,7 @@ python reconstruct_scene_object_robot.py \
 | `epic_fields` | COLMAP extraction |
 | `wg` | nerfbaselines, interpolation |
 | `sam2` / `gsam` | Segmentation |
-| `gsplat3` | Object rendering (requires `CUDA_HOME=/lusr/cuda-12.1.1`) |
-| `gsplat_wg` | Scene+object+robot reconstruction |
+| `gsplat3` | Object rendering (legacy; broken pycolmap — use `gsplat_wg` instead) |
+| `gsplat_wg` | Scene+object+robot reconstruction; object centroid computation (`compute_centroids.py`) |
 | `behavior` | OmniGibson rendering (circular trajectory sampler) |
 | `fastvggt` | VGGT structure estimation |

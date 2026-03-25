@@ -10,7 +10,6 @@
 *.log
 *.wandb
 *.txt
-utility_scripts/
 debugging_scripts/
 claude_prompts/
 *.sh
@@ -18,3 +17,4 @@ prev_codebase/
 wandb/
 scratch_scripts/
 parallel_utils/
+tiago_gym/

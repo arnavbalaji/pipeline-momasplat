@@ -49,7 +49,7 @@ def load_config_and_args():
     parser.add_argument("--ik_root_out_dir", default=None,
                         help="Output dir for IK pipeline robot images; defaults to out_dir/robot_renderings")
     parser.add_argument("--ik_start_end_json", default=None,
-                        help="Path to start_end_frames.json (3-value format) passed directly to ik_pipeline")
+                        help="Path to start_end_frames JSON (3-value format) passed to ik_pipeline")
 
     # Delta subsampling
     parser.add_argument("--max_deltas", type=int, default=None,
@@ -151,8 +151,10 @@ def load_config_and_args():
     cfg.setdefault("ik_use_depth_start_index", 120)
     cfg.setdefault("ik_start_index_offset", 0)
     cfg.setdefault("ik_debug", False)
+    cfg.setdefault("ik_step", None)
     cfg.setdefault("ik_overwrite", False)
     cfg.setdefault("ik_single_frame", False)
+    cfg.setdefault("ik_start_end_json", None)
     cfg.setdefault("ik_host", "127.0.0.1")
     cfg.setdefault("ik_port", 5556)
     cfg.setdefault("ik_connect_retry_interval", 5.0)

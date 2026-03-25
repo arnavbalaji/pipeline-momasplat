@@ -33,11 +33,12 @@ def call_ik_pipeline(cfg, demo_names):
         "--save_every", str(cfg["ik_save_every"]),
         "--use_depth_start_index", str(cfg["ik_use_depth_start_index"]),
         "--start_index_offset", str(cfg["ik_start_index_offset"]),
+        # start_end_json is passed only if cfg["ik_start_end_json"] is explicitly set.
+        # (The pipeline-scripts start_stop_json uses a 4-value format incompatible with ik_pipeline.)
     ]
 
     if cfg.get("ik_start_end_json"):
         cmd += ["--start_end_json", cfg["ik_start_end_json"]]
-
     if cfg.get("ik_original_rgb_path"):
         cmd += ["--original_rgb_path", cfg["ik_original_rgb_path"]]
     if cfg.get("cam_extrinsics_json"):
@@ -48,8 +49,8 @@ def call_ik_pipeline(cfg, demo_names):
         cmd.append("--save_images")
     if cfg.get("ik_debug", False):
         cmd.append("--debug")
-    if cfg.get("ik_debug_step") is not None:
-        cmd += ["--debug_step", str(cfg["ik_debug_step"])]
+    if cfg.get("ik_step") is not None:
+        cmd += ["--step", str(cfg["ik_step"])]
     if cfg.get("ik_overwrite", False):
         cmd.append("--overwrite")
     if cfg.get("ik_single_frame", False):
