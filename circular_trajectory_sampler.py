@@ -6,7 +6,7 @@ For each demo:
   2. Loads demo joints from HDF5
   3. Generates a CW+ACW circular sweep around the centroid (single round)
   4. For each step, moves the robot in OmniGibson, captures robot + top-down views
-  5. Computes cam deltas from actual OG camera poses
+  5.dsds Computes cam deltas from actual OG camera poses
   6. Saves collage GIF and deltas JSON
 
 Optional per-step randomizations:
@@ -28,6 +28,7 @@ Usage (behavior env — server must be running):
 
 import sys
 sys.path.insert(0, "/data/sateesh/3D-moma/3dmoma-action-generation")
+sys.path.insert(0, "/home/ec2-user/3dmoma-action-generation")
 
 import argparse
 import json
@@ -117,7 +118,7 @@ class CircularTrajectorySampler:
 
         # Defaults
         config.setdefault("num_deltas", 100)
-        config.setdefault("max_angle_deg", 45)
+        config.setdefault("max_angle_deg", 30)
         config.setdefault("demo_names", [])
         config.setdefault("og_host", "127.0.0.1")
         config.setdefault("og_port", 5558)
@@ -151,11 +152,13 @@ class CircularTrajectorySampler:
                 demo_arg = " --demo_names " + " ".join(self.config["demo_names"])
 
             gsplat_gpu = self.config.get("gsplat_cuda_device", "2")
+            conda_bin = self.config.get("conda_bin", "/home/ec2-user/miniconda3/bin/conda")
+            cuda_home = self.config.get("cuda_home", "/usr/local/cuda")
             cmd = (
-                f"CUDA_HOME=/lusr/cuda-12.1.1 "
-                f"PATH=/lusr/cuda-12.1.1/bin:$PATH "
+                f"CUDA_HOME={cuda_home} "
+                f"PATH={cuda_home}/bin:$PATH "
                 f"CUDA_VISIBLE_DEVICES={gsplat_gpu} "
-                f"/data/sateesh/miniconda3/bin/conda run --no-capture-output -n gsplat_wg "
+                f"{conda_bin} run --no-capture-output -n gsplat_wg "
                 f"python compute_centroids.py "
                 f"--config {self.config_path} "
                 f"--out_dir {self.config['out_dir']}"
@@ -302,6 +305,14 @@ class CircularTrajectorySampler:
     def _generate_trajectory_poses(self, centroid_sim, cam_yaw_offset, original_torso):
         """Generate circular trajectory poses in sim world. Single round.
 
+        For each angular step generates 4 poses:
+          1. Base pose
+          2. Lateral shift only (±5 cm perpendicular to heading)
+          3. Orientation change only (±5 deg yaw)
+          4. Both lateral shift and orientation change
+
+        Angular steps use quadratic spacing (denser near base position).
+
         Returns list of (pos_3, quat_4, torso_value, base_delta_4).
         """
         cx_sim, cy_sim = float(centroid_sim[0]), float(centroid_sim[1])
@@ -312,17 +323,21 @@ class CircularTrajectorySampler:
         max_angle = np.radians(self.config["max_angle_deg"])
         num_deltas = self.config["num_deltas"]
 
-        # CW+ACW pattern produces 4*num_steps - 3 poses
-        num_steps = (num_deltas + 3) // 4
+        # Number of unique angular steps per direction (each will expand to 4 poses)
+        num_steps = max(2, (num_deltas + 3) // 4)
 
-        cw_angles = np.linspace(0, -max_angle, num_steps)
-        cw_angles = np.concatenate([cw_angles, cw_angles[-2::-1]])
-        acw_angles = np.linspace(0, max_angle, num_steps)
-        acw_angles = np.concatenate([acw_angles, acw_angles[-2::-1]])
-        all_angles = np.concatenate([cw_angles, acw_angles[1:]])
+        # Quadratic spacing: denser near base (angle=0), sparser near max_angle
+        t = np.linspace(0, 1, num_steps)
+        nonuniform = t ** 2  # t^2 gives smaller gaps near t=0
+
+        cw_angles = -nonuniform * max_angle
+        cw_angles_full = np.concatenate([cw_angles, cw_angles[-2::-1]])
+        acw_angles = nonuniform * max_angle
+        acw_angles_full = np.concatenate([acw_angles, acw_angles[-2::-1]])
+        all_angles = np.concatenate([cw_angles_full, acw_angles_full[1:]])
 
         print(f"    Centroid sim: [{cx_sim:.4f}, {cy_sim:.4f}], radius={radius:.4f}, "
-              f"{len(all_angles)} angular steps", flush=True)
+              f"{len(all_angles)} angular steps -> {len(all_angles)*4} total poses", flush=True)
 
         randomize_radius = self.config["randomize_radius"]
         randomize_torso = self.config["randomize_torso"]
@@ -330,6 +345,9 @@ class CircularTrajectorySampler:
         radius_clamp = self.config["radius_noise_clamp"]
         torso_std = self.config["torso_noise_std"]
         torso_clamp = self.config["torso_noise_clamp"]
+
+        lateral_range = 0.05         # ±5 cm
+        orient_range = np.radians(5.0)  # ±5 deg
 
         poses = []
         for delta_angle in all_angles:
@@ -352,19 +370,44 @@ class CircularTrajectorySampler:
                 dtorso = np.clip(np.random.normal(0, torso_std), -torso_clamp, torso_clamp)
                 torso = original_torso + dtorso
 
-            pos = [float(bx_sim), float(by_sim), 0.0]
-            quat = [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
-
-            # Base delta relative to origin (base at sim origin)
+            # Base delta reference values
             dyaw_from_origin = yaw - (origin_yaw - cam_yaw_offset)
-            base_delta = [
-                round(float(bx_sim), 6),
-                round(float(by_sim), 6),
-                round(float(dtorso), 4),
-                round(float(dyaw_from_origin), 6),
-            ]
 
-            poses.append((pos, quat, torso, base_delta))
+            # Lateral direction perpendicular to robot heading (robot's left)
+            lat_x = -np.sin(yaw)
+            lat_y = np.cos(yaw)
+
+            # Sample perturbations once; reuse across variants 2, 3, 4
+            dy_lat = np.random.uniform(-lateral_range, lateral_range)
+            dyaw_orient = np.random.uniform(-orient_range, orient_range)
+
+            # --- Variant 1: base pose ---
+            pos1 = [float(bx_sim), float(by_sim), 0.0]
+            quat1 = [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
+            bd1 = [round(float(bx_sim), 6), round(float(by_sim), 6),
+                   round(float(dtorso), 4), round(float(dyaw_from_origin), 6)]
+            poses.append((pos1, quat1, torso, bd1))
+
+            # --- Variant 2: lateral shift only ---
+            bx_lr = bx_sim + lat_x * dy_lat
+            by_lr = by_sim + lat_y * dy_lat
+            pos2 = [float(bx_lr), float(by_lr), 0.0]
+            bd2 = [round(float(bx_lr), 6), round(float(by_lr), 6),
+                   round(float(dtorso), 4), round(float(dyaw_from_origin), 6)]
+            poses.append((pos2, quat1, torso, bd2))
+
+            # --- Variant 3: orientation change only ---
+            yaw3 = yaw + dyaw_orient
+            quat3 = [0.0, 0.0, float(np.sin(yaw3 / 2)), float(np.cos(yaw3 / 2))]
+            dyaw3 = yaw3 - (origin_yaw - cam_yaw_offset)
+            bd3 = [round(float(bx_sim), 6), round(float(by_sim), 6),
+                   round(float(dtorso), 4), round(float(dyaw3), 6)]
+            poses.append((pos1, quat3, torso, bd3))
+
+            # --- Variant 4: both lateral shift and orientation change ---
+            bd4 = [round(float(bx_lr), 6), round(float(by_lr), 6),
+                   round(float(dtorso), 4), round(float(dyaw3), 6)]
+            poses.append((pos2, quat3, torso, bd4))
 
         print(f"    Generated {len(poses)} trajectory poses", flush=True)
         return poses
@@ -514,6 +557,12 @@ class CircularTrajectorySampler:
             sess, poses, helpers, demo_name,
         )
 
+        # Sort cam deltas by ascending distance of base position from origin
+        if base_deltas:
+            pairs = sorted(zip(base_deltas, cam_deltas),
+                           key=lambda p: p[0][0] ** 2 + p[0][1] ** 2)
+            base_deltas, cam_deltas = map(list, zip(*pairs))
+
         # Save collage GIF
         self._save_collage_gif(video_frames, demo_name)
 
@@ -573,10 +622,18 @@ class CircularTrajectorySampler:
 
         # Save combined results
         os.makedirs(self.config["out_dir"], exist_ok=True)
-        out_path = os.path.join(self.config["out_dir"], "circular_traj_deltas.json")
+        out_path = os.path.join(self.config["out_dir"], "circular_cam_deltas_v4.json")
         with open(out_path, "w") as f:
             json.dump(results, f, indent=2)
         print(f"\n[DONE] Saved results for {len(results)} demos to {out_path}", flush=True)
+
+        # Also save to /efs/mnt
+        efs_dir = "/efs/mnt"
+        os.makedirs(efs_dir, exist_ok=True)
+        efs_path = os.path.join(efs_dir, "circular_cam_deltas_v4.json")
+        with open(efs_path, "w") as f:
+            json.dump(results, f, indent=2)
+        print(f"[DONE] Also saved to {efs_path}", flush=True)
 
         return results
 

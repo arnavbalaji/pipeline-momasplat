@@ -1,0 +1,276 @@
+"""
+compute_centroids.py — Object centroid computation via gsplat depth + segmentation masks.
+
+For each demo, renders object depth via the object gsplat model, loads the
+segmentation mask, back-projects masked pixels to 3D, and outputs the centroid
+in both COLMAP-world and sim-world coordinates.
+
+Runs in gsplat3 env (requires CUDA).  Called as a subprocess by
+circular_trajectory_sampler.py (behavior env).
+
+Output:
+  {out_dir}/centroids.json
+  {out_dir}/visualizations/{demo}_centroid_vis.png
+
+Usage:
+    CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
+      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
+      python compute_centroids.py --config configs/circular_traj_config.yaml \\
+        [--demo_names demo_21] [--out_dir ...]
+"""
+
+import sys
+sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+
+import argparse
+import json
+import os
+
+import cv2
+import numpy as np
+import yaml
+
+from processing_utils.object_render_utils import (
+    load_runner,
+    get_intrinsics,
+    render_single_pose_raw,
+)
+
+
+# Inlined from compose_utils to avoid transitive nerfbaselines import
+def compute_T_WO(T_WC, T_OC):
+    """T_WC @ inv(T_OC) — object-to-scene-world transform."""
+    return T_WC @ np.linalg.inv(T_OC)
+
+def derive_object_pose(T_WO, T_WC_new):
+    """inv(T_WO) @ T_WC_new — object cam-to-world for perturbed scene camera."""
+    return np.linalg.inv(T_WO) @ T_WC_new
+
+def build_pose_dict(npz_path):
+    """Load interpolated poses NPZ → {frame_idx(int): c2w(4,4)}."""
+    data = np.load(npz_path, allow_pickle=True)
+    return {int(fi): c2w for fi, c2w in zip(data["frame_indices"], data["camtoworld"])}
+
+# Sim-to-COLMAP coordinate transform (from demo_21 first frame).
+R_SIM_TO_COLMAP = np.array([
+    [ 0.25604732,  0.96658476,  0.02269505],
+    [ 0.29472547, -0.05537003, -0.95386098],
+    [-0.92080067,  0.25098735, -0.29913949],
+])
+T_SIM_TO_COLMAP = np.array([-2.74985498, 4.91813076, 7.84760498])
+
+
+def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_c2w_44):
+    """Render object depth and alpha at the scene camera pose."""
+    T_WO = compute_T_WO(scene_c2w_44, obj_c2w_44)
+    T_OC = derive_object_pose(T_WO, scene_c2w_44)
+    _, obj_alpha, obj_depth = render_single_pose_raw(
+        runner, cfg_gsplat, K, obj_h, obj_w, T_OC,
+    )
+    return obj_depth, obj_alpha
+
+
+def _load_mask(il_frames_dir, demo_name):
+    """Load first-frame segmentation mask from il_frames_padded/{demo}/masks_0/000000.png."""
+    mask_path = os.path.join(il_frames_dir, demo_name, "masks_0", "000000.png")
+    mask_img = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+    if mask_img is None:
+        raise FileNotFoundError(f"Mask not found: {mask_path}")
+    return mask_img > 127
+
+
+def _backproject_centroid(mask, depth, alpha, c2w_44, fx, fy, cx, cy, obj_h, obj_w):
+    """Back-project masked object pixels to 3D and return the mean world point."""
+    if mask.shape[:2] != (obj_h, obj_w):
+        mask_resized = cv2.resize(
+            mask.astype(np.uint8), (obj_w, obj_h),
+            interpolation=cv2.INTER_NEAREST,
+        ).astype(bool)
+    else:
+        mask_resized = mask
+
+    alpha_2d = alpha[:, :, 0]
+    valid = mask_resized & (alpha_2d > 0.5) & (depth > 0)
+    ys, xs = np.where(valid)
+    if len(xs) == 0:
+        raise ValueError("No valid pixels — mask and gsplat alpha have no overlap")
+
+    z = depth[ys, xs].astype(np.float64)
+    x_cam = (xs.astype(np.float64) - cx) / fx * z
+    y_cam = (ys.astype(np.float64) - cy) / fy * z
+    z_cam = z
+
+    p_cam_mean = np.array([x_cam.mean(), y_cam.mean(), z_cam.mean()])
+    R_wc = c2w_44[:3, :3].astype(np.float64)
+    t_wc = c2w_44[:3, 3].astype(np.float64)
+    centroid_world = t_wc + R_wc @ p_cam_mean
+
+    print(f"    Centroid: {centroid_world.tolist()}, "
+          f"valid pixels: {len(xs)}, mean depth: {z.mean():.3f}", flush=True)
+    return centroid_world
+
+
+def _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy):
+    """Project 3D centroid to 2D pixel coords (gsplat render resolution)."""
+    w2c = np.linalg.inv(c2w_44.astype(np.float64))
+    p_cam = w2c[:3, :3] @ centroid_world + w2c[:3, 3]
+    u = fx * p_cam[0] / p_cam[2] + cx
+    v = fy * p_cam[1] / p_cam[2] + cy
+    return float(u), float(v)
+
+
+def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
+                        il_frames_dir, fx, fy, cx, cy, obj_h, obj_w):
+    """Save centroid dot overlaid on original RGB image."""
+    u_obj, v_obj = _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy)
+
+    scale_x = mask.shape[1] / obj_w
+    scale_y = mask.shape[0] / obj_h
+    u_mask = u_obj * scale_x
+    v_mask = v_obj * scale_y
+    center = (int(round(u_mask)), int(round(v_mask)))
+
+    vis_dir = os.path.join(out_dir, "visualizations")
+    os.makedirs(vis_dir, exist_ok=True)
+
+    # Overlay on original RGB
+    rgb_path = os.path.join(il_frames_dir, demo_name, "rgb", "000000.png")
+    if os.path.exists(rgb_path):
+        rgb_img = cv2.imread(rgb_path)
+        cv2.circle(rgb_img, center, 10, (0, 0, 255), -1)
+        cv2.circle(rgb_img, center, 12, (0, 255, 255), 2)
+        vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
+        cv2.imwrite(vis_path, rgb_img)
+        print(f"    Saved centroid on RGB: {vis_path}", flush=True)
+    else:
+        # Fallback: overlay on mask
+        vis = (mask.astype(np.uint8) * 255)
+        vis_bgr = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
+        cv2.circle(vis_bgr, center, 10, (0, 0, 255), -1)
+        cv2.circle(vis_bgr, center, 12, (0, 255, 255), 2)
+        vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
+        cv2.imwrite(vis_path, vis_bgr)
+        print(f"    Saved centroid on mask (no RGB found): {vis_path}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compute object centroids via gsplat")
+    parser.add_argument("--config", required=True, help="Path to YAML config file")
+    parser.add_argument("--out_dir", default=None)
+    parser.add_argument("--demo_names", nargs="+", default=None)
+    cli = parser.parse_args()
+
+    with open(cli.config) as f:
+        config = yaml.safe_load(f)
+
+    if cli.out_dir is not None:
+        config["out_dir"] = cli.out_dir
+    if cli.demo_names is not None:
+        config["demo_names"] = cli.demo_names
+
+    config.setdefault("demo_names", [])
+
+    # Load object gsplat model
+    print("[INFO] Loading object gsplat model...", flush=True)
+    runner, cfg_gsplat = load_runner(
+        config["object_ckpt"], config["object_data_dir"], config["out_dir"]
+    )
+    K, obj_h, obj_w = get_intrinsics(runner)
+    print(f"[INFO] Object render size: {obj_w}x{obj_h}", flush=True)
+
+    K_np = K.squeeze(0).cpu().numpy()
+    fx = float(K_np[0, 0])
+    fy = float(K_np[1, 1])
+    cx = float(config.get("calib_cx", K_np[0, 2]))
+    cy = float(config.get("calib_cy", K_np[1, 2]))
+    print(f"[INFO] Back-projection intrinsics: fx={fx:.2f} fy={fy:.2f} "
+          f"cx={cx:.2f} cy={cy:.2f}", flush=True)
+
+    # Load poses
+    print("[INFO] Loading scene poses...", flush=True)
+    scene_pose_dict = build_pose_dict(config["scene_poses"])
+    print(f"[INFO] Scene poses: {len(scene_pose_dict)} frames", flush=True)
+
+    print("[INFO] Loading object poses...", flush=True)
+    obj_pose_dict = build_pose_dict(config["object_poses"])
+    print(f"[INFO] Object poses: {len(obj_pose_dict)} frames", flush=True)
+
+    with open(config["start_stop_json"]) as f:
+        start_stop = json.load(f)
+
+    delta_scale = float(config.get("delta_scale", 1.0))
+
+    demo_names = config["demo_names"]
+    if not demo_names:
+        demo_names = sorted(start_stop.keys(), key=lambda k: start_stop[k][0])
+
+    results = {}
+    for demo_name in demo_names:
+        if demo_name not in start_stop:
+            print(f"[WARN] {demo_name} not in start_stop_json, skipping", flush=True)
+            continue
+
+        first_frame = int(start_stop[demo_name][0])
+        print(f"[INFO] Processing {demo_name} (frame {first_frame})...", flush=True)
+
+        if first_frame not in scene_pose_dict:
+            print(f"  [SKIP] {demo_name}: frame {first_frame} not in scene poses", flush=True)
+            continue
+        if first_frame not in obj_pose_dict:
+            print(f"  [SKIP] {demo_name}: frame {first_frame} not in object poses", flush=True)
+            continue
+
+        scene_c2w = scene_pose_dict[first_frame]
+        obj_c2w = obj_pose_dict[first_frame]
+
+        # 1. Render object depth
+        obj_depth, obj_alpha = _render_object_depth(
+            runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w, obj_c2w
+        )
+
+        # 2. Load segmentation mask
+        try:
+            mask = _load_mask(config["il_frames_dir"], demo_name)
+        except FileNotFoundError as e:
+            print(f"  [SKIP] {demo_name}: {e}", flush=True)
+            continue
+
+        # 3. Back-project centroid
+        try:
+            centroid_world = _backproject_centroid(
+                mask, obj_depth, obj_alpha, scene_c2w,
+                fx, fy, cx, cy, obj_h, obj_w,
+            )
+        except ValueError as e:
+            print(f"  [SKIP] {demo_name}: {e}", flush=True)
+            continue
+
+        # 4. Convert to sim world
+        centroid_sim = R_SIM_TO_COLMAP.T @ (centroid_world - T_SIM_TO_COLMAP) / delta_scale
+
+        # 5. Project to 2D
+        u_2d, v_2d = _project_centroid_to_2d(centroid_world, scene_c2w, fx, fy, cx, cy)
+
+        # 6. Save visualization
+        _save_visualization(
+            mask, centroid_world, scene_c2w, demo_name, config["out_dir"],
+            config["il_frames_dir"], fx, fy, cx, cy, obj_h, obj_w,
+        )
+
+        results[demo_name] = {
+            "centroid_world": centroid_world.tolist(),
+            "centroid_sim": centroid_sim.tolist(),
+            "centroid_2d": [u_2d, v_2d],
+            "first_frame": first_frame,
+        }
+
+    # Save results
+    os.makedirs(config["out_dir"], exist_ok=True)
+    out_path = os.path.join(config["out_dir"], "centroids.json")
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"[DONE] Saved centroids for {len(results)} demos to {out_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
