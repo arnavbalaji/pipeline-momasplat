@@ -21,6 +21,7 @@ Usage:
 
 import sys
 sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import argparse
 import json

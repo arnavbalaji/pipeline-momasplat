@@ -153,18 +153,19 @@ class CircularTrajectorySampler:
 
             gsplat_gpu = self.config.get("gsplat_cuda_device", "2")
             conda_bin = self.config.get("conda_bin", "/home/ec2-user/miniconda3/bin/conda")
+            gsplat_env = self.config.get("gsplat_env", "gsplat_wg_og")
             cuda_home = self.config.get("cuda_home", "/usr/local/cuda")
             cmd = (
                 f"CUDA_HOME={cuda_home} "
                 f"PATH={cuda_home}/bin:$PATH "
                 f"CUDA_VISIBLE_DEVICES={gsplat_gpu} "
-                f"{conda_bin} run --no-capture-output -n gsplat_wg "
+                f"{conda_bin} run --no-capture-output -n {gsplat_env} "
                 f"python compute_centroids.py "
                 f"--config {self.config_path} "
                 f"--out_dir {self.config['out_dir']}"
                 f"{demo_arg}"
             )
-            print(f"[INFO] Running compute_centroids.py in gsplat_wg env...", flush=True)
+            print(f"[INFO] Running compute_centroids.py in {gsplat_env} env...", flush=True)
             print(f"  Command: {cmd}", flush=True)
 
             env = os.environ.copy()
