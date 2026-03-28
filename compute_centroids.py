@@ -72,26 +72,35 @@ def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_
 
 
 def _load_mask(il_frames_dir, demo_name):
-    """Load first-frame segmentation mask from il_frames_padded/{demo}/masks_0/000000.png."""
+    """Load first-frame segmentation mask from il_frames_padded/{demo}/masks_0/000000.png.
+
+    Returns (mask_array, mask_available). If the file is missing, returns (None, False)
+    and the caller should fall back to using gsplat alpha only.
+    """
     mask_path = os.path.join(il_frames_dir, demo_name, "masks_0", "000000.png")
     mask_img = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
     if mask_img is None:
-        raise FileNotFoundError(f"Mask not found: {mask_path}")
-    return mask_img > 127
+        return None, False
+    return mask_img > 127, True
 
 
 def _backproject_centroid(mask, depth, alpha, c2w_44, fx, fy, cx, cy, obj_h, obj_w):
-    """Back-project masked object pixels to 3D and return the mean world point."""
-    if mask.shape[:2] != (obj_h, obj_w):
-        mask_resized = cv2.resize(
-            mask.astype(np.uint8), (obj_w, obj_h),
-            interpolation=cv2.INTER_NEAREST,
-        ).astype(bool)
-    else:
-        mask_resized = mask
+    """Back-project masked object pixels to 3D and return the mean world point.
 
+    If mask is None, uses gsplat alpha > 0.5 alone to identify object pixels.
+    """
     alpha_2d = alpha[:, :, 0]
-    valid = mask_resized & (alpha_2d > 0.5) & (depth > 0)
+    if mask is None:
+        valid = (alpha_2d > 0.5) & (depth > 0)
+    else:
+        if mask.shape[:2] != (obj_h, obj_w):
+            mask_resized = cv2.resize(
+                mask.astype(np.uint8), (obj_w, obj_h),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+        else:
+            mask_resized = mask
+        valid = mask_resized & (alpha_2d > 0.5) & (depth > 0)
     ys, xs = np.where(valid)
     if len(xs) == 0:
         raise ValueError("No valid pixels — mask and gsplat alpha have no overlap")
@@ -122,14 +131,15 @@ def _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy):
 
 def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
                         il_frames_dir, fx, fy, cx, cy, obj_h, obj_w):
-    """Save centroid dot overlaid on original RGB image."""
+    """Save centroid dot overlaid on original RGB image (or alpha mask if no RGB/mask)."""
     u_obj, v_obj = _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy)
 
-    scale_x = mask.shape[1] / obj_w
-    scale_y = mask.shape[0] / obj_h
-    u_mask = u_obj * scale_x
-    v_mask = v_obj * scale_y
-    center = (int(round(u_mask)), int(round(v_mask)))
+    # Scale from render resolution to image resolution
+    ref_h = mask.shape[0] if mask is not None else obj_h
+    ref_w = mask.shape[1] if mask is not None else obj_w
+    u_vis = u_obj * (ref_w / obj_w)
+    v_vis = v_obj * (ref_h / obj_h)
+    center = (int(round(u_vis)), int(round(v_vis)))
 
     vis_dir = os.path.join(out_dir, "visualizations")
     os.makedirs(vis_dir, exist_ok=True)
@@ -143,8 +153,8 @@ def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
         vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
         cv2.imwrite(vis_path, rgb_img)
         print(f"    Saved centroid on RGB: {vis_path}", flush=True)
-    else:
-        # Fallback: overlay on mask
+    elif mask is not None:
+        # Fallback: overlay on segmentation mask
         vis = (mask.astype(np.uint8) * 255)
         vis_bgr = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
         cv2.circle(vis_bgr, center, 10, (0, 0, 255), -1)
@@ -229,12 +239,10 @@ def main():
             runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w, obj_c2w
         )
 
-        # 2. Load segmentation mask
-        try:
-            mask = _load_mask(config["il_frames_dir"], demo_name)
-        except FileNotFoundError as e:
-            print(f"  [SKIP] {demo_name}: {e}", flush=True)
-            continue
+        # 2. Load segmentation mask (optional — falls back to gsplat alpha if missing)
+        mask, mask_available = _load_mask(config["il_frames_dir"], demo_name)
+        if not mask_available:
+            print(f"  [INFO] {demo_name}: no mask found, using gsplat alpha only", flush=True)
 
         # 3. Back-project centroid
         try:
