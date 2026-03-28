@@ -628,8 +628,8 @@ class CircularTrajectorySampler:
             json.dump(results, f, indent=2)
         print(f"\n[DONE] Saved results for {len(results)} demos to {out_path}", flush=True)
 
-        # Also save to /efs/mnt
-        efs_dir = "/efs/mnt"
+        # Also save to /mnt/efs
+        efs_dir = "/mnt/efs"
         os.makedirs(efs_dir, exist_ok=True)
         efs_path = os.path.join(efs_dir, "circular_cam_deltas_v4.json")
         with open(efs_path, "w") as f:
