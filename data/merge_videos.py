@@ -46,7 +46,7 @@ def merge_videos(folders, output_file):
     print(f"(ffmpeg concat list: {input_file_list})")
 
     # Merge with ffmpeg (stream copy)
-    command = ['ffmpeg', '-f', 'concat', '-safe', '0', '-i', input_file_list, '-c', 'copy', output_file]
+    command = ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', input_file_list, '-c', 'copy', output_file]
 
     try:
         subprocess.run(command, check=True)

@@ -144,7 +144,7 @@ def main():
     # --- Task: Filter ---bh
     #import pdb; pdb.set_trace()
     filter_cmd = (
-        f"python3 filter_frames.py "
+        f"python3 object_registration_utils/filter_frames.py "
         f"--input-dir {obj_images_dir} "
         f"--output-dir {obj_model_root_base} --object-index {m['object_index']} "
         f"--iou-threshold {m['iou_threshold']} "
@@ -152,6 +152,8 @@ def main():
     )
     if m.get('center_crop', False):
         filter_cmd += " --center-crop"
+    if m.get('skip_median_filter', False):
+        filter_cmd += " --skip-median-filter"
     if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
         nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
         filter_cmd += f" --nav_demos {nav_demos_str}"
@@ -306,12 +308,13 @@ def main():
       
 
     # --- Task: Copy Images ---
-    copy_cmd = f"cp -r {obj_images_dir}/images_rgba_{m['object_index']}  {obj_model_root}/images_rgba"
-    print(f"Running copy command manually (no log file needed for cp usually)...")
-    # You can uncomment run_command if you want to log this too
-    # run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "04_copy_images.log"), cuda_visible=env_cfg['cuda_devices'])
-    if not os.path.exists(os.path.join(obj_model_root, "images_rgba")):
-        run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], cuda_visible=env_cfg['cuda_devices'])
+    if "gsplat" not in skip_string:
+        copy_cmd = f"cp -r {obj_images_dir}/images_rgba_{m['object_index']}  {obj_model_root}/images_rgba"
+        print(f"Running copy command manually (no log file needed for cp usually)...")
+        # You can uncomment run_command if you want to log this too
+        # run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "04_copy_images.log"), cuda_visible=env_cfg['cuda_devices'])
+        if not os.path.exists(os.path.join(obj_model_root, "images_rgba")):
+            run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], cuda_visible=env_cfg['cuda_devices'])
     if "sim3" not in skip_string:
 
         

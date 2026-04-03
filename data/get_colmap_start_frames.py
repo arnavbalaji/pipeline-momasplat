@@ -5,6 +5,7 @@ import json
 import os
 import pdb
 import natsort
+from tqdm import tqdm
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Extract start frames from HDF5 files.")
@@ -28,7 +29,7 @@ if __name__ == "__main__":
     index = 0
    # pdb.set_trace()
 
-    for h5_file in h5_files:
+    for h5_file in tqdm(h5_files, desc="Processing H5 files"):
 
         h5_base = os.path.basename(h5_file).replace(".h5", "")
         assert h5_base in start_end_frames, f"{h5_base} not in {args.start_end_frame_json}"

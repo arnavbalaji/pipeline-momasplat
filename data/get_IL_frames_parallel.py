@@ -46,6 +46,10 @@ def process_single_h5(args_tuple):
             idx_end = len(data) - 1
             nav_end = len(data) - 1
 
+        # Use man_start_index attribute as nav_end if present; heuristic is the fallback
+        if 'man_start_index' in f.attrs:
+            nav_end = int(f.attrs['man_start_index'])
+
         key = os.path.basename(h5_file)[:-3]
         print(f"Processed {h5_file}: start={idx_start}, end={idx_end}, nav_end={nav_end}")
 
@@ -72,12 +76,26 @@ if __name__ == '__main__':
                         help='Number of parallel workers (default: cpu_count // 2)')
     args = parser.parse_args()
 
+    existing = {}
+    if os.path.exists(args.output_json):
+        with open(args.output_json, 'r') as f:
+            existing = json.load(f)
+
     h5_files = sorted(glob.glob(args.h5_path + '/*.h5'))
-    print(f"Found {len(h5_files)} H5 files")
+    # Skip demos already in the JSON
+    h5_files = [f for f in h5_files if os.path.basename(f)[:-3] not in existing]
+
+    if not h5_files:
+        print(f"All {len(existing)} demos already processed, nothing to do.")
+        exit(0)
+
+    print(f"Found {len(h5_files)} new H5 files to process ({len(existing)} already done)")
 
     job_args = [(h5_file, args.out_images_path) for h5_file in h5_files]
-    results = pool_map(process_single_h5, job_args, n_workers=args.workers)
+    results = pool_map(process_single_h5, job_args, n_workers=args.workers, desc="Extracting IL frames")
 
-    out_dict = {key: val for key, val in results if key is not None}
-    json.dump(out_dict, open(args.output_json, 'w'))
-    print(f"Results written to {args.output_json}")
+    new_dict = {key: val for key, val in results if key is not None}
+    out_dict = {**existing, **new_dict}
+    with open(args.output_json, 'w') as f:
+        json.dump(out_dict, f)
+    print(f"Results written to {args.output_json} ({len(new_dict)} new, {len(out_dict)} total)")

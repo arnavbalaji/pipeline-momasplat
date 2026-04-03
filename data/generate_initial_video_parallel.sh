@@ -24,13 +24,13 @@ LOCAL_SE_FRAMES_JSON="$OUTPUT_ROOT/start_end_frames.json"
 GLOBAL_SE_FRAMES_JSON="$OUTPUT_ROOT/global_start_end_frames.json"
 MERGED_VIDEO="$OUTPUT_ROOT/merged.mp4"
 
-# mkdir -p "$VIDEOS_DIR"
+mkdir -p "$VIDEOS_DIR"
 
 # echo "Running generate_videos_parallel.py (workers=$WORKERS)..."
-# python3 pipeline_scripts/generate_videos_parallel.py \
-#    --input_dir "$INPUT_DIR" \
-#    --output_dir "$VIDEOS_DIR" \
-#    --workers "$WORKERS"
+python3 pipeline_scripts/data/generate_videos_parallel.py \
+   --input_dir "$INPUT_DIR" \
+   --output_dir "$VIDEOS_DIR" \
+   --workers "$WORKERS"
 
 echo "Running get_IL_frames_parallel.py (workers=$WORKERS)..."
 python3 pipeline_scripts/data/get_IL_frames_parallel.py \
@@ -47,18 +47,18 @@ python3 pipeline_scripts/data/get_colmap_start_frames.py \
     --videos_path "$VIDEOS_DIR"
 
 echo "Running merge_videos.py..."
-# python3 pipeline_scripts/merge_videos.py \
-#     --folders "$VIDEOS_DIR" \
-#     --output "$MERGED_VIDEO"
+python3 pipeline_scripts/data/merge_videos.py \
+    --folders "$VIDEOS_DIR" \
+    --output "$MERGED_VIDEO"
 
-# echo "Running generate_images_from_video_segment_parallel.py (workers=$WORKERS)..."
-# python3 pipeline_scripts/generate_images_from_video_segment_parallel.py \
-#     --video_folder "$VIDEOS_DIR" \
-#     --output_folder "$OUTPUT_ROOT/il_frames_padded" \
-#     --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
-#     --workers "$WORKERS"
+echo "Running generate_images_from_video_segment_parallel.py (workers=$WORKERS)..."
+python3 pipeline_scripts/data/generate_images_from_video_segment_parallel.py \
+    --video_folder "$VIDEOS_DIR" \
+    --output_folder "$OUTPUT_ROOT/il_frames_padded" \
+    --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
+    --workers "$WORKERS"
 
-python3 pipeline_scripts/utility_scripts/generate_h5_files.py --original_h5_path $INPUT_DIR \
+python3 pipeline_scripts//data/generate_h5_files.py --original_h5_path $INPUT_DIR \
  --output_h5_root_dir $OUTPUT_ROOT/original_il_data \
 --start_end_json $LOCAL_SE_FRAMES_JSON
 

@@ -1,3 +1,4 @@
+import json
 import time
 import yaml
 import os
@@ -11,26 +12,44 @@ GSAM_WORK_DIR = "/data/sateesh/gsam2/Grounded-SAM-2"
 SAM2_WORK_DIR = "/data/sateesh/sam2"
 
 
-def sam2_outputs_exist(gsam_data_dir, num_objects):
-    """Return True if all SAM2 pipeline outputs already exist and are complete."""
+def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
+    """Return True if all SAM2 pipeline outputs already exist and are complete.
+
+    If start_clicks is provided, only check object IDs that each demo actually
+    has clicks for (instead of assuming all demos need range(num_objects)).
+    """
     gsam_path = Path(gsam_data_dir)
     if not gsam_path.exists():
         return False
     demo_dirs = [d for d in sorted(gsam_path.iterdir()) if d.is_dir() and d.name.startswith('demo_')]
     if not demo_dirs:
         return False
-    for obj_id in range(num_objects):
-        for d in demo_dirs:
-            rgb_dir = d / "rgb"
+    for d in demo_dirs:
+        rgb_dir = d / "rgb"
+        if not rgb_dir.is_dir():
+            continue
+        rgb_count = len(list(rgb_dir.iterdir()))
+        if rgb_count == 0:
+            continue
+        # Determine which object IDs this demo needs
+        if start_clicks and d.name in start_clicks:
+            obj_ids = [int(k) for k in start_clicks[d.name] if k != 'start_frame']
+        else:
+            obj_ids = list(range(num_objects))
+        for obj_id in obj_ids:
             mask_dir = d / f"masks_{obj_id}"
-            if not rgb_dir.is_dir() or not mask_dir.is_dir():
+            if not mask_dir.is_dir():
                 return False
-            rgb_count = len(list(rgb_dir.iterdir()))
             mask_count = len(list(mask_dir.iterdir()))
-            if rgb_count == 0 or mask_count != rgb_count:
+            if mask_count != rgb_count:
+                print(f"  masks_{obj_id} count mismatch ({mask_count}/{rgb_count} rgb) in {d.name}, will re-run SAM2")
                 return False
-        merged = gsam_path / f"merged_demos_{obj_id}"
-        if not merged.is_dir() or not any(merged.iterdir()):
+        combined_dir = d / "masks_combined"
+        if not combined_dir.is_dir():
+            return False
+        combined_count = len([f for f in combined_dir.iterdir()])
+        if combined_count != rgb_count:
+            print(f"  masks_combined count mismatch ({combined_count}/{rgb_count} rgb) in {d.name}, will re-run SAM2")
             return False
     merged_combined = gsam_path / "merged_demos_combined"
     return merged_combined.is_dir() and any(merged_combined.iterdir())
@@ -58,6 +77,7 @@ def main():
 
     skip           = cfg['params'].get('skip', "")
     overwrite_gsam = cfg['params'].get('overwrite_gsam', False)
+    overwrite_sam2 = cfg['params'].get('overwrite_sam2', False)
 
     env_cfg  = cfg['env']
     data_cfg = cfg['data']
@@ -154,14 +174,32 @@ def main():
     # Task 0: GSAM Extraction
     #   Produces: {gsam_data_dir}/start_clicks.json
     # -------------------------------------------------------------------------
+    # Discover expected demo names from gsam_data_dir
+    expected_demos = set()
+    if os.path.isdir(gsam_data_dir):
+        for d in os.listdir(gsam_data_dir):
+            if d.startswith('demo_') and os.path.isdir(os.path.join(gsam_data_dir, d)):
+                expected_demos.add(d)
+
+    def _gsam_clicks_complete(clicks_path, expected):
+        """Return True if start_clicks.json has entries for all expected demos."""
+        if not os.path.exists(clicks_path):
+            return False
+        clicks = json.load(open(clicks_path))
+        missing = expected - set(clicks.keys())
+        if missing:
+            print(f"[INFO] start_clicks.json missing entries for: {sorted(missing)}")
+            return False
+        return True
+
     gsam_log = os.path.join(log_dir, "00_gsam_extraction.log")
     if 'gsam' in skip:
         assert os.path.exists(start_clicks_json), (
             f"GSAM is skipped but {start_clicks_json} does not exist. "
             f"Run without skipping GSAM first to generate it."
         )
-    elif os.path.exists(start_clicks_json) and not overwrite_gsam:
-        log_skip(gsam_log, f"GSAM auto-skipped: {start_clicks_json} already exists.")
+    elif not overwrite_gsam and _gsam_clicks_complete(start_clicks_json, expected_demos):
+        log_skip(gsam_log, f"GSAM auto-skipped: {start_clicks_json} has all {len(expected_demos)} demos.")
     else:
         if num_objects  == 1:
             gsam_cmd = (
@@ -223,7 +261,7 @@ def main():
     sam2_log = os.path.join(log_dir, "01_sam2_video.log")
     if 'sam2' in skip:
         pass
-    elif sam2_outputs_exist(gsam_data_dir, num_objects):
+    elif not overwrite_sam2 and sam2_outputs_exist(gsam_data_dir, num_objects, json.load(open(start_clicks_json)) if os.path.exists(start_clicks_json) else None):
         log_skip(sam2_log, f"SAM2 auto-skipped: outputs already exist in {gsam_data_dir}.")
     else:
         gpu_ids_str = ' '.join(str(g) for g in gpu_ids)
@@ -235,6 +273,7 @@ def main():
             f"--clicks_json {start_clicks_json} "
             f"--num_objects {num_objects} "
             f"--use_box_prompt "
+            f"{'--overwrite ' if overwrite_sam2 else ''}"
             f"--gpu_ids {gpu_ids_str}"
         )
         run_step(
@@ -256,7 +295,7 @@ def main():
                 f"--root_dir {gsam_data_dir} "
                 f"--mask-dir masks_{i} "
                 f"--output-dir masked_rgb_{i} "
-                f"--overwrite --workers 16",
+                f"--workers 16",
                 log_file=os.path.join(log_dir, f"02a_generate_masked_rgb_{i}.log"),
                 env_name=env_cfg['sam2_env'],
                 work_dir=SAM2_WORK_DIR,
@@ -283,7 +322,7 @@ def main():
                 f"--images-dir {merged_demos_dir}/rgb "
                 f"--masks-dir {merged_demos_dir}/masks_{i} "
                 f"--output-dir {merged_demos_dir}/images_rgba_{i} "
-                f"--overwrite --workers 16",
+                f"--workers 16",
                 log_file=os.path.join(log_dir, f"02c_pack_rgba_{i}.log"),
                 env_name=env_cfg['sam2_env'],
                 work_dir=SAM2_WORK_DIR,
@@ -299,7 +338,7 @@ def main():
             f"--root_dir {gsam_data_dir} "
             f"--mask-dir masks_combined "
             f"--output-dir masked_rgb_combined "
-            f"--overwrite --workers 16",
+            f"--workers 16",
             log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
             env_name=env_cfg['sam2_env'],
             work_dir=SAM2_WORK_DIR,
@@ -323,7 +362,7 @@ def main():
         # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
         run_step(
             "invert_masks",
-            f"python3 /data/sateesh/3D-moma/pipeline_scripts/invert_masks_parallel.py "
+            f"python3 /data/sateesh/3D-moma/pipeline_scripts/data/invert_masks_parallel.py "
             f"--masks_dir {merged_demos_combined}/masks_combined "
             f"--out_dir {colmap_out_path}/scene_masks "
             f"--global_start_end_json {global_frames_json} "
@@ -337,7 +376,7 @@ def main():
         # Sanity check visualisation
         run_step(
             "sam2_sanity_check",
-            f"python3 /data/sateesh/3D-moma/pipeline_scripts/sam2_sanity_check.py "
+            f"python3 /data/sateesh/3D-moma/pipeline_scripts/segmentation_utils/sam2_sanity_check.py "
             f"--root_dir {gsam_data_dir} "
             f"--out_dir {input_dir}/sam2_sanity_check "
             f"--colmap_path {colmap_dir_name} "

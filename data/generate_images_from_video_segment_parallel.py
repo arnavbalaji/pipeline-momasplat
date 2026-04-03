@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 from natsort import natsorted
 import argparse
+from tqdm import tqdm
 
 
 def extract_frames_from_video(video_path, start_frame, end_frame, output_dir):
@@ -44,20 +45,20 @@ def extract_frames_from_video(video_path, start_frame, end_frame, output_dir):
     current_frame_idx = start_frame
     print(f"Extracting frames from {start_frame} to {end_frame}...")
 
-    while current_frame_idx <= end_frame:
-        ret, frame = cap.read()
-        if not ret:
-            print(f"Warning: Could not read frame {current_frame_idx}")
-            break
-        frame_path = os.path.join(output_dir, f"{current_frame_idx:06d}.png")
-        success = cv2.imwrite(frame_path, frame)
-        if success:
-            frame_count += 1
-            if frame_count % 50 == 0:
-                print(f"Extracted {frame_count} frames...")
-        else:
-            print(f"Error: Could not save frame {current_frame_idx}")
-        current_frame_idx += 1
+    with tqdm(total=end_frame - start_frame + 1, desc=os.path.basename(output_dir), leave=False) as pbar:
+        while current_frame_idx <= end_frame:
+            ret, frame = cap.read()
+            if not ret:
+                print(f"Warning: Could not read frame {current_frame_idx}")
+                break
+            frame_path = os.path.join(output_dir, f"{current_frame_idx:06d}.png")
+            success = cv2.imwrite(frame_path, frame)
+            if success:
+                frame_count += 1
+            else:
+                print(f"Error: Could not save frame {current_frame_idx}")
+            current_frame_idx += 1
+            pbar.update(1)
 
     cap.release()
     print(f"Successfully extracted {frame_count} frames to {output_dir}")
@@ -65,9 +66,17 @@ def extract_frames_from_video(video_path, start_frame, end_frame, output_dir):
 
 def process_single_video(args_tuple):
     video_file_path, start_frame, end_frame, output_dir_curr = args_tuple
+    actual_end = end_frame + 2
+    expected_frames = actual_end - start_frame + 1
+    if os.path.isdir(output_dir_curr) and len(os.listdir(output_dir_curr)) > 0:
+        num_existing = len(os.listdir(output_dir_curr))
+        if num_existing >= expected_frames:
+            print(f"Skipping (already has {num_existing}/{expected_frames} frames): {output_dir_curr}")
+            return
+        print(f"Frame count mismatch ({num_existing}/{expected_frames}), re-extracting: {output_dir_curr}")
     print(f"Processing video file: {video_file_path}")
     os.makedirs(output_dir_curr, exist_ok=True)
-    extract_frames_from_video(video_file_path, start_frame, end_frame + 2, output_dir_curr)
+    extract_frames_from_video(video_file_path, start_frame, actual_end, output_dir_curr)
 
 
 if __name__ == '__main__':
@@ -98,12 +107,13 @@ if __name__ == '__main__':
         if stem not in raw_ranges:
             print(f"Warning: No frame range for {video_file}. Skipping.")
             continue
-        start_frame, end_frame, _ = raw_ranges[stem]
+        start_frame, end_frame, nav_end_frame = raw_ranges[stem]
+       # start_frame = max(nav_end_frame - 10, 0)
         start_frame = 0
         output_dir_curr = os.path.join(args.output_folder, stem, 'rgb')
         video_file_path = os.path.join(args.video_folder, video_file)
         job_args.append((video_file_path, start_frame, end_frame, output_dir_curr))
 
     print(f"Processing {len(job_args)} videos")
-    pool_map(process_single_video, job_args, n_workers=args.workers)
+    pool_map(process_single_video, job_args, n_workers=args.workers, desc="Extracting frames")
     print("Frame extraction complete.")

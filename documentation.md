@@ -225,6 +225,47 @@ Maps demo names to `[man_start, man_end, nav_end, end_exclusive]`
 
 ---
 
+## Data Utilities
+
+### `data/merge_preprocessed_folders.py`
+Merge two mutually exclusive preprocessed folders (output of `generate_initial_video_parallel.sh`) into a single unified folder using symlinks — no frame data is copied.
+
+- **Input**: Two preprocessed folders, each containing `start_end_frames.json`, `global_start_end_frames.json`, `il_frames_padded/demo_*/`, `videos/demo_*.mp4`
+- **Output**: `out_dir/` with:
+  - `meta.json` — maps each merged demo → `{source_folder, original_demo}`
+  - `start_end_frames.json` — merged local indices (B demos renamed if conflict)
+  - `global_start_end_frames.json` — A entries unchanged; B entries shifted by A's total frame count
+  - `il_frames_padded/demo_*/` — directory symlinks to original source dirs
+  - `videos/demo_*.mp4` — file symlinks to original source videos
+- **Demo renaming**: if B's `demo_N` names clash with A's, B's demos are remapped sequentially after A's max index
+- **Usage**:
+  ```bash
+  python data/merge_preprocessed_folders.py folder_a/ folder_b/ --out_dir merged/
+  # Subset selection:
+  python data/merge_preprocessed_folders.py folder_a/ folder_b/ --out_dir merged/ \
+    --demo_names_a demo_0 demo_1 --demo_names_b demo_0 demo_2
+  ```
+
+### `meta.json` schema
+```json
+{
+  "demo_0": {"source_folder": "/abs/path/to/folder_a", "original_demo": "demo_0"},
+  "demo_2": {"source_folder": "/abs/path/to/folder_b", "original_demo": "demo_0"}
+}
+```
+
+### `data/test_merge_preprocessed_folders.py`
+Regression test for `merge_preprocessed_folders.py`. Creates two 2-demo subsets from an existing preprocessed folder, merges them, and verifies all outputs.
+- **Requirements**: source folder with ≥4 demos
+- **Usage**:
+  ```bash
+  python data/test_merge_preprocessed_folders.py \
+    --source_dir /path/to/preprocessed_folder \
+    --tmp_dir /tmp/merge_test
+  ```
+
+---
+
 ## Quick Reference
 
 ### Segmentation

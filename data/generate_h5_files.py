@@ -2,6 +2,7 @@
 import argparse, os, json
 import cv2, h5py
 from natsort import natsorted
+from tqdm import tqdm
 
 
 def copy_or_slice_dataset(obj, dst_parent, name, start, end, ref_len):
@@ -60,7 +61,7 @@ def main():
     #import pdb; pdb.set_trace()
     h5_files = [f for f in natsorted(os.listdir(args.original_h5_path)) if f.lower().endswith(".h5")]
     start_end = json.load(open(args.start_end_json, "r"))
-    for h5_file in h5_files:
+    for h5_file in tqdm(h5_files, desc="Generating H5 files"):
         demo = h5_file[:-3]
         start, end, _ = start_end.get(demo)
 
@@ -86,6 +87,9 @@ def main():
 
             # ---- (A) save sliced original demo ----
             sliced_out = os.path.join(args.output_h5_root_dir, f"{demo}.h5")
+            if os.path.exists(sliced_out):
+                print(f"[skip] {sliced_out} already exists")
+                continue
             with h5py.File(sliced_out, "w") as dst_slice:
                 for k, obj in src.items():
                     if k == "obs": continue

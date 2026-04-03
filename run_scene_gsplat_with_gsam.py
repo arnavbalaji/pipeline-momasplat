@@ -106,7 +106,7 @@ def main():
     print(f"Merged config written to: {dumped_cfg_path}")
 
     # Ensure run_segmentation.py was run first
-    if "scene_masks" not in skip:
+    if "gsplat" not in skip:
         assert os.path.isdir(scene_masks_path) and any(os.scandir(scene_masks_path)), (
             f"scene_masks not found at {scene_masks_path}. "
             f"Run run_segmentation.py first to generate it."

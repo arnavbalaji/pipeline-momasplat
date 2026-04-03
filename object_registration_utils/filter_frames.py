@@ -92,18 +92,26 @@ def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path):
     """
     metadata = json.load(open(metadata_json_path))
     start_end = json.load(open(start_end_json_path))
-
+    
     demo_keys = sorted(start_end.keys(), key=lambda k: int(k.split("_")[1]))
     prev_end = 0
     nav_ranges = {}
     for k in demo_keys:
         end = int(start_end[k][-1])
-        nav_ranges[k] = (prev_end, end)
+        nav_end = int(start_end[k][2])
+        nav_ranges[k] = (prev_end, nav_end)
         prev_end = end
 
     nav_intervals = [nav_ranges[d] for d in nav_demos if d in nav_ranges]
     man_intervals = [(int(start_end[d][0]), int(start_end[d][1]))
                      for d in metadata['man'] if d in start_end]
+    man_demos_missing = [d for d in metadata['man'] if d not in start_end]
+    print(f"[filter_frames] build_nav_man_intervals:")
+    print(f"[filter_frames]   nav_demos requested: {nav_demos}")
+    print(f"[filter_frames]   nav_intervals: {nav_intervals}")
+    print(f"[filter_frames]   man demos in metadata['man']: {metadata['man']}")
+    print(f"[filter_frames]   man demos missing from start_end: {man_demos_missing}")
+    print(f"[filter_frames]   man_intervals ({len(man_intervals)}): {man_intervals}")
     return nav_intervals, man_intervals
 
 
@@ -144,14 +152,24 @@ def _apply_median_size_filter(candidates, mask_dir, center_crop=False):
         return [], []
     heights = [b[3] for _, b in named_bboxes]
     widths  = [b[2] for _, b in named_bboxes]
-    med_h = float(np.median(heights))
-    med_w = float(np.median(widths))
+    med_h = float(np.median(heights)) * 0.8
+    med_w = float(np.median(widths))  * 0.8
     print(f"[filter_frames] Median bbox: h={med_h:.1f}, w={med_w:.1f} over {len(named_bboxes)} registered frames")
-    kept = [(n, b) for n, b in named_bboxes if b[3] > med_h and b[2] > med_w]
+    print(f"[filter_frames]   Height distribution: min={min(heights)}, max={max(heights)}, mean={np.mean(heights):.1f}, std={np.std(heights):.1f}")
+    print(f"[filter_frames]   Width  distribution: min={min(widths)}, max={max(widths)}, mean={np.mean(widths):.1f}, std={np.std(widths):.1f}")
+    pass_h = sum(1 for h in heights if h > med_h)
+    pass_w = sum(1 for w in widths if w > med_w)
+    pass_both = sum(1 for _, b in named_bboxes if b[3] > med_h and b[2] > med_w)
+    print(f"[filter_frames]   Pass h>{med_h:.0f}: {pass_h}/{len(named_bboxes)}, pass w>{med_w:.0f}: {pass_w}/{len(named_bboxes)}, pass both: {pass_both}/{len(named_bboxes)}")
+    # Show a few examples of frames that fail
+    for n, b in named_bboxes[:10]:
+        status = "KEEP" if b[3] > med_h and b[2] > med_w else "DROP"
+        print(f"[filter_frames]   {status} {n}: w={b[2]}, h={b[3]} (need w>{med_w:.0f} AND h>{med_h:.0f})")
+    kept = [(n, b) for n, b in named_bboxes if b[3] > med_h or b[2] > med_w]
     return [n for n, b in kept], [b for n, b in kept]
 
 
-def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demos, nav_intervals, center_crop=False):
+def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demos, nav_intervals, center_crop=False, skip_median_filter=False):
     """Select nav frames using scene COLMAP registration + mask-size threshold.
 
     Single demo: intersect nav_cands with registered scene images, then keep
@@ -174,6 +192,9 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
         demo_cands = [f for f in nav_cands if is_frame_in_intervals(f, [interval])]
         registered = [f for f in demo_cands if f in scene_names]
         print(f"[filter_frames] Single nav demo: {len(registered)}/{len(demo_cands)} frames registered in scene.")
+        if skip_median_filter:
+            print("[filter_frames] Skipping median size filter (--skip-median-filter).")
+            return _collect_nav_frames(registered, mask_dir, None, center_crop)
         return _apply_median_size_filter(registered, mask_dir, center_crop=center_crop)
 
     # Multiple demos: select best by registration count (>50) and median bbox area
@@ -181,7 +202,7 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
     for demo_name, interval in demos_with_intervals:
         demo_cands = [f for f in nav_cands if is_frame_in_intervals(f, [interval])]
         registered = [f for f in demo_cands if f in scene_names]
-        if len(registered) <= 50:
+        if len(registered) <= 5:
             print(f"[filter_frames]   {demo_name}: {len(registered)} registered frames — skipped (<= 50)")
             continue
         bboxes = []
@@ -203,6 +224,9 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
         return _collect_nav_frames(nav_cands, mask_dir, None, False)
 
     print(f"[filter_frames] Best nav demo: {len(best_registered)} registered frames, median area={best_area:.0f}")
+    if skip_median_filter:
+        print("[filter_frames] Skipping median size filter (--skip-median-filter).")
+        return _collect_nav_frames(best_registered, mask_dir, None, center_crop)
     return _apply_median_size_filter(best_registered, mask_dir, center_crop=center_crop)
 
 
@@ -216,6 +240,17 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
     prev_rgb = None
     prev_index = -1
 
+    # Debug counters
+    skip_mask_none = 0
+    skip_rgb_path_none = 0
+    skip_rgb_read_none = 0
+    skip_bbox_none = 0
+    skip_size_small_wh = 0
+    skip_size_w_or_h = 0
+    skip_mask_pixels = 0
+    skip_iou_stationary = 0
+    last_kept_name = None
+
     total = len(candidates)
     for i, name in enumerate(candidates):
         if i % 100 == 0:
@@ -224,9 +259,14 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
         mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
         rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
         if mask is None or rgb_path is None:
+            if mask is None:
+                skip_mask_none += 1
+            if rgb_path is None:
+                skip_rgb_path_none += 1
             continue
         rgb = cv2.imread(rgb_path)
         if rgb is None:
+            skip_rgb_read_none += 1
             continue
 
         if center_crop:
@@ -235,33 +275,69 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
 
         bbox = _mask_bbox(mask)
         if bbox is None:
+            skip_bbox_none += 1
             continue
         x, y, w, h = bbox
 
         # Size gates
         if w < 200 and h < 250:
+            skip_size_small_wh += 1
+            if last_kept_name is not None:
+                print(f"[filter_frames] SKIP {name}: w={w}, h={h} (both small) | last kept={last_kept_name}")
             continue
         if w < 100 or h < 150:
+            skip_size_w_or_h += 1
+            if last_kept_name is not None:
+                print(f"[filter_frames] SKIP {name}: w={w}, h={h} (w<100 or h<150) | last kept={last_kept_name}")
             continue
         if int((mask != 0).sum()) < 10000:
+            skip_mask_pixels += 1
+            if last_kept_name is not None:
+                print(f"[filter_frames] SKIP {name}: mask_pixels={int((mask != 0).sum())} < 10000 | last kept={last_kept_name}")
             continue
 
         if prev_bbox is not None:
             iou = calculate_iou(prev_bbox, bbox)
             if iou < size_threshold or i - prev_index >= maximum_gap:
+                print(f"[filter_frames] KEEP {name}: iou={iou:.3f} (< {size_threshold}) or gap={i - prev_index} (>= {maximum_gap}) | prev kept={last_kept_name}")
                 names.append(name)
                 bboxes.append(bbox)
                 prev_index, prev_bbox, prev_rgb = i, bbox, rgb
+                last_kept_name = name
             elif iou >= 0.9 and prev_rgb is not None:
-                if pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox) > 0.16:
-                    print(f"[filter_frames] Keeping due to RGB change: {name}")
+                pix_err = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox)
+                if pix_err > 0.16:
+                    print(f"[filter_frames] Keeping due to RGB change: {name} (iou={iou:.3f}, pix_err={pix_err:.3f})")
                     names.append(name)
                     bboxes.append(bbox)
                     prev_index, prev_bbox, prev_rgb = i, bbox, rgb
+                    last_kept_name = name
+                else:
+                    skip_iou_stationary += 1
+                    if skip_iou_stationary <= 20 or skip_iou_stationary % 200 == 0:
+                        print(f"[filter_frames] SKIP {name}: iou={iou:.3f} >= {size_threshold}, pix_err={pix_err:.3f} <= 0.16 | last kept={last_kept_name}")
+            else:
+                skip_iou_stationary += 1
+                if skip_iou_stationary <= 20 or skip_iou_stationary % 200 == 0:
+                    print(f"[filter_frames] SKIP {name}: iou={iou:.3f} >= {size_threshold}, no RGB check (iou < 0.9) | last kept={last_kept_name}")
         else:
+            print(f"[filter_frames] KEEP {name}: first frame")
             names.append(name)
             bboxes.append(bbox)
             prev_index, prev_bbox, prev_rgb = i, bbox, rgb
+            last_kept_name = name
+
+    print(f"\n[filter_frames] === Skip summary ===")
+    print(f"[filter_frames]   mask_none:       {skip_mask_none}")
+    print(f"[filter_frames]   rgb_path_none:   {skip_rgb_path_none}")
+    print(f"[filter_frames]   rgb_read_none:   {skip_rgb_read_none}")
+    print(f"[filter_frames]   bbox_none:       {skip_bbox_none}")
+    print(f"[filter_frames]   size_small_wh:   {skip_size_small_wh}")
+    print(f"[filter_frames]   size_w_or_h:     {skip_size_w_or_h}")
+    print(f"[filter_frames]   mask_pixels:     {skip_mask_pixels}")
+    print(f"[filter_frames]   iou_stationary:  {skip_iou_stationary}")
+    print(f"[filter_frames]   TOTAL skipped:   {skip_mask_none + skip_rgb_path_none + skip_rgb_read_none + skip_bbox_none + skip_size_small_wh + skip_size_w_or_h + skip_mask_pixels + skip_iou_stationary}")
+    print(f"[filter_frames]   TOTAL kept:      {len(names)}")
 
     return names, bboxes
 
@@ -272,7 +348,8 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
 def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60,
                               return_bboxes=False, center_crop=False,
                               nav_intervals=None, man_intervals=None,
-                              nav_demos=None, scene_colmap_model=None):
+                              nav_demos=None, scene_colmap_model=None,
+                              skip_median_filter=False):
     """Filter frames for object reconstruction.
 
     When nav_intervals/man_intervals are provided (metadata path):
@@ -285,16 +362,28 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                       if f.lower().endswith((".png", ".jpg", ".jpeg"))]
 
     if nav_intervals is not None or man_intervals is not None:
+        print(f"[filter_frames] Nav intervals: {nav_intervals}")
+        print(f"[filter_frames] Man intervals: {man_intervals}")
         nav_cands = [f for f in all_candidates
                      if nav_intervals and is_frame_in_intervals(f, nav_intervals)]
         man_cands = [f for f in all_candidates
                      if man_intervals and is_frame_in_intervals(f, man_intervals)]
+        uncovered = [f for f in all_candidates
+                     if f not in set(nav_cands) and f not in set(man_cands)]
 
         print(f"[filter_frames] Nav candidates: {len(nav_cands)}, Man candidates: {len(man_cands)}")
+        print(f"[filter_frames] Uncovered frames (in neither nav nor man): {len(uncovered)}")
+        if uncovered:
+            uncov_indices = [int(f.split(".")[0]) for f in uncovered]
+            print(f"[filter_frames] Uncovered frame range: {min(uncov_indices)} - {max(uncov_indices)}")
+            # Show first/last few
+            print(f"[filter_frames] First 10 uncovered: {uncovered[:10]}")
+            print(f"[filter_frames] Last 10 uncovered:  {uncovered[-10:]}")
 
         if scene_colmap_model is not None and nav_demos is not None and nav_intervals is not None:
             nav_names, nav_bboxes = _filter_nav_frames_by_scene(
-                nav_cands, mask_dir, scene_colmap_model, nav_demos, nav_intervals, center_crop=center_crop)
+                nav_cands, mask_dir, scene_colmap_model, nav_demos, nav_intervals,
+                center_crop=center_crop, skip_median_filter=skip_median_filter)
         else:
             nav_names, nav_bboxes = _collect_nav_frames(nav_cands, mask_dir, masks_rgb_dir, center_crop)
         man_names, man_bboxes = _filter_man_frames(man_cands, mask_dir, masks_rgb_dir,
@@ -360,6 +449,8 @@ def parse_args():
     parser.add_argument("--scene_colmap_model", type=str, default=None,
                         help="Path to scene COLMAP sparse model. When set with --nav_demos, "
                              "nav frames are selected by scene registration + mask-size threshold.")
+    parser.add_argument("--skip-median-filter", action="store_true", default=False,
+                        help="Skip median bbox size filtering for nav frames.")
     return parser.parse_args()
 
 
@@ -408,6 +499,7 @@ def main():
         man_intervals=man_intervals,
         nav_demos=args.nav_demos,
         scene_colmap_model=args.scene_colmap_model,
+        skip_median_filter=args.skip_median_filter,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 
