@@ -450,10 +450,10 @@ def main():
                     continue
                 # Skip if output already exists and ik_overwrite is false
                 demo_robot_dir = os.path.join(rendered_robot_dir, demo)
-                if not cfg.get("ik_overwrite", False) and os.path.isdir(demo_robot_dir) and \
-                        len(os.listdir(demo_robot_dir)) > 0:
-                    print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)
-                    continue
+                # if not cfg.get("ik_overwrite", False) and os.path.isdir(demo_robot_dir) and \
+                #         len(os.listdir(demo_robot_dir)) > 0:
+                #     print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)
+                #     continue
                 temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
                 with open(temp_json, "w") as f:
                     temp_data = {"base_deltas": per_demo_deltas[demo].get("base_deltas", [])}
