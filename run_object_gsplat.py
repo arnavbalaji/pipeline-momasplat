@@ -353,10 +353,13 @@ def main():
     # --- Task: Simple Trainer (Using Aligned Path) ---
     if "gsplat" not in skip_string:
         if "sim3" in skip_string:
-            print("Warning: Sim3 is skipped, gsplat trained on unaligned data!")
-           
-            copy_cmd = f"cp -r {obj_model_root}/sparse_ba {obj_model_root}/sparse"
             if not os.path.exists(os.path.join(obj_model_root, "sparse")):
+                if os.path.exists(os.path.join(obj_model_root, "sparse_aligned")):
+                    print("Sim3 skipped but sparse_aligned exists — using aligned poses.")
+                    copy_cmd = f"cp -r {obj_model_root}/sparse_aligned {obj_model_root}/sparse"
+                else:
+                    print("Warning: Sim3 is skipped and no sparse_aligned found, gsplat trained on unaligned data!")
+                    copy_cmd = f"cp -r {obj_model_root}/sparse_ba {obj_model_root}/sparse"
                 run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "06_copy_ba_for_gsplat.log"), cuda_visible=env_cfg['cuda_devices'])
         #else:
         #    obj_model_root = os.path.join(obj_model_root, "sparse_aligned")
