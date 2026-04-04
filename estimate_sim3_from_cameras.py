@@ -67,15 +67,43 @@ def write_aligned_colmap_model(args, sim3_path: str, logger):
     out_model_dir = os.path.join(args.out_dir, "colmap_object_aligned_sim3_pose_only")
     os.makedirs(out_model_dir, exist_ok=True)
 
-    cmd = [
-        "colmap",
-        "model_transformer",
-        "--input_path", args.model_object,
-        "--output_path", out_model_dir,
-        "--transform_path", sim3_path,
-    ]
-    logger.info("Running COLMAP model_transformer: " + " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    # Parse sim3 compact: scale qw qx qy qz tx ty tz
+    with open(sim3_path) as f:
+        vals = list(map(float, f.read().split()))
+    s, qw, qx, qy, qz, tx, ty, tz = vals
+    R_world = R_scipy.from_quat([qx, qy, qz, qw]).as_matrix()
+    t_world = np.array([tx, ty, tz])
+
+    recon = pycolmap.Reconstruction(args.model_object)
+    new_recon = pycolmap.Reconstruction()
+    for cam_id, cam in recon.cameras.items():
+        new_recon.add_camera(cam)
+    for img_id, img in recon.images.items():
+        # Camera center in world: C = -R_cam^T @ t_cam
+        R_cam = img.cam_from_world.rotation.matrix()
+        t_cam = img.cam_from_world.translation
+        C = -R_cam.T @ t_cam
+        # Apply sim3: C_new = s * R_world @ C + t_world
+        C_new = s * R_world @ C + t_world
+        # New rotation: R_new = R_cam @ R_world^T
+        R_new = R_cam @ R_world.T
+        t_new = -R_new @ C_new
+        cam_from_world = pycolmap.Rigid3d(
+            pycolmap.Rotation3d(R_new), t_new
+        )
+        new_img = pycolmap.Image(
+            name=img.name,
+            cam_from_world=cam_from_world,
+            camera_id=img.camera_id,
+            id=img_id,
+        )
+        new_img.registered = True
+        new_recon.add_image(new_img)
+    for pt_id, pt in recon.points3D.items():
+        xyz_new = s * R_world @ pt.xyz + t_world
+        new_recon.add_point3D(xyz_new, pycolmap.Track(), pt.color)
+
+    new_recon.write(out_model_dir)
     logger.info(f"Aligned COLMAP model written to: {out_model_dir}")
 
 # ----------------------------------------------------
@@ -374,6 +402,15 @@ def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger):
     """Closed-form Umeyama init followed by Huber-robust non-linear refinement. Returns (s, R, t)."""
     s_init, R_init, t_init = estimate_sim3_closed_form(pts_obj, pts_scene)
     logger.info(f"[Step 1] Closed-form sim3: s={s_init:.6f}, R[0]={R_init[0,:3]}")
+    if s_init <= 0:
+        logger.warning(f"Closed-form returned non-positive scale ({s_init:.6f}); using median-distance ratio fallback.")
+        dists_obj = np.linalg.norm(pts_obj - np.mean(pts_obj, axis=0), axis=1)
+        dists_scene = np.linalg.norm(pts_scene - np.mean(pts_scene, axis=0), axis=1)
+        s_init = float(np.median(dists_scene) / (np.median(dists_obj) + 1e-12))
+        s_init = np.clip(s_init, SCALE_BOUNDS[0], SCALE_BOUNDS[1])
+        _, R_init, t_init = estimate_sim3_closed_form(pts_obj / s_init, pts_scene)
+        t_init = np.mean(pts_scene, axis=0) - s_init * R_init @ np.mean(pts_obj, axis=0)
+        logger.info(f"[Step 1 fallback] scale={s_init:.6f}")
     try:
         s, R, t = refine_sim3_scipy(pts_obj, rot_obj, pts_scene, rot_scene, s_init, R_init, t_init, logger)
     except ValueError as e:

@@ -15,8 +15,8 @@ This environment merges the gsplat/WildGaussians rendering stack with OmniGibson
 - CUDA 12.4 available (`nvcc --version`)
 - Miniconda installed
 - Access to the following repos already cloned:
-  - `/home/ec2-user/object-gsplat`
-  - `/home/ec2-user/wild-gaussians`
+  - `/home/ec2-user/object-gsplat` — https://github.com/SateeshKumar21/object-gsplat
+  - `/home/ec2-user/wild-gaussians` — https://github.com/SateeshKumar21/wild-gaussians
   - `/home/ec2-user/BEHAVIOR-1K`
 
 ---
@@ -146,6 +146,19 @@ conda run -n gsplat_wg_og \
 
 All CUDA extensions must be compiled against torch 2.6.0. Use `--no-build-isolation` so the build subprocess can find torch.
 
+> **Note (system CUDA mismatch):** If the system `nvcc` is a different CUDA version than torch (e.g. system has CUDA 13.0 but torch was built against 12.4), install the matching CUDA 12.4 toolkit into the env before building anything:
+> ```bash
+> conda install -n gsplat_wg_og -c nvidia cuda-nvcc=12.4.131 cuda-cudart=12.4.127 cuda-cudart-dev=12.4.127 cuda-cccl=12.4.127 cuda-libraries=12.4.0 -y
+> ```
+> Then pass `CUDA_HOME` and prepend the env's `bin/` to PATH in every build command below (as shown).
+
+Set the shared build env vars once:
+
+```bash
+export ENVROOT=/home/ec2-user/miniconda3/envs/gsplat_wg_og
+export CUSPARSELT_LIB=$ENVROOT/lib/python3.10/site-packages/nvidia/cusparselt/lib
+```
+
 ### GLM path fix for gsplat
 
 The gsplat build looks for GLM at `gsplat/cuda/csrc/third_party/glm/glm/`:
@@ -160,7 +173,9 @@ ln -sf /home/ec2-user/miniconda3/envs/gsplat_wg_og/include/glm \
 
 ```bash
 conda run -n gsplat_wg_og \
-    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    env PATH="$ENVROOT/bin:$PATH" \
+    CUDA_HOME="$ENVROOT" \
+    LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
     pip install -e /home/ec2-user/object-gsplat --no-build-isolation
 ```
 
@@ -177,7 +192,9 @@ conda run -n gsplat_wg_og \
 
 ```bash
 conda run -n gsplat_wg_og \
-    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    env PATH="$ENVROOT/bin:$PATH" \
+    CUDA_HOME="$ENVROOT" \
+    LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
     pip install -e /home/ec2-user/wild-gaussians --no-build-isolation
 ```
 
@@ -187,12 +204,16 @@ Sources live in the wild-gaussians submodules:
 
 ```bash
 conda run -n gsplat_wg_og \
-    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    env PATH="$ENVROOT/bin:$PATH" \
+    CUDA_HOME="$ENVROOT" \
+    LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
     pip install /home/ec2-user/wild-gaussians/submodules/diff-gaussian-rasterization \
     --no-build-isolation
 
 conda run -n gsplat_wg_og \
-    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    env PATH="$ENVROOT/bin:$PATH" \
+    CUDA_HOME="$ENVROOT" \
+    LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
     pip install /home/ec2-user/wild-gaussians/submodules/simple-knn \
     --no-build-isolation
 ```
@@ -206,7 +227,9 @@ git clone https://github.com/rahul-goel/fused-ssim.git /tmp/fused-ssim
 cd /tmp/fused-ssim && git checkout a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38
 
 conda run -n gsplat_wg_og \
-    env LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
+    env PATH="$ENVROOT/bin:$PATH" \
+    CUDA_HOME="$ENVROOT" \
+    LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
     pip install /tmp/fused-ssim --no-build-isolation --no-deps
 ```
 
@@ -262,15 +285,13 @@ ALL OK
 Always set these when running scripts in this env:
 
 ```bash
-export CUSPARSELT_LIB=/home/ec2-user/miniconda3/envs/gsplat_wg_og/lib/python3.10/site-packages/nvidia/cusparselt/lib
-export LD_LIBRARY_PATH="$CUSPARSELT_LIB:$LD_LIBRARY_PATH"
-export OMNI_KIT_ACCEPT_EULA=YES
-export OMNIGIBSON_HEADLESS=1   # omit if you need a display
+export ENVROOT=/home/ec2-user/miniconda3/envs/gsplat_wg_og
+export CUSPARSELT_LIB=$ENVROOT/lib/python3.10/site-packages/nvidia/cusparselt/lib
+export LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH"
 
 conda run -n gsplat_wg_og \
     env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-    OMNI_KIT_ACCEPT_EULA=YES OMNIGIBSON_HEADLESS=1 \
-    python /home/ec2-user/3dmoma-action-generation/ik_pipeline.py [args...]
+    python your_script.py [args...]
 ```
 
 ---

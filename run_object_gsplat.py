@@ -46,7 +46,7 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
 
-    CONDA = "/data/sateesh/miniconda3/bin/conda"
+    CONDA = "/home/ec2-user/miniconda3/bin/conda"
     env_prefix = (" ".join(f"{k}={v}" for k, v in extra_env.items()) + " ") if extra_env else ""
     if cuda_visible == "-1":
         full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 {CONDA} run --no-capture-output -n {env_name} {cmd}"
@@ -159,6 +159,13 @@ def main():
         filter_cmd += f" --nav_demos {nav_demos_str}"
         filter_cmd += f" --metadata_json {root}/{p['metadata_json']}"
         filter_cmd += f" --start_end_json {root}/{m['global_json']}"
+        if 'demo_names_vggt' in p:
+            import json as _json
+            _all_demos = _json.load(open(f"{root}/{p['demo_names_vggt']}"))
+            _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
+            _man_demos = [d for d in _all_demos if d not in _nav]
+            if _man_demos:
+                filter_cmd += f" --man_demos {' '.join(_man_demos)}"
 
     crop_cmd = (
         f"python3 rectangular_crop_with_mask.py "
@@ -381,19 +388,22 @@ def main():
         )
 
         # --- Task: Interpolate Frames (Using Aligned Path) ---
+        use_smooth = m.get('smooth_interp', False)
+        interp_script = "interpolate_poses_smooth.py" if use_smooth else "interpolate_frames_with_outlier_detection.py"
+        interp_out_npz = f"{obj_model_root}/obj_poses_interpolated{'_smooth' if use_smooth else ''}.npz"
         interp_cmd = (
-            f"python3 interpolate_frames_with_outlier_detection.py "
+            f"python3 {interp_script} "
             f"--data_dir {obj_model_root} "
             f"--il_start_end_frames_path {root}/{m['global_json']} "
-            f"--out_npz {obj_model_root}/obj_poses_interpolated.npz "
+            f"--out_npz {interp_out_npz} "
             f"--k {outlier_k} "
             f"--perc {outlier_perc}"
         )
-        
+
         run_command(
-            interp_cmd, 
-            env_cfg['conda_env'], 
-            dirs['interpolate_script_dir'], 
+            interp_cmd,
+            env_cfg['conda_env'],
+            dirs['interpolate_script_dir'],
             log_file=os.path.join(log_dir, "08_interpolate.log"),
             cuda_visible=env_cfg['cuda_devices']
         )
