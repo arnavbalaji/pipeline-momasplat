@@ -28,7 +28,7 @@ def load_colmap_cameras(colmap_dir: str, images_dir: str = None) -> dict:
     return load_colmap_dataset(
         colmap_dir,
         colmap_path=_find_sparse_path(colmap_dir),
-        images_path=os.path.abspath(images_dir) if images_dir else None,
+        images_path=Path(os.path.abspath(images_dir)) if images_dir else None,
     )
 
 
