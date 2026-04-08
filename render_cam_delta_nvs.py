@@ -304,17 +304,27 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                 if h5_writer is not None:
                     local_idx = frame_idx - robot_offset - gen_start
                     rgb_uint8 = result_bgr[:, :, ::-1]  # BGR -> RGB
-                    h5_writer.write_frame(local_idx, rgb_uint8, composed_depth,
-                                          cur_robot_mask.astype(np.uint8))
+                    h5_writer.write_frame(local_idx, rgb_uint8)
                     source_idx = frame_idx - robot_offset
                     h5_writer.write_ee_pose(local_idx, source_dsets["left"][source_idx],
                                             base_delta)
+
+                # --- Depth visualization ---
+                depth_valid = composed_depth[composed_depth > 0]
+                if len(depth_valid) > 0:
+                    d_min, d_max = np.percentile(depth_valid, [2, 98])
+                    depth_norm = np.clip((composed_depth - d_min) / (d_max - d_min + 1e-6), 0, 1)
+                else:
+                    depth_norm = np.zeros_like(composed_depth)
+                depth_viz = cv2.applyColorMap((depth_norm * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+                depth_viz[composed_depth <= 0] = 0  # black for invalid
 
                 # --- Save PNG/depth (only for sampled frames) ---
                 if save_frames and frame_idx in sampled_set:
                     local_idx_png = frame_idx - robot_offset
                     cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}.png"), result_bgr)
                     np.save(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth.npy"), composed_depth)
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth_viz.png"), depth_viz)
 
                 # Collect for video (only for sampled frames)
                 if frame_idx in sampled_set:
@@ -449,7 +459,7 @@ def main():
                 if demo not in per_demo_deltas:
                     continue
                 # Skip if output already exists and ik_overwrite is false
-                demo_robot_dir = os.path.join(rendered_robot_dir, demo)
+                # demo_robot_dir = os.path.join(rendered_robot_dir, demo)
                 # if not cfg.get("ik_overwrite", False) and os.path.isdir(demo_robot_dir) and \
                 #         len(os.listdir(demo_robot_dir)) > 0:
                 #     print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)

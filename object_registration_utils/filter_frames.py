@@ -84,15 +84,16 @@ def is_frame_in_intervals(name, intervals):
     return any(start <= idx <= end for start, end in intervals)
 
 
-def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path):
+def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, man_demos=None):
     """Return (nav_intervals, man_intervals) as lists of (start, end) tuples.
 
     nav_intervals: full frame range for each demo listed in nav_demos
-    man_intervals: manipulation phase (man_start, man_end) for every man demo in metadata
+    man_intervals: manipulation phase (man_start, man_end) for every man demo in metadata.
+                   If man_demos is provided, only those demos are included.
     """
     metadata = json.load(open(metadata_json_path))
     start_end = json.load(open(start_end_json_path))
-    
+
     demo_keys = sorted(start_end.keys(), key=lambda k: int(k.split("_")[1]))
     prev_end = 0
     nav_ranges = {}
@@ -103,13 +104,17 @@ def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path):
         prev_end = end
 
     nav_intervals = [nav_ranges[d] for d in nav_demos if d in nav_ranges]
+    all_man = metadata['man']
+    if man_demos is not None:
+        all_man = [d for d in all_man if d in man_demos]
+        print(f"[filter_frames]   man_demos filter applied: {man_demos} -> {all_man}")
     man_intervals = [(int(start_end[d][0]), int(start_end[d][1]))
-                     for d in metadata['man'] if d in start_end]
-    man_demos_missing = [d for d in metadata['man'] if d not in start_end]
+                     for d in all_man if d in start_end]
+    man_demos_missing = [d for d in all_man if d not in start_end]
     print(f"[filter_frames] build_nav_man_intervals:")
     print(f"[filter_frames]   nav_demos requested: {nav_demos}")
     print(f"[filter_frames]   nav_intervals: {nav_intervals}")
-    print(f"[filter_frames]   man demos in metadata['man']: {metadata['man']}")
+    print(f"[filter_frames]   man demos used: {all_man}")
     print(f"[filter_frames]   man demos missing from start_end: {man_demos_missing}")
     print(f"[filter_frames]   man_intervals ({len(man_intervals)}): {man_intervals}")
     return nav_intervals, man_intervals
@@ -442,6 +447,8 @@ def parse_args():
     parser.add_argument("--save-bboxes", action="store_true")
     parser.add_argument("--nav_demos", nargs="+", default=None,
                         help="Nav demo names to include. Required when --metadata_json is set.")
+    parser.add_argument("--man_demos", nargs="+", default=None,
+                        help="Subset of man demo names to process. If omitted, all man demos from metadata are used.")
     parser.add_argument("--metadata_json", type=str, default=None,
                         help="Path to metadata.json with nav/man demo lists.")
     parser.add_argument("--start_end_json", type=str, default=None,
@@ -480,7 +487,8 @@ def main():
     nav_intervals, man_intervals = None, None
     if args.nav_demos and args.metadata_json and args.start_end_json:
         nav_intervals, man_intervals = build_nav_man_intervals(
-            args.nav_demos, args.metadata_json, args.start_end_json
+            args.nav_demos, args.metadata_json, args.start_end_json,
+            man_demos=args.man_demos,
         )
         print(f"[filter_frames] Nav intervals: {len(nav_intervals)}, "
               f"Man intervals: {len(man_intervals)}")

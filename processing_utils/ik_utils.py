@@ -74,6 +74,12 @@ def call_ik_pipeline(cfg, demo_names):
     print(f"[INFO] Calling IK pipeline: {' '.join(cmd)}", flush=True)
     print(f"[INFO] IK subprocess log -> {log_path}", flush=True)
 
+    # Strip conda/python env vars so conda run -n <env> starts clean
+    clean_env = {k: v for k, v in os.environ.items()
+                 if not k.startswith(("CONDA_", "VIRTUAL_ENV"))
+                 and k not in ("PYTHONPATH", "PYTHONHOME")}
+    clean_env["PATH"] = os.environ.get("PATH", "")
+
     with open(log_path, "a") as log_f:
         log_f.write(f"\n=== IK call: {' '.join(cmd)} ===\n")
         log_f.flush()
@@ -83,4 +89,5 @@ def call_ik_pipeline(cfg, demo_names):
             cwd=IK_BASE_DIR,
             stdout=log_f,
             stderr=log_f,
+            env=clean_env,
         )

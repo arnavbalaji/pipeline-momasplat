@@ -502,8 +502,9 @@ class CircularTrajectorySampler:
     # ------------------------------------------------------------------
 
     def _save_collage_gif(self, video_frames, demo_name):
-        """Save side-by-side robot + topdown collage as animated GIF."""
+        """Save side-by-side robot + topdown collage as animated GIF (full + low-res)."""
         gif_frames = []
+        lowres_frames = []
         for robot_rgb, top_rgb in video_frames:
             r_img = Image.fromarray(robot_rgb)
             t_img = Image.fromarray(top_rgb)
@@ -512,6 +513,9 @@ class CircularTrajectorySampler:
             collage.paste(r_img.resize((hw, hh), Image.LANCZOS), (0, 0))
             collage.paste(t_img.resize((hw, hh), Image.LANCZOS), (hw, 0))
             gif_frames.append(collage.quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+            # Low-res version (320px wide)
+            lowres = collage.resize((320, int(320 * hh / (hw * 2))), Image.LANCZOS)
+            lowres_frames.append(lowres.quantize(colors=64, method=Image.Quantize.MEDIANCUT))
 
         vis_dir = os.path.join(self.config["out_dir"], "visualizations")
         os.makedirs(vis_dir, exist_ok=True)
@@ -521,6 +525,13 @@ class CircularTrajectorySampler:
             duration=200, loop=0,
         )
         print(f"    Saved collage GIF ({len(gif_frames)} frames): {gif_path}", flush=True)
+
+        lowres_path = os.path.join(vis_dir, f"{demo_name}_trajectory_lowres.gif")
+        lowres_frames[0].save(
+            lowres_path, save_all=True, append_images=lowres_frames[1:],
+            duration=150, loop=0,
+        )
+        print(f"    Saved low-res GIF: {lowres_path}", flush=True)
 
     # ------------------------------------------------------------------
     # Per-demo processing

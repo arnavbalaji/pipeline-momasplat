@@ -15,8 +15,6 @@ Output h5 structure:
         left          — (N, 8) rebased EE pose after base movement
         right         — (N, 8) original right EE pose from source h5
         tiago_head_image — (N, H, W, 3) uint8 composed RGB images
-        robot_depth   — (N, H, W) float32 composed depth maps
-        robot_mask    — (N, H, W) uint8 robot masks
     actions           — (N, D) rebased actions
     actions_original  — (N, D) original actions (only if yaw != 0)
 """
@@ -126,16 +124,6 @@ class HDF5Writer:
             dtype=np.uint8,
             shape=(N, image_height, image_width, 3),
         )
-        obs.create_dataset(
-            "robot_depth",
-            dtype=np.float32,
-            shape=(N, image_height, image_width),
-        )
-        obs.create_dataset(
-            "robot_mask",
-            dtype=np.uint8,
-            shape=(N, image_height, image_width),
-        )
 
         # Rebase actions
         yaw = float(self.base_delta[3])
@@ -152,18 +140,14 @@ class HDF5Writer:
         else:
             self.file.create_dataset("actions", data=actions_slice)
 
-    def write_frame(self, local_idx, rgb_uint8, composed_depth, robot_mask):
-        """Write one frame's image, depth, and mask to the h5 file.
+    def write_frame(self, local_idx, rgb_uint8):
+        """Write one frame's image to the h5 file.
 
         Args:
             local_idx: 0-based index within the h5 datasets
             rgb_uint8: (H, W, 3) uint8 RGB image
-            composed_depth: (H, W) float32 composed depth map
-            robot_mask: (H, W) uint8 robot mask (0 if no robot)
         """
         self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8
-        self.file["obs"]["robot_depth"][local_idx] = composed_depth
-        self.file["obs"]["robot_mask"][local_idx] = robot_mask
 
     def write_ee_pose(self, local_idx, source_left_row, base_delta):
         """Rebase and write one frame's EE pose.
