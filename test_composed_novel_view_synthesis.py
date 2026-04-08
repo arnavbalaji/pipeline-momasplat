@@ -151,29 +151,40 @@ def process_demo(demo_name, T_WC, T_OC,
                  scene_method, scene_cam,
                  runner, cfg, K, obj_h, obj_w,
                  orbit_out, offset_out, collage_out,
+                 scene_out, object_out,
                  orbit_frames, orbit_angle, orbit_axis, orbit_radius,
                  offset_frames, offset_horiz, offset_vert,
                  fps, save_frames, wandb_run):
     """Generate orbit and offset NVS videos for one demo's first frame."""
 
     T_WO = compute_T_WO(T_WC, T_OC)
+    print(f"Object in world: {T_WO}")
 
     print(f"  [INFO] orbit_radius = {orbit_radius:.3f}", flush=True)
 
     orbit_frames_pil  = []
     offset_frames_pil = []
+    orbit_scene_pil   = []
+    orbit_object_pil  = []
+    offset_scene_pil  = []
+    offset_object_pil = []
 
     # --- Orbit ---
     if orbit_frames > 0:
         nvs_poses = _orbit_poses(T_WC[:3, :], orbit_frames, orbit_radius, orbit_angle, orbit_axis)
         for pose34 in tqdm(nvs_poses, desc=f"  orbit {demo_name}", leave=False):
-            merged_bgr = render_composed_frame(
+            merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
                 scene_method, scene_cam, pose34,
-                runner, cfg, K, obj_h, obj_w, T_WO)
+                runner, cfg, K, obj_h, obj_w, T_WO,
+                return_intermediates=True)
             orbit_frames_pil.append(Image.fromarray(merged_bgr[:, :, ::-1]))  # BGR→RGB
+            orbit_scene_pil.append(Image.fromarray(scene_bgr[:, :, ::-1]))    # BGR→RGB
+            orbit_object_pil.append(Image.fromarray(obj_rgb))                  # already RGB
 
         mp4_path = save_mp4_and_frames(orbit_frames_pil, orbit_out, demo_name, "orbit", save_frames, fps)
         print(f"  [INFO] Saved {mp4_path}", flush=True)
+        save_mp4_and_frames(orbit_scene_pil, scene_out, demo_name, "orbit_scene", save_frames, fps)
+        save_mp4_and_frames(orbit_object_pil, object_out, demo_name, "orbit_object", save_frames, fps)
         if wandb_run is not None:
             log_video_to_wandb(wandb_run, f"orbit/{demo_name}", mp4_path, fps)
 
@@ -181,13 +192,18 @@ def process_demo(demo_name, T_WC, T_OC,
     if offset_frames > 0:
         nvs_poses = offset_poses(T_WC[:3, :], offset_frames, offset_horiz, offset_vert)
         for pose34 in tqdm(nvs_poses, desc=f"  offset {demo_name}", leave=False):
-            merged_bgr = render_composed_frame(
+            merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
                 scene_method, scene_cam, pose34,
-                runner, cfg, K, obj_h, obj_w, T_WO)
+                runner, cfg, K, obj_h, obj_w, T_WO,
+                return_intermediates=True)
             offset_frames_pil.append(Image.fromarray(merged_bgr[:, :, ::-1]))  # BGR→RGB
+            offset_scene_pil.append(Image.fromarray(scene_bgr[:, :, ::-1]))    # BGR→RGB
+            offset_object_pil.append(Image.fromarray(obj_rgb))                  # already RGB
 
         mp4_path = save_mp4_and_frames(offset_frames_pil, offset_out, demo_name, "offset", save_frames, fps)
         print(f"  [INFO] Saved {mp4_path}", flush=True)
+        save_mp4_and_frames(offset_scene_pil, scene_out, demo_name, "offset_scene", save_frames, fps)
+        save_mp4_and_frames(offset_object_pil, object_out, demo_name, "offset_object", save_frames, fps)
         if wandb_run is not None:
             log_video_to_wandb(wandb_run, f"offset/{demo_name}", mp4_path, fps)
 
@@ -213,12 +229,15 @@ def process_demo_reconstruction(demo_name, frame_start, frame_end,
                                 object_image_names, object_c2w,
                                 scene_method,
                                 runner, cfg, K, obj_h, obj_w,
-                                recon_out, sample_rate, fps, save_frames, wandb_run, log_wandb):
+                                recon_out, scene_out, object_out,
+                                sample_rate, fps, save_frames, wandb_run, log_wandb):
     """Render composed frames at real demo poses (sampled every sample_rate frames).
 
     scene_cam_by_name: dict mapping frame basename (e.g. '000123.png') to COLMAP camera objects.
     """
     frames_pil = []
+    scene_pil  = []
+    object_pil = []
     for frame_idx in tqdm(range(frame_start, frame_end, sample_rate),
                           desc=f"  recon {demo_name}", leave=False):
         frame_name = f"{frame_idx:06d}.png"
@@ -230,10 +249,13 @@ def process_demo_reconstruction(demo_name, frame_start, frame_end,
         T_WC[:3, :] = scene_cam.poses  # 3x4 c2w from COLMAP
         T_OC = object_c2w[obj_matches[0]].astype(np.float64)
         T_WO = compute_T_WO(T_WC, T_OC)
-        merged_bgr = render_composed_frame(
+        merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
             scene_method, scene_cam, T_WC[:3, :],
-            runner, cfg, K, obj_h, obj_w, T_WO)
+            runner, cfg, K, obj_h, obj_w, T_WO,
+            return_intermediates=True)
         frames_pil.append(Image.fromarray(merged_bgr[:, :, ::-1]))  # BGR→RGB
+        scene_pil.append(Image.fromarray(scene_bgr[:, :, ::-1]))    # BGR→RGB
+        object_pil.append(Image.fromarray(obj_rgb))                   # already RGB
 
     if not frames_pil:
         print(f"  [WARN] {demo_name}: no frames with both poses found, skipping.", flush=True)
@@ -241,6 +263,8 @@ def process_demo_reconstruction(demo_name, frame_start, frame_end,
 
     mp4_path = save_mp4_and_frames(frames_pil, recon_out, demo_name, "recon", save_frames, fps)
     print(f"  [INFO] Saved {mp4_path}", flush=True)
+    save_mp4_and_frames(scene_pil, scene_out, demo_name, "recon_scene", save_frames, fps)
+    save_mp4_and_frames(object_pil, object_out, demo_name, "recon_object", save_frames, fps)
     if wandb_run is not None and log_wandb:
         log_video_to_wandb(wandb_run, f"reconstruction/{demo_name}", mp4_path, fps)
 
@@ -254,6 +278,8 @@ def main(args):
     orbit_out   = os.path.join(args.out_dir, "orbit_gifs")
     offset_out  = os.path.join(args.out_dir, "offset_gifs")
     recon_out   = os.path.join(args.out_dir, "reconstruction_videos")
+    scene_out   = os.path.join(args.out_dir, "scene_frames")
+    object_out  = os.path.join(args.out_dir, "object_frames")
     collage_out = None if args.no_collage else os.path.join(args.out_dir, "collages")
     if args.orbit_frames > 0:
         os.makedirs(orbit_out, exist_ok=True)
@@ -263,6 +289,8 @@ def main(args):
         os.makedirs(recon_out, exist_ok=True)
     if collage_out and args.orbit_frames > 0 and args.offset_frames > 0:
         os.makedirs(collage_out, exist_ok=True)
+    os.makedirs(scene_out, exist_ok=True)
+    os.makedirs(object_out, exist_ok=True)
 
     print("[INFO] Args:", flush=True)
     for k, v in vars(args).items():
@@ -296,6 +324,20 @@ def main(args):
     }
     print(f"[INFO] Loaded {len(scene_cam_by_name)} scene cameras from COLMAP.", flush=True)
 
+    # Build sorted frame-number array for nearest-neighbor lookup
+    _colmap_frame_nums = sorted(
+        int(n.replace(".png", "")) for n in scene_cam_by_name
+    )
+    _colmap_frame_nums = np.array(_colmap_frame_nums)
+
+    def _nearest_colmap_frame(target_frame, max_delta=50):
+        """Return nearest COLMAP frame name within max_delta, or None."""
+        idx = np.argmin(np.abs(_colmap_frame_nums - target_frame))
+        nearest = int(_colmap_frame_nums[idx])
+        if abs(nearest - target_frame) <= max_delta:
+            return f"{nearest:06d}.png"
+        return None
+
     # --- Load scene nerfbaselines checkpoint ---
     print("[STEP] Loading scene nerfbaselines checkpoint...", flush=True)
 
@@ -318,20 +360,29 @@ def main(args):
                 n_skipped += 1
                 continue
 
-            man_start = int(start_stop[demo_name][0])
+            man_start = int(start_stop[demo_name][0] )
+            nav_end = int(start_stop[demo_name][2])
             end_exclusive = int(start_stop[demo_name][3])
-            frame_name = f"{man_start:06d}.png"
-
+            frame_name_object = f"{man_start:06d}.png"
+            frame_name_scene = f"{nav_end:06d}.png"
+            
             # --- NVS (orbit / offset): scene camera from COLMAP, object pose from NPZ ---
             do_nvs = args.orbit_frames > 0 or args.offset_frames > 0
             if do_nvs:
-                scene_cam_nvs = scene_cam_by_name.get(frame_name)
-                obj_matches   = np.where(object_image_names == frame_name)[0]
+
+                scene_cam_nvs = scene_cam_by_name.get(frame_name_scene)
                 if scene_cam_nvs is None:
-                    print(f"[WARN] {demo_name}: frame {frame_name} not in scene COLMAP, skipping NVS.", flush=True)
+                    # Nearest-neighbor fallback
+                    nn_name = _nearest_colmap_frame(nav_end)
+                    if nn_name is not None:
+                        scene_cam_nvs = scene_cam_by_name[nn_name]
+                        print(f"[INFO] {demo_name}: exact frame {frame_name_scene} not in COLMAP, using nearest {nn_name}.", flush=True)
+                obj_matches   = np.where(object_image_names == frame_name_object)[0]
+                if scene_cam_nvs is None:
+                    print(f"[WARN] {demo_name}: frame {frame_name_scene} not in scene COLMAP (no neighbour within 50), skipping NVS.", flush=True)
                     do_nvs = False
                 elif len(obj_matches) == 0:
-                    print(f"[WARN] {demo_name}: frame {frame_name} not in object_poses, skipping NVS.", flush=True)
+                    print(f"[WARN] {demo_name}: frame {frame_name_object} not in object_poses, skipping NVS.", flush=True)
                     do_nvs = False
                 else:
                     T_WC = np.eye(4)
@@ -339,12 +390,13 @@ def main(args):
                     T_OC = object_c2w[obj_matches[0]].astype(np.float64)
 
             if do_nvs:
-                print(f"[INFO] NVS {demo_name} (frame {frame_name})...", flush=True)
+                print(f"[INFO] NVS {demo_name} (frame {frame_name_scene})...", flush=True)
                 process_demo(
                     demo_name, T_WC, T_OC,
                     scene_method, scene_cam_nvs,
                     runner, cfg, K, obj_h, obj_w,
                     orbit_out, offset_out, collage_out,
+                    scene_out, object_out,
                     args.orbit_frames, args.orbit_angle, args.orbit_axis, args.orbit_radius,
                     args.offset_frames, args.offset_horiz, args.offset_vert,
                     args.fps, args.save_frames, wandb_run,
@@ -358,7 +410,8 @@ def main(args):
                     object_image_names, object_c2w,
                     scene_method,
                     runner, cfg, K, obj_h, obj_w,
-                    recon_out, args.recon_sample_rate,
+                    recon_out, scene_out, object_out,
+                    args.recon_sample_rate,
                     args.fps, args.save_frames, wandb_run, args.log_wandb,
                 )
 

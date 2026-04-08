@@ -52,11 +52,13 @@ def derive_object_pose(T_WO, T_WC_new):
 # ---------------------------------------------------------------------------
 
 def render_composed_frame(scene_method, scene_cam, nvs_pose34,
-                          runner, cfg, K, obj_h, obj_w, T_WO):
+                          runner, cfg, K, obj_h, obj_w, T_WO,
+                          return_intermediates=False):
     """Render scene + object at a novel camera pose and composite.
 
     scene_cam: a camera object from load_colmap_cameras (provides intrinsics/image_size/model).
-    Returns merged BGR uint8 [H, W, 3].
+    If return_intermediates is True, returns (merged_bgr, scene_bgr, obj_rgb, alpha).
+    Otherwise returns merged BGR uint8 [H, W, 3].
     """
     # --- Scene ---
     camera = make_camera(nvs_pose34, scene_cam.intrinsics, scene_cam.image_sizes, scene_cam.camera_models)
@@ -67,10 +69,14 @@ def render_composed_frame(scene_method, scene_cam, nvs_pose34,
     T_WC_new = np.eye(4)
     T_WC_new[:3, :] = nvs_pose34
     T_OC_new = derive_object_pose(T_WO, T_WC_new)
+    print(f"Transformed world pose: {T_OC_new}")
     obj_rgb, alpha, _ = render_single_pose_raw(runner, cfg, K, obj_h, obj_w, T_OC_new)
 
     # --- Composite ---
-    return composite_frame(obj_rgb, alpha, scene_bgr)
+    merged_bgr = composite_frame(obj_rgb, alpha, scene_bgr)
+    if return_intermediates:
+        return merged_bgr, scene_bgr, obj_rgb, alpha
+    return merged_bgr
 
 
 def render_composed_frame_with_depth(scene_method, scene_cam, nvs_pose34,
