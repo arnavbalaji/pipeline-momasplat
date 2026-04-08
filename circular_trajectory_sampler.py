@@ -610,42 +610,59 @@ class CircularTrajectorySampler:
         # Step 3: Connect to OG
         sess = self._connect_og()
 
-        results = {}
+        # Load existing results for resume
+        os.makedirs(self.config["out_dir"], exist_ok=True)
+        out_path = os.path.join(self.config["out_dir"], "circular_cam_deltas_v4.json")
+        if os.path.exists(out_path):
+            with open(out_path) as f:
+                results = json.load(f)
+            print(f"[INFO] Loaded existing results for {len(results)} demos from {out_path}", flush=True)
+        else:
+            results = {}
+
+        # Skip already-completed demos
+        remaining = [d for d in demo_names if d not in results]
+        if remaining:
+            print(f"[INFO] Resuming: {len(demo_names) - len(remaining)} done, {len(remaining)} remaining", flush=True)
+        else:
+            print(f"[INFO] All {len(demo_names)} demos already completed.", flush=True)
+            return results
+
         try:
-            for idx, demo_name in enumerate(demo_names):
+            for idx, demo_name in enumerate(remaining):
                 if demo_name not in self.start_stop:
                     print(f"[WARN] {demo_name} not in start_stop_json, skipping", flush=True)
                     continue
 
-                print(f"\n[INFO] Processing {demo_name} ({idx+1}/{len(demo_names)})...",
+                print(f"\n[INFO] Processing {demo_name} ({idx+1}/{len(remaining)})...",
                       flush=True)
 
                 result = self.process_demo(demo_name, sess, centroids)
                 if result is not None:
                     results[demo_name] = result
 
+                    # Save after each demo
+                    with open(out_path, "w") as f:
+                        json.dump(results, f, indent=2)
+                    print(f"  [SAVE] Wrote {len(results)} demos to {out_path}", flush=True)
+
                 # Reset OG between demos (except after last)
-                if idx < len(demo_names) - 1:
+                if idx < len(remaining) - 1:
                     print(f"  Resetting OG for next demo...", flush=True)
                     sess._rpc({"cmd": "reinit"})
         finally:
             sess.close()
             print("[INFO] OG session closed.", flush=True)
 
-        # Save combined results
-        os.makedirs(self.config["out_dir"], exist_ok=True)
-        out_path = os.path.join(self.config["out_dir"], "circular_cam_deltas_v4.json")
-        with open(out_path, "w") as f:
-            json.dump(results, f, indent=2)
         print(f"\n[DONE] Saved results for {len(results)} demos to {out_path}", flush=True)
 
-        # Also save to /mnt/efs
+        # Also save to /mnt/efs if available
         efs_dir = "/mnt/efs"
-        os.makedirs(efs_dir, exist_ok=True)
-        efs_path = os.path.join(efs_dir, "circular_cam_deltas_v4.json")
-        with open(efs_path, "w") as f:
-            json.dump(results, f, indent=2)
-        print(f"[DONE] Also saved to {efs_path}", flush=True)
+        if os.path.isdir(efs_dir):
+            efs_path = os.path.join(efs_dir, "circular_cam_deltas_v4.json")
+            with open(efs_path, "w") as f:
+                json.dump(results, f, indent=2)
+            print(f"[DONE] Also saved to {efs_path}", flush=True)
 
         return results
 

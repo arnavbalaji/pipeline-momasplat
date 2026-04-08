@@ -71,13 +71,13 @@ def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_
     return obj_depth, obj_alpha
 
 
-def _load_mask(il_frames_dir, demo_name):
-    """Load first-frame segmentation mask from il_frames_padded/{demo}/masks_0/000000.png.
+def _load_mask(il_frames_dir, demo_name, local_frame=0):
+    """Load segmentation mask from il_frames_padded/{demo}/masks_0/{local_frame:06d}.png.
 
     Returns (mask_array, mask_available). If the file is missing, returns (None, False)
     and the caller should fall back to using gsplat alpha only.
     """
-    mask_path = os.path.join(il_frames_dir, demo_name, "masks_0", "000000.png")
+    mask_path = os.path.join(il_frames_dir, demo_name, "masks_0", f"{local_frame:06d}.png")
     mask_img = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
     if mask_img is None:
         return None, False
@@ -130,7 +130,7 @@ def _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy):
 
 
 def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
-                        il_frames_dir, fx, fy, cx, cy, obj_h, obj_w):
+                        il_frames_dir, fx, fy, cx, cy, obj_h, obj_w, local_frame=0):
     """Save centroid dot overlaid on original RGB image (or alpha mask if no RGB/mask)."""
     u_obj, v_obj = _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy)
 
@@ -145,7 +145,7 @@ def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
     os.makedirs(vis_dir, exist_ok=True)
 
     # Overlay on original RGB
-    rgb_path = os.path.join(il_frames_dir, demo_name, "rgb", "000000.png")
+    rgb_path = os.path.join(il_frames_dir, demo_name, "rgb", f"{local_frame:06d}.png")
     if os.path.exists(rgb_path):
         rgb_img = cv2.imread(rgb_path)
         cv2.circle(rgb_img, center, 10, (0, 0, 255), -1)
@@ -209,6 +209,17 @@ def main():
     with open(config["start_stop_json"]) as f:
         start_stop = json.load(f)
 
+    # Local start_end_frames for correct mask frame indexing
+    local_start_end_path = os.path.join(os.path.dirname(config["il_frames_dir"]), "start_end_frames.json")
+    local_start_end = {}
+    if os.path.exists(local_start_end_path):
+        with open(local_start_end_path) as f:
+            local_start_end = json.load(f)
+        print(f"[INFO] Loaded local start_end_frames: {local_start_end_path}", flush=True)
+    else:
+        print(f"[WARN] No start_end_frames.json found at {local_start_end_path}, "
+              "mask will use frame 0", flush=True)
+
     delta_scale = float(config.get("delta_scale", 1.0))
 
     demo_names = config["demo_names"]
@@ -240,9 +251,11 @@ def main():
         )
 
         # 2. Load segmentation mask (optional — falls back to gsplat alpha if missing)
-        mask, mask_available = _load_mask(config["il_frames_dir"], demo_name)
+        local_man_start = int(local_start_end[demo_name][0]) if demo_name in local_start_end else 0
+        mask, mask_available = _load_mask(config["il_frames_dir"], demo_name, local_frame=local_man_start)
         if not mask_available:
-            print(f"  [INFO] {demo_name}: no mask found, using gsplat alpha only", flush=True)
+            print(f"  [INFO] {demo_name}: no mask found at local frame {local_man_start}, "
+                  "using gsplat alpha only", flush=True)
 
         # 3. Back-project centroid
         try:
@@ -264,6 +277,7 @@ def main():
         _save_visualization(
             mask, centroid_world, scene_c2w, demo_name, config["out_dir"],
             config["il_frames_dir"], fx, fy, cx, cy, obj_h, obj_w,
+            local_frame=local_man_start,
         )
 
         results[demo_name] = {
