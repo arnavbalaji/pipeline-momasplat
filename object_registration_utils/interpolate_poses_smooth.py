@@ -249,6 +249,7 @@ def build_dense_segment_smooth(
     se3_rot_weight: float,
     cyclic_ratio: float,
     cyclic_min_dist: float,
+    find_prev_start: bool = False,
 ) -> tuple:
     """
     Build a dense frame sequence for one segment.
@@ -270,11 +271,14 @@ def build_dense_segment_smooth(
     if len(start_matches) > 0:
         start_i = int(start_matches[0])
     else:
-        start_i = find_next_valid_frame(image_names, start_name)
+        if find_prev_start:
+            start_i = find_prev_valid_frame(image_names, start_name)
+        else:
+            start_i = find_next_valid_frame(image_names, start_name)
         if start_i is None:
             print("Skipping segment: no valid start frame found.")
             return empty
-        gap = int(get_frame_id_from_name(image_names[start_i])) - int(get_frame_id_from_name(start_name))
+        gap = abs(int(get_frame_id_from_name(image_names[start_i])) - int(get_frame_id_from_name(start_name)))
         if gap > 100:
             print("Skipping segment: no valid start frame within 100 frames.")
             return empty
@@ -481,6 +485,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--find_prev_start", action="store_true",
+        help=(
+            "When start_name is not in COLMAP, search backward for the\n"
+            "previous valid frame instead of forward. Useful for scene\n"
+            "interpolation where the segment starts at nav_start and the\n"
+            "nearest keyframe may be before it."
+        ),
+    )
+    ap.add_argument(
         "--cyclic_min_dist", type=float, default=0.1,
         help=(
             "Minimum SE(3) distance d(A, B) for B to be considered a cyclic detour.\n"
@@ -554,6 +567,7 @@ def main():
             se3_rot_weight=args.se3_rot_weight,
             cyclic_ratio=args.cyclic_ratio,
             cyclic_min_dist=args.cyclic_min_dist,
+            find_prev_start=args.find_prev_start,
         )
 
         if not seg_frames:
