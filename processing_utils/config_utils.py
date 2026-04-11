@@ -24,6 +24,8 @@ def load_config_and_args():
     parser.add_argument("--robot_dir",         default=None)
     parser.add_argument("--start_stop_json",   default=None)
     parser.add_argument("--out_dir",           default=None)
+    parser.add_argument("--efs_out_dir",       default=None,
+                        help="Final output dir (e.g. on EFS); results are moved here after generation")
     parser.add_argument("--demo_names", nargs="+", default=None)
     parser.add_argument("--sample_rate", type=int, default=None)
     parser.add_argument("--skip_initial_frames", type=int, default=None)
@@ -81,6 +83,8 @@ def load_config_and_args():
         val = getattr(cli, key)
         if val is not None:
             cfg[key] = val
+    if cli.efs_out_dir is not None:
+        cfg["efs_out_dir"] = cli.efs_out_dir
     if cli.save_frames:
         cfg["save_frames"] = True
     if cli.save_videos:
@@ -127,7 +131,8 @@ def load_config_and_args():
     cfg.setdefault("depth_scale", 14.0)
     cfg.setdefault("use_depth", True)
     cfg.setdefault("fps", 4)
-    cfg.setdefault("save_frames", True)
+    cfg.setdefault("efs_out_dir", None)
+    cfg.setdefault("save_frames", False)
     cfg.setdefault("save_videos", True)
     cfg.setdefault("save_h5", False)
     cfg.setdefault("source_h5_dir", None)
