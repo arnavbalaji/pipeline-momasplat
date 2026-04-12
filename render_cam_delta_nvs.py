@@ -688,14 +688,12 @@ def main():
         import wandb
         wandb.finish()
 
-    # Move results from local out_dir to efs_out_dir if configured
+    # Merge results from local out_dir into efs_out_dir (safe for concurrent instances)
     efs_out_dir = cfg.get("efs_out_dir")
     if efs_out_dir and efs_out_dir != out_dir:
-        print(f"[INFO] Moving results from {out_dir} -> {efs_out_dir}", flush=True)
-        os.makedirs(os.path.dirname(efs_out_dir), exist_ok=True)
-        if os.path.exists(efs_out_dir):
-            shutil.rmtree(efs_out_dir)
-        shutil.move(out_dir, efs_out_dir)
+        print(f"[INFO] Copying results from {out_dir} -> {efs_out_dir}", flush=True)
+        shutil.copytree(out_dir, efs_out_dir, dirs_exist_ok=True)
+        shutil.rmtree(out_dir)
         print(f"[DONE] Processed {demos_processed} demos. Output: {efs_out_dir}", flush=True)
     else:
         print(f"[DONE] Processed {demos_processed} demos. Output: {out_dir}", flush=True)
