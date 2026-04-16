@@ -113,16 +113,22 @@ class HDF5Writer:
         obs.create_dataset(
             "left_original",
             data=source_dsets["left"][gen_start_idx:gen_end_idx],
+            compression="gzip", compression_opts=4,
         )
-        obs.create_dataset("left", shape=(N, 8), dtype=np.float64)
+        obs.create_dataset("left", shape=(N, 8), dtype=np.float64,
+                           compression="gzip", compression_opts=4)
         obs.create_dataset(
             "right",
             data=source_dsets["right"][gen_start_idx:gen_end_idx],
+            compression="gzip", compression_opts=4,
         )
         obs.create_dataset(
             "tiago_head_image",
             dtype=np.uint8,
             shape=(N, image_height, image_width, 3),
+            chunks=(1, image_height, image_width, 3),
+            compression="gzip",
+            compression_opts=4,
         )
 
         # Rebase actions
@@ -135,10 +141,13 @@ class HDF5Writer:
                 [0.0, 0.0, np.sin(yaw / 2), np.cos(yaw / 2)], np.float32
             )
             actions_rebased = rebase_actions(actions_slice, qb_wb_old, qb_wb_new)
-            self.file.create_dataset("actions", data=actions_rebased)
-            self.file.create_dataset("actions_original", data=actions_slice)
+            self.file.create_dataset("actions", data=actions_rebased,
+                                     compression="gzip", compression_opts=4)
+            self.file.create_dataset("actions_original", data=actions_slice,
+                                     compression="gzip", compression_opts=4)
         else:
-            self.file.create_dataset("actions", data=actions_slice)
+            self.file.create_dataset("actions", data=actions_slice,
+                                     compression="gzip", compression_opts=4)
 
     def write_frame(self, local_idx, rgb_uint8):
         """Write one frame's image to the h5 file.

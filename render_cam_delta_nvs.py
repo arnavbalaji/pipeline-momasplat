@@ -15,6 +15,7 @@ sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import json
 import os
+import shutil
 
 import cv2
 import h5py
@@ -319,12 +320,13 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                 depth_viz = cv2.applyColorMap((depth_norm * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
                 depth_viz[composed_depth <= 0] = 0  # black for invalid
 
-                # --- Save PNG/depth (only for sampled frames) ---
+                # --- Save frames (only for sampled frames) ---
                 if save_frames and frame_idx in sampled_set:
                     local_idx_png = frame_idx - robot_offset
-                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}.png"), result_bgr)
-                    np.save(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth.npy"), composed_depth)
-                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth_viz.png"), depth_viz)
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}.jpg"), result_bgr,
+                                [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth_viz.jpg"), depth_viz,
+                                [cv2.IMWRITE_JPEG_QUALITY, 85])
 
                 # Collect for video (only for sampled frames)
                 if frame_idx in sampled_set:
@@ -686,7 +688,15 @@ def main():
         import wandb
         wandb.finish()
 
-    print(f"[DONE] Processed {demos_processed} demos. Output: {out_dir}", flush=True)
+    # Merge results from local out_dir into efs_out_dir (safe for concurrent instances)
+    efs_out_dir = cfg.get("efs_out_dir")
+    if efs_out_dir and efs_out_dir != out_dir:
+        print(f"[INFO] Copying results from {out_dir} -> {efs_out_dir}", flush=True)
+        shutil.copytree(out_dir, efs_out_dir, dirs_exist_ok=True)
+        shutil.rmtree(out_dir)
+        print(f"[DONE] Processed {demos_processed} demos. Output: {efs_out_dir}", flush=True)
+    else:
+        print(f"[DONE] Processed {demos_processed} demos. Output: {out_dir}", flush=True)
 
 
 if __name__ == "__main__":
