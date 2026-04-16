@@ -4,10 +4,13 @@ Circular trajectory sampler with OmniGibson rendering.
 For each demo:
   1. Reads pre-computed object centroid (from compute_centroids.py, auto-invoked)
   2. Loads demo joints from HDF5
-  3. Generates a CW+ACW circular sweep around the centroid (single round)
+  3. Generates a single circular sweep around the centroid with uniform angular
+     spacing on [-max_angle, +max_angle] plus Gaussian jitter per sample.
+     Per-sample perturbations: ±5cm lateral, ±5° yaw, optional radius/torso noise.
+     Seeded by hash(demo_name) so each demo gets a distinct reproducible stream.
   4. For each step, moves the robot in OmniGibson, captures robot + top-down views
-  5.dsds Computes cam deltas from actual OG camera poses
-  6. Saves collage GIF and deltas JSON
+  5. Computes cam deltas from actual OG camera poses
+  6. Saves collage GIF, sampled-positions top-down PNG, and deltas JSON
 
 Optional per-step randomizations:
   --randomize_radius: radial base offset N(0, 1.5cm) clamped ±5cm
@@ -16,7 +19,8 @@ Optional per-step randomizations:
 Output:
   {out_dir}/centroids.json                          — from compute_centroids.py
   {out_dir}/circular_traj_deltas.json               — per-demo base_deltas + cam_deltas
-  {out_dir}/visualizations/{demo}_centroid_vis.png   — centroid on original RGB
+  {out_dir}/visualizations/{demo}_centroid_vis.png  — centroid on original RGB
+  {out_dir}/visualizations/{demo}_sampled_positions.png — top-down scatter of base + cam positions
   {out_dir}/visualizations/{demo}_trajectory_collage.gif
 
 Usage (behavior env — server must be running):
@@ -42,8 +46,6 @@ import numpy as np
 import yaml
 from PIL import Image
 from scipy.spatial.transform import Rotation
-
-from og_rpc import OGSession, RemoteObject
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -129,8 +131,11 @@ class CircularTrajectorySampler:
         config.setdefault("randomize_torso", False)
         config.setdefault("torso_noise_std", 0.015)
         config.setdefault("torso_noise_clamp", 0.05)
+        config.setdefault("lateral_range", 0.05)
+        config.setdefault("orient_range_deg", 5.0)
         config.setdefault("cam_extrinsics_json", None)
         config.setdefault("cam_offset_json", None)
+        config.setdefault("table_dims", [1.2, 0.8])  # [length_x, width_y] in meters, local frame
 
         # Load start/stop
         with open(config["start_stop_json"]) as f:
@@ -183,6 +188,8 @@ class CircularTrajectorySampler:
 
     def _connect_og(self):
         """Connect to OmniGibson RPC server with retry."""
+        from og_rpc import OGSession
+
         host = self.config["og_host"]
         port = self.config["og_port"]
         retry = self.config["connect_retry_interval"]
@@ -206,6 +213,7 @@ class CircularTrajectorySampler:
     def _setup_og_demo(self, sess, joints, centroid_sim):
         """Set up OG scene for one demo. Returns helpers dict."""
         import torch as th
+        from og_rpc import RemoteObject
 
         og    = sess.og
         robot = sess.robot
@@ -287,6 +295,10 @@ class CircularTrajectorySampler:
         # Get original torso value
         original_torso = joints["torso_lift_joint"]
 
+        # Table yaw from quat [0, 0, 0.5, 0.866] → 60° about z
+        table_quat = np.array([0.0, 0.0, 0.5, 0.866], dtype=np.float64)
+        table_yaw = float(Rotation.from_quat(table_quat).as_euler("xyz")[2])
+
         return {
             "sim_step": sim_step,
             "sim_render": sim_render,
@@ -295,6 +307,7 @@ class CircularTrajectorySampler:
             "top_cam": top_cam,
             "table": table,
             "table_pos": [table_cx, table_cy, table_cz],
+            "table_yaw": table_yaw,
             "cam_yaw_offset": cam_yaw_offset,
             "original_torso": original_torso,
         }
@@ -303,19 +316,25 @@ class CircularTrajectorySampler:
     # Trajectory generation
     # ------------------------------------------------------------------
 
-    def _generate_trajectory_poses(self, centroid_sim, cam_yaw_offset, original_torso):
-        """Generate circular trajectory poses in sim world. Single round.
+    def _generate_trajectory_poses(self, demo_name, centroid_sim, cam_yaw_offset, original_torso):
+        """Generate circular trajectory poses in sim world.
 
-        For each angular step generates 4 poses:
-          1. Base pose
-          2. Lateral shift only (±5 cm perpendicular to heading)
-          3. Orientation change only (±5 deg yaw)
-          4. Both lateral shift and orientation change
+        poses[0] is the clean origin reference (demo's starting viewpoint — no
+        jitter, no perturbations). The remaining `num_deltas - 1` poses are
+        uniformly spaced across [-max_angle, +max_angle] with Gaussian jitter
+        (std = 0.5 * step_size, overflow allowed) and independent perturbations:
+          - lateral shift: U(-lateral_range, +lateral_range) perpendicular to heading
+          - yaw perturbation: U(-orient_range_deg, +orient_range_deg)
+          - radial offset: N(0, radius_noise_std) clamped (if randomize_radius)
+          - torso offset: N(0, torso_noise_std) clamped (if randomize_torso)
 
-        Angular steps use quadratic spacing (denser near base position).
+        Seeds np.random with hash(demo_name) so each demo gets a distinct but
+        reproducible random stream.
 
         Returns list of (pos_3, quat_4, torso_value, base_delta_4).
         """
+        np.random.seed(hash(demo_name) & 0xFFFFFFFF)
+
         cx_sim, cy_sim = float(centroid_sim[0]), float(centroid_sim[1])
         radius = np.sqrt(cx_sim ** 2 + cy_sim ** 2)
         start_angle = np.arctan2(-cy_sim, -cx_sim)
@@ -323,22 +342,20 @@ class CircularTrajectorySampler:
 
         max_angle = np.radians(self.config["max_angle_deg"])
         num_deltas = self.config["num_deltas"]
+        sweep_count = max(num_deltas - 1, 0)
 
-        # Number of unique angular steps per direction (each will expand to 4 poses)
-        num_steps = max(2, (num_deltas + 3) // 4)
-
-        # Quadratic spacing: denser near base (angle=0), sparser near max_angle
-        t = np.linspace(0, 1, num_steps)
-        nonuniform = t ** 2  # t^2 gives smaller gaps near t=0
-
-        cw_angles = -nonuniform * max_angle
-        cw_angles_full = np.concatenate([cw_angles, cw_angles[-2::-1]])
-        acw_angles = nonuniform * max_angle
-        acw_angles_full = np.concatenate([acw_angles, acw_angles[-2::-1]])
-        all_angles = np.concatenate([cw_angles_full, acw_angles_full[1:]])
+        if sweep_count > 0:
+            base_angles = np.linspace(-max_angle, max_angle, sweep_count)
+            step_size = (2 * max_angle) / max(sweep_count - 1, 1)
+            jitter_std = 0.5 * step_size
+            sweep_angles = base_angles + np.random.normal(0, jitter_std, size=sweep_count)
+        else:
+            sweep_angles = np.array([], dtype=np.float64)
+            jitter_std = 0.0
 
         print(f"    Centroid sim: [{cx_sim:.4f}, {cy_sim:.4f}], radius={radius:.4f}, "
-              f"{len(all_angles)} angular steps -> {len(all_angles)*4} total poses", flush=True)
+              f"{num_deltas} poses (1 origin + {sweep_count} sweep), "
+              f"jitter std={np.degrees(jitter_std):.2f}°", flush=True)
 
         randomize_radius = self.config["randomize_radius"]
         randomize_torso = self.config["randomize_torso"]
@@ -347,14 +364,22 @@ class CircularTrajectorySampler:
         torso_std = self.config["torso_noise_std"]
         torso_clamp = self.config["torso_noise_clamp"]
 
-        lateral_range = 0.05         # ±5 cm
-        orient_range = np.radians(5.0)  # ±5 deg
+        lateral_range = self.config["lateral_range"]
+        orient_range = np.radians(self.config["orient_range_deg"])
 
-        poses = []
-        for delta_angle in all_angles:
+        # Clean origin reference pose (robot at sim origin, facing centroid)
+        yaw_at_origin = origin_yaw - cam_yaw_offset
+        origin_pose = (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, float(np.sin(yaw_at_origin / 2)), float(np.cos(yaw_at_origin / 2))],
+            original_torso,
+            [0.0, 0.0, 0.0, 0.0],
+        )
+        poses = [origin_pose]
+
+        for delta_angle in sweep_angles:
             angle = start_angle + delta_angle
 
-            # Radius randomization: radial offset
             r = radius
             if randomize_radius:
                 noise = np.clip(np.random.normal(0, radius_std), -radius_clamp, radius_clamp)
@@ -362,56 +387,174 @@ class CircularTrajectorySampler:
 
             bx_sim = cx_sim + r * np.cos(angle)
             by_sim = cy_sim + r * np.sin(angle)
-            yaw = np.arctan2(cy_sim - by_sim, cx_sim - bx_sim) - cam_yaw_offset
+            yaw_base = np.arctan2(cy_sim - by_sim, cx_sim - bx_sim) - cam_yaw_offset
 
-            # Torso randomization
             torso = original_torso
             dtorso = 0.0
             if randomize_torso:
                 dtorso = np.clip(np.random.normal(0, torso_std), -torso_clamp, torso_clamp)
                 torso = original_torso + dtorso
 
-            # Base delta reference values
-            dyaw_from_origin = yaw - (origin_yaw - cam_yaw_offset)
-
-            # Lateral direction perpendicular to robot heading (robot's left)
-            lat_x = -np.sin(yaw)
-            lat_y = np.cos(yaw)
-
-            # Sample perturbations once; reuse across variants 2, 3, 4
             dy_lat = np.random.uniform(-lateral_range, lateral_range)
+            lat_x = -np.sin(yaw_base)
+            lat_y = np.cos(yaw_base)
+            bx = bx_sim + lat_x * dy_lat
+            by = by_sim + lat_y * dy_lat
+
             dyaw_orient = np.random.uniform(-orient_range, orient_range)
+            yaw = yaw_base + dyaw_orient
 
-            # --- Variant 1: base pose ---
-            pos1 = [float(bx_sim), float(by_sim), 0.0]
-            quat1 = [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
-            bd1 = [round(float(bx_sim), 6), round(float(by_sim), 6),
-                   round(float(dtorso), 4), round(float(dyaw_from_origin), 6)]
-            poses.append((pos1, quat1, torso, bd1))
+            pos = [float(bx), float(by), 0.0]
+            quat = [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
 
-            # --- Variant 2: lateral shift only ---
-            bx_lr = bx_sim + lat_x * dy_lat
-            by_lr = by_sim + lat_y * dy_lat
-            pos2 = [float(bx_lr), float(by_lr), 0.0]
-            bd2 = [round(float(bx_lr), 6), round(float(by_lr), 6),
-                   round(float(dtorso), 4), round(float(dyaw_from_origin), 6)]
-            poses.append((pos2, quat1, torso, bd2))
-
-            # --- Variant 3: orientation change only ---
-            yaw3 = yaw + dyaw_orient
-            quat3 = [0.0, 0.0, float(np.sin(yaw3 / 2)), float(np.cos(yaw3 / 2))]
-            dyaw3 = yaw3 - (origin_yaw - cam_yaw_offset)
-            bd3 = [round(float(bx_sim), 6), round(float(by_sim), 6),
-                   round(float(dtorso), 4), round(float(dyaw3), 6)]
-            poses.append((pos1, quat3, torso, bd3))
-
-            # --- Variant 4: both lateral shift and orientation change ---
-            bd4 = [round(float(bx_lr), 6), round(float(by_lr), 6),
-                   round(float(dtorso), 4), round(float(dyaw3), 6)]
-            poses.append((pos2, quat3, torso, bd4))
+            dyaw_from_origin = yaw - (origin_yaw - cam_yaw_offset)
+            base_delta = [round(float(bx), 6), round(float(by), 6),
+                          round(float(dtorso), 4), round(float(dyaw_from_origin), 6)]
+            poses.append((pos, quat, torso, base_delta))
 
         print(f"    Generated {len(poses)} trajectory poses", flush=True)
         return poses
+
+    # ------------------------------------------------------------------
+    # Analytical cam deltas (no OmniGibson)
+    # ------------------------------------------------------------------
+
+    def _compute_analytical_cam_deltas(self, poses):
+        """Compute cam_deltas analytically from base poses, no simulator needed.
+
+        Assumption: camera is rigidly mounted at the base origin with optical
+        forward aligned to base forward (no pitch/roll, no mount offset). The
+        resulting deltas are in the origin camera's optical frame and follow
+        the same `[tx, ty, tz, rx, ry, rz]` format as the OG-measured ones —
+        consumable by `render_cam_delta_nvs.py`.
+
+        Quality: close enough for iterating on sampling strategy and previewing
+        gsplat renders. Validate against an OG run if you need calibrated cam
+        offsets / head tilt.
+        """
+        pos_0, quat_0, torso_0, _ = poses[0]
+        bx_0, by_0, _ = pos_0
+        yaw_0 = 2.0 * np.arctan2(quat_0[2], quat_0[3])
+        cos_0, sin_0 = np.cos(yaw_0), np.sin(yaw_0)
+
+        cam_deltas = []
+        for pos, quat, torso, _ in poses:
+            bx, by, _ = pos
+            yaw = 2.0 * np.arctan2(quat[2], quat[3])
+
+            dx_w = bx - bx_0
+            dy_w = by - by_0
+            dz_w = torso - torso_0
+
+            # Rotate world delta into origin base frame
+            dx_b = cos_0 * dx_w + sin_0 * dy_w
+            dy_b = -sin_0 * dx_w + cos_0 * dy_w
+
+            # Base frame → optical frame (optical forward = base forward)
+            tx_opt = -dy_b
+            ty_opt = -dz_w
+            tz_opt = dx_b
+
+            # World-Z yaw → optical Y rotation (negated)
+            ry_opt = -float(np.degrees(yaw - yaw_0))
+
+            cam_deltas.append([
+                round(float(tx_opt), 6),
+                round(float(ty_opt), 6),
+                round(float(tz_opt), 6),
+                0.0,
+                round(ry_opt, 6),
+                0.0,
+            ])
+        return cam_deltas
+
+    # ------------------------------------------------------------------
+    # Sampled-position visualization
+    # ------------------------------------------------------------------
+
+    def _save_positions_viz(self, poses, cam_positions_sim, centroid_sim, helpers, demo_name):
+        """Top-down scatter of sampled positions + table footprint + distance rings + scale bar."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle, Circle
+        from matplotlib.transforms import Affine2D
+
+        base_x = [p[0][0] for p in poses]
+        base_y = [p[0][1] for p in poses]
+        yaws = [2.0 * np.arctan2(p[1][2], p[1][3]) for p in poses]
+
+        cam_x = [float(p[0]) for p in cam_positions_sim]
+        cam_y = [float(p[1]) for p in cam_positions_sim]
+
+        fig, ax = plt.subplots(figsize=(9, 9))
+
+        # Table footprint (rotated rectangle)
+        table_pos = helpers["table_pos"]
+        table_yaw = helpers["table_yaw"]
+        tlen, twid = self.config["table_dims"]
+        rect = Rectangle((-tlen / 2, -twid / 2), tlen, twid,
+                         linewidth=1.2, edgecolor="saddlebrown",
+                         facecolor="burlywood", alpha=0.35, zorder=1,
+                         label=f"table ({tlen:.1f}×{twid:.1f} m)")
+        transform = (Affine2D().rotate(table_yaw)
+                     .translate(table_pos[0], table_pos[1]) + ax.transData)
+        rect.set_transform(transform)
+        ax.add_patch(rect)
+
+        # Distance rings from robot origin (10, 20, 30, 40 cm); label each at a
+        # different angle so labels don't stack along the +x axis.
+        ring_radii = [0.1, 0.2, 0.3, 0.4]
+        label_angles_deg = [200, 220, 240, 260]
+        for r, ang_deg in zip(ring_radii, label_angles_deg):
+            ax.add_patch(Circle((0.0, 0.0), r, fill=False, linestyle="--",
+                                edgecolor="gray", linewidth=0.7, alpha=0.6, zorder=1))
+            ang = np.radians(ang_deg)
+            ax.text(r * np.cos(ang), r * np.sin(ang), f"{int(r*100)}cm",
+                    fontsize=7, color="gray", ha="center", va="center", alpha=0.85,
+                    bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.7))
+
+        # Samples
+        ax.scatter(base_x, base_y, c=range(len(base_x)), cmap="viridis",
+                   s=28, alpha=0.85, label="base positions (ordered by sample idx)", zorder=3)
+        ax.scatter(cam_x, cam_y, c="tab:orange", s=12, alpha=0.7, marker="x",
+                   label="camera positions (from OG)", zorder=3)
+        ax.scatter([centroid_sim[0]], [centroid_sim[1]], c="red", marker="*",
+                   s=320, zorder=5, label="object centroid")
+        ax.scatter([0.0], [0.0], c="green", marker="s", s=90, zorder=5,
+                   label="robot origin (sim)")
+
+        # Heading arrows
+        arrow_len = 0.06
+        for x, y, yaw in zip(base_x, base_y, yaws):
+            ax.arrow(x, y, arrow_len * np.cos(yaw), arrow_len * np.sin(yaw),
+                     head_width=0.015, head_length=0.02, fc="steelblue",
+                     ec="steelblue", alpha=0.35, length_includes_head=True, zorder=2)
+
+        ax.set_xlabel("x (m, sim)")
+        ax.set_ylabel("y (m, sim)")
+        ax.set_title(f"{demo_name}: sampled positions (top-down)")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.grid(True, alpha=0.25)
+        ax.legend(loc="upper left", fontsize=8, framealpha=0.9)
+
+        # Scale bar in lower-left corner of axes (20 cm reference)
+        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+        bar_len = 0.2
+        pad_x = (xlim[1] - xlim[0]) * 0.04
+        pad_y = (ylim[1] - ylim[0]) * 0.04
+        bx0 = xlim[0] + pad_x
+        by0 = ylim[0] + pad_y
+        ax.plot([bx0, bx0 + bar_len], [by0, by0], color="black", linewidth=3, zorder=6)
+        ax.text(bx0 + bar_len / 2, by0 + pad_y * 0.3, "20 cm",
+                ha="center", va="bottom", fontsize=9, color="black", zorder=6)
+
+        vis_dir = os.path.join(self.config["out_dir"], "visualizations")
+        os.makedirs(vis_dir, exist_ok=True)
+        vis_path = os.path.join(vis_dir, f"{demo_name}_sampled_positions.png")
+        plt.savefig(vis_path, dpi=110, bbox_inches="tight")
+        plt.close(fig)
+        print(f"    Saved sampled-positions viz: {vis_path}", flush=True)
 
     # ------------------------------------------------------------------
     # OG rendering loop
@@ -420,7 +563,7 @@ class CircularTrajectorySampler:
     def _render_trajectory(self, sess, poses, helpers, demo_name):
         """Render trajectory in OG, compute cam deltas from actual poses.
 
-        Returns (base_deltas, cam_deltas, video_frames).
+        Returns (base_deltas, cam_deltas, video_frames, cam_positions_sim).
         """
         import torch as th
 
@@ -435,6 +578,7 @@ class CircularTrajectorySampler:
         base_deltas = []
         cam_deltas = []
         video_frames = []
+        cam_positions_sim = []
 
         origin_cam_pos = None
         origin_cam_quat = None
@@ -483,6 +627,7 @@ class CircularTrajectorySampler:
 
             base_deltas.append(base_delta)
             cam_deltas.append(cam_delta)
+            cam_positions_sim.append(pC.tolist())
 
             # Capture observations
             r_obs = _get_obs_dict(cam.get_obs())
@@ -495,7 +640,7 @@ class CircularTrajectorySampler:
                 print(f"    Pose {i:3d}/{len(poses)-1}: "
                       f"pos=[{pos[0]:.3f}, {pos[1]:.3f}], torso={torso:.3f}", flush=True)
 
-        return base_deltas, cam_deltas, video_frames
+        return base_deltas, cam_deltas, video_frames, cam_positions_sim
 
     # ------------------------------------------------------------------
     # Collage GIF
@@ -561,13 +706,16 @@ class CircularTrajectorySampler:
 
         # Generate trajectory poses
         poses = self._generate_trajectory_poses(
-            centroid_sim, helpers["cam_yaw_offset"], helpers["original_torso"],
+            demo_name, centroid_sim, helpers["cam_yaw_offset"], helpers["original_torso"],
         )
 
         # Render trajectory
-        base_deltas, cam_deltas, video_frames = self._render_trajectory(
+        base_deltas, cam_deltas, video_frames, cam_positions_sim = self._render_trajectory(
             sess, poses, helpers, demo_name,
         )
+
+        # Save sampled-positions viz before sorting (so arrows/colors match sample order)
+        self._save_positions_viz(poses, cam_positions_sim, centroid_sim, helpers, demo_name)
 
         # Sort cam deltas by ascending distance of base position from origin
         if base_deltas:

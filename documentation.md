@@ -68,7 +68,9 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Args**: `--render_train`, `--render_paste`, `--turntable_frames`, `--offset_frames`, `--background_dir`, `--poses`, `--wandb_project`
 
 **`test_composed_novel_view_synthesis.py`** - Composed scene+object NVS
-- **Args**: `--scene_checkpoint`, `--scene_colmap_dir`, `--scene_images_dir`, `--object_ckpt`, `--object_data_dir`, `--object_poses`, `--start_stop_json`, `--orbit_radius` (1.0), `--orbit_angle` (15.0), `--orbit_axis`, `--offset_horiz` (0.2), `--offset_vert` (0.2), `--reconstruction`, `--recon_sample_rate`
+- **Config**: `--config <yaml>` (YAML config file, same pattern as `render_cam_delta_nvs.py`). All fields can be overridden via CLI args.
+- **Config fields**: `scene_checkpoint`, `scene_colmap_dir`, `scene_images_dir`, `object_ckpt`, `object_data_dir`, `object_poses`, `start_stop_json`, `out_dir`, `demo_names`, `orbit_frames` (30), `orbit_radius` (3.0), `orbit_angle` (15.0), `orbit_axis` (world_y), `offset_frames` (30), `offset_horiz` (1.0), `offset_vert` (0.5), `fps` (5), `save_frames`, `no_collage`, `reconstruction`, `recon_sample_rate` (10), `wandb_project`, `wandb_run_name`, `log_wandb`
+- **Example config**: `configs/config_composed_nvs_example.yaml`
 - **Output**: Orbit/offset videos per demo, reconstruction videos, logged to wandb
 - **Orbit**: Scene-centric (focal point along camera forward axis), identical to `render_scene_train_set.py`
 
@@ -108,13 +110,13 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **How it works**:
   1. Invokes `compute_centroids.py` (gsplat_wg subprocess) to get object centroids per demo
   2. Connects to OG RPC server, loads joint states from H5 files
-  3. For each demo: sets up OG scene (joints, table, cameras), generates CW+ACW circular sweep around centroid (single round), renders robot + topdown views at each pose
+  3. For each demo: sets up OG scene (joints, table, cameras); generates a single circular sweep around centroid with uniform angular spacing on [-max_angle, +max_angle] plus Gaussian jitter (std = 0.5 × step size) per sample. Each sample gets independent ±`lateral_range` lateral + ±`orient_range_deg` yaw perturbations (defaults: 0.05 m, 5.0 deg). `np.random` is seeded with `hash(demo_name)` so each demo gets a distinct reproducible random stream. Renders robot + topdown views at each pose.
   4. Computes cam deltas from actual OG camera poses (more accurate than analytical)
   5. Optional per-step radius randomization: N(0, 1.5cm) clamped ±5cm (radial base offset)
   6. Optional per-step torso randomization: N(0, 1.5cm) clamped ±5cm
 - **Base delta format**: `[dx, dy, dtorso, dyaw]` — XY displacement in sim world, torso lift value, yaw to face object
 - **Cam delta format**: `[tx, ty, tz, rx, ry, rz]` — translation in optical frame, rotation as Euler xyz degrees (from actual OG camera poses)
-- **Output**: `out_dir/circular_traj_deltas.json` (per-demo centroid + base_deltas + cam_deltas), `out_dir/visualizations/{demo}_centroid_vis.png`, `out_dir/visualizations/{demo}_trajectory_collage.gif`
+- **Output**: `out_dir/circular_traj_deltas.json` (per-demo centroid + base_deltas + cam_deltas), `out_dir/visualizations/{demo}_centroid_vis.png`, `out_dir/visualizations/{demo}_sampled_positions.png` (top-down scatter of sampled base + camera positions + centroid), `out_dir/visualizations/{demo}_trajectory_collage.gif`
 - **Prerequisites**: OG RPC server running in tmux: `conda run -n behavior python tiago_topdown_rpc_server.py --port 5558`
 - **Usage**:
   ```bash
@@ -127,6 +129,73 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
     --config configs/circular_traj_config.yaml \
     [--demo_names demo_21] [--num_deltas 100] \
     [--randomize_radius] [--randomize_torso]
+  ```
+
+**`visualize_circular_sampler.py`** - Standalone viz for sampled base positions (no OmniGibson)
+- **Env**: any env with `numpy`, `matplotlib`, `scipy`, `PyYAML` (e.g., `gsplat_wg`)
+- **Input**: Same YAML config as `circular_trajectory_sampler.py` + a precomputed `centroids.json`
+- **What it does**: Reuses `CircularTrajectorySampler._generate_trajectory_poses` and `_save_positions_viz` to regenerate poses and render the top-down PNG (base positions + centroid + table + distance rings + scale bar). Skips OG camera positions since it doesn't run the simulator.
+- **Args**: `--config` (required), `--centroids_json` (default `{out_dir}/centroids.json`), `--demo_names`, `--num_deltas`, `--max_angle_deg`, `--randomize_radius`, `--randomize_torso`, `--cam_yaw_offset_deg` (default 0)
+- **Usage**:
+  ```bash
+  python visualize_circular_sampler.py \
+    --config configs/circular_traj_mar_28_from_prev.yaml \
+    --demo_names demo_0
+  ```
+- **Use case**: Iterate on sampling strategy (angular spacing, jitter std, perturbation ranges) and plot styling without spinning up the OG server.
+
+**`circular_trajectory_sampler_ikaligned.py`** - ik_pipeline-aligned variant of the circular sampler
+- **Env**: `behavior` (OmniGibson RPC client); invokes `compute_centroids.py` in `gsplat_wg` as subprocess
+- **Purpose**: Same sampling behavior as `circular_trajectory_sampler.py`, but produces `cam_deltas` that are numerically aligned with `/data/sateesh/3D-moma/3dmoma-action-generation/ik_pipeline.py`, so the output JSON can be fed directly into the IL generation + `render_cam_delta_nvs.py` pipeline without recalibration.
+- **Key differences vs. circular_trajectory_sampler.py**:
+  1. Asserts/documents the expected camera intrinsics (`K_ros`, `cam_resolution` config keys, defaulting to ik_pipeline's 480p preset). Server must be booted with matching defaults.
+  2. **Two-pass torso→cam offset** measured once per run before the per-pose loop (ik_pipeline lines 423-441). Scaled by each pose's `dz_torso` and added into `total_world_delta`. When `randomize_torso=false`, the term is zero — safe to always run.
+  3. **Near-zero clipping** on emitted cam_deltas (`|v| < 1e-4 → 0`), matching ik_pipeline.
+  4. **Fixed origin cam pose across demos** (instance-level, set on the first demo's first pose). Gate via `use_fixed_origin_across_demos` config flag (default `true`).
+- **New config keys**: `K_ros`, `cam_resolution` ([h,w]), `use_fixed_origin_across_demos`, `torso_probe_delta` (probe used for the two-pass offset, default 0.05 m), `thumbnails_dir` (optional — path to a thumbnails root produced by `render_sampled_thumbnails.py`).
+- **New CLI flags**: `--thumbnails_dir`, `--use_fixed_origin_across_demos` (in addition to all flags of the base sampler).
+- **Plot**: the emitted `{out_dir}/visualizations/{demo}_sampled_positions.png` is **zoomed to the camera sample region** with a full-world inset in the corner (table + centroid + zoom-window marker). When `thumbnails_dir` is provided, ~12 evenly-spaced rendered thumbnails are overlaid along their sampled base positions.
+- **Usage**:
+  ```bash
+  conda run -n behavior python circular_trajectory_sampler_ikaligned.py \
+    --config configs/circular_traj_mar_28_from_prev.yaml \
+    [--demo_names demo_0] [--thumbnails_dir /path/to/thumbnails]
+  ```
+
+**`visualize_circular_sampler_ikaligned.py`** - Standalone viz for the ik-aligned sampler (no OmniGibson)
+- Mirrors `visualize_circular_sampler.py` but imports `CircularTrajectorySamplerIKAligned`. Supports `--thumbnails_dir` so you can preview the plot with rendered thumbnails overlaid before running OG. Analytical cam_deltas still skip the torso→cam offset term; see the ikaligned sampler docstring for calibration limits.
+
+**`plot_combined_two_sets.py`** - Per-demo overlay of two `cam_deltas` JSONs on one top-down plot
+- **Purpose**: Compare an older "set A" (e.g. `circular_cam_deltas_v4.json` produced by `circular_trajectory_sampler_ikaligned.py`) against a new "set B" (e.g. output of `replay_base_deltas_through_og.py`) in the same sim frame, so you can see where the new samples sit relative to the original sweep.
+- **Inputs**: `--config` (YAML, for `table_dims`), `--json_a` (filtered by `--max_norm_a`, default 0.20 m L2 on `cam_delta` translation — origin idx 0 always preserved), `--json_b` (plotted in full).
+- **Visual style**: set A = viridis dots + steelblue arrows (current per-demo style); set B = `darkorange` X markers + `darkorange` arrows; shared origin = crimson ring; centroid = red star. Landscape 14×9 canvas.
+- **Thumbnails**: `--thumbnails_dir` enables tiered thumbnail overlay (origin big, 2 angular extremes medium, 4 middle small) from set A's retained samples, keyed by original sample index in `{thumbnails_dir}/{demo}/index.json`.
+- **Output**: one PNG per demo at `{out_dir}/{demo}_combined.png`; `out_dir` defaults to `{dirname(json_b)}/visualizations_combined`, overridable with `--out_dir`.
+- **Usage**:
+  ```bash
+  /data/sateesh/miniconda3/bin/conda run -n behavior \
+    python plot_combined_two_sets.py \
+      --config configs/circular_traj_apr_12.yaml \
+      --json_a /.../circular_traj_apr_12/circular_cam_deltas_v4.json \
+      --json_b /.../small_deltas_viewpoint2_replay/cam_deltas.json \
+      --max_norm_a 0.20 \
+      --thumbnails_dir /.../circular_traj_apr_12/thumbnails
+  ```
+
+**`render_sampled_thumbnails.py`** - Render low-res scene+object thumbnails at sampled cam_deltas
+- **Env**: `gsplat3` (requires `CUDA_HOME=/lusr/cuda-12.1.1`). Scene checkpoint loaded via `nerfbaselines.load_checkpoint`; object via `load_runner`.
+- **Input**: Same YAML config as the circular sampler (for `scene_*`, `object_*`, `start_stop_json`, `out_dir`) + a per-demo `cam_deltas.json` (e.g., `circular_traj_deltas.json`).
+- **What it does**: For each demo, picks the earliest frame with both scene and object poses, computes `T_WO` once, applies each `cam_delta` to that reference scene pose via `apply_cam_delta`, renders scene+object via `render_composed_frame_with_depth`, downsamples to a thumbnail. Skips robot/IK — purely a visualization preview.
+- **Args**: `--config` (required), `--cam_deltas_json` (default `{out_dir}/circular_traj_deltas.json`), `--thumbnails_subdir` (`thumbnails`), `--thumb_size` (160), `--max_deltas` (subsample), `--demo_names`, `--delta_scale`, `--skip_existing`.
+- **Output**: `{out_dir}/thumbnails/{demo}/delta_{i:03d}.png` + `{out_dir}/thumbnails/{demo}/index.json` (maps `i → base_delta, cam_delta, path`). Consumed directly by the ikaligned sampler/viz when `thumbnails_dir` is set.
+- **Usage**:
+  ```bash
+  CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \
+    /data/sateesh/miniconda3/bin/conda run -n gsplat3 \
+    python render_sampled_thumbnails.py \
+      --config configs/circular_traj_mar_28_from_prev.yaml \
+      --cam_deltas_json /path/to/circular_traj_deltas.json \
+      --max_deltas 40
   ```
 
 **`compute_centroids.py`** - Object centroid computation via gsplat depth + segmentation masks
@@ -227,16 +296,42 @@ Maps demo names to `[man_start, man_end, nav_end, end_exclusive]`
 
 ## Data Utilities
 
+### `data/generate_initial_video_parallel.sh`
+End-to-end pipeline that generates videos, extracts IL frames, merges videos, extracts padded frames, generates H5 files, and runs `create_dataset.py` for a given input directory of raw H5 demos.
+
+- **Input**: Directory of raw `demo_*.h5` files
+- **Output**: `output_root/` with `videos/`, `il_frames_start_end/`, `il_frames_padded/`, `original_il_data/`, `processed_il_data/`, `processed_il_vis/`, `start_end_frames.json`, `global_start_end_frames.json`, `merged.mp4`
+- **Resume**: Each sub-step has skip logic for already-processed demos (except `create_dataset.py` which overwrites)
+- **Usage**:
+  ```bash
+  conda activate wg
+  bash pipeline_scripts/data/generate_initial_video_parallel.sh <input_dir> <output_root_dir> [workers]
+  ```
+
+### `data/create_dataset.py`
+Preprocesses individual demo H5 files into grouped, training-ready H5 datasets. Resizes images to 224x224, center-crops non-square images, converts `tiago_head_image` from BGR to RGB, normalizes depth, and slices to single-hand actions.
+
+- **Input**: Directory of per-demo H5 files (from `generate_h5_files.py`)
+- **Output**: Grouped H5 file(s) `data_N_to_M.h5` with preprocessed observations
+- **Args**: `--data_path`, `--save_path`, `--group_size` (default 100), `--vis_dir` (optional: save 5 sample 224x224 frames every 5th demo), `--render` (live display)
+- **Usage**:
+  ```bash
+  python data/create_dataset.py --data_path <original_il_data> --save_path <processed_il_data> \
+    [--vis_dir <vis_output>] [--group_size 100]
+  ```
+
 ### `data/merge_preprocessed_folders.py`
 Merge two mutually exclusive preprocessed folders (output of `generate_initial_video_parallel.sh`) into a single unified folder using symlinks — no frame data is copied.
 
 - **Input**: Two preprocessed folders, each containing `start_end_frames.json`, `global_start_end_frames.json`, `il_frames_padded/demo_*/`, `videos/demo_*.mp4`
 - **Output**: `out_dir/` with:
   - `meta.json` — maps each merged demo → `{source_folder, original_demo}`
+  - `metadata.json` — merged nav/man classification (`{"nav": [...], "man": [...]}`)
   - `start_end_frames.json` — merged local indices (B demos renamed if conflict)
   - `global_start_end_frames.json` — A entries unchanged; B entries shifted by A's total frame count
   - `il_frames_padded/demo_*/` — directory symlinks to original source dirs
   - `videos/demo_*.mp4` — file symlinks to original source videos
+  - Globally-indexed dirs (`merged_demos_*`, `scene_masks`, `shared_frames_*`) — symlinked with offset-renamed filenames
 - **Demo renaming**: if B's `demo_N` names clash with A's, B's demos are remapped sequentially after A's max index
 - **Usage**:
   ```bash
@@ -253,6 +348,38 @@ Merge two mutually exclusive preprocessed folders (output of `generate_initial_v
   "demo_2": {"source_folder": "/abs/path/to/folder_b", "original_demo": "demo_0"}
 }
 ```
+
+### `register_colmap.py`
+Register frames from one or more new viewpoints into an existing COLMAP sparse model in a single pass. Automates the cross-registration workflow from `documentation_colmap_registration.md`.
+
+- **Input**: Existing scene_colmap dir (with `colmap/sparse/0/`, `colmap/database.db`), one or more viewpoint specs
+- **Steps**: Creates combined frames dir → COLMAP feature extraction → vocab tree matching → image registration → post-process (remove base model frames, strip prefix)
+- **Conda env**: `colmap-env`
+- **Args**:
+  - `--existing_model` — path to existing scene_colmap dir
+  - `--viewpoints` — one or more specs in format `prefix:frames_dir:homo_path[:offset]` (offset is the global frame number offset applied when renaming frames in post-processing, default 0)
+  - `--out_dir` — output workspace directory
+  - `--gpu` — GPU index (default 0)
+  - `--sparse_idx` — sparse model index (default 0)
+  - `--vocab_tree` — path to vocab tree binary
+- **Output**: `out_dir/sparse_final/` — COLMAP model with only the newly registered frames (prefix stripped, global offsets applied)
+- **Usage**:
+  ```bash
+  # Single viewpoint
+  conda run -n colmap-env python register_colmap.py \
+    --existing_model /path/to/scene_colmap \
+    --viewpoints vp1:/path/to/shared_frames_merged:/path/to/homo90.txt:0 \
+    --out_dir /path/to/output --gpu 0
+
+  # Multiple viewpoints with global offsets
+  conda run -n colmap-env python register_colmap.py \
+    --existing_model /path/to/scene_colmap \
+    --viewpoints \
+      vp1:/path/to/vp1/shared_frames_merged:/path/to/vp1/homo90.txt:0 \
+      vp2:/path/to/vp2/shared_frames_merged:/path/to/vp2/homo90.txt:24995 \
+      vp3:/path/to/vp3/shared_frames_merged:/path/to/vp3/homo90.txt:36427 \
+    --out_dir /path/to/output --gpu 0
+  ```
 
 ### `data/test_merge_preprocessed_folders.py`
 Regression test for `merge_preprocessed_folders.py`. Creates two 2-demo subsets from an existing preprocessed folder, merges them, and verifies all outputs.
@@ -333,11 +460,9 @@ python test_object_gsplat.py \
 # Composed NVS
 CUDA_HOME=/lusr/cuda-12.1.1 conda run -n gsplat3 \
 python test_composed_novel_view_synthesis.py \
-  --scene_checkpoint <scene_ckpt> --scene_colmap_dir <scene_colmap> \
-  --scene_images_dir <scene_images> --object_ckpt <obj.pt> \
-  --object_data_dir <obj_data> --object_poses <obj.npz> \
-  --start_stop_json <frames.json> --out_dir <out> \
-  --orbit_frames 30 --orbit_radius 1.0 --offset_frames 30 --fps 10
+  --config configs/config_composed_nvs_example.yaml
+# Override specific values via CLI:
+#   --demo_names demo_0 demo_1 --orbit_angle 30
 
 # Circular trajectory sampler (OG-integrated, behavior env)
 # 1. Start OG server (tmux, free GPU)
@@ -348,6 +473,24 @@ conda run -n behavior python circular_trajectory_sampler.py \
   --config configs/circular_traj_config.yaml \
   [--demo_names demo_21] [--num_deltas 100] [--max_angle_deg 45] \
   [--randomize_radius] [--randomize_torso]
+
+# ik_pipeline-aligned variant (drop-in cam_deltas for the IL generation pipeline)
+conda run -n behavior python circular_trajectory_sampler_ikaligned.py \
+  --config configs/circular_traj_config.yaml \
+  [--demo_names demo_0] [--thumbnails_dir /path/to/thumbnails]
+
+# Preview rendered thumbnails at sampled cam_deltas (scene+object only, no robot)
+CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \
+  /data/sateesh/miniconda3/bin/conda run -n gsplat3 \
+  python render_sampled_thumbnails.py \
+    --config configs/circular_traj_config.yaml \
+    --cam_deltas_json /path/to/circular_traj_deltas.json \
+    --max_deltas 40
+
+# Standalone ik-aligned viz (no OG) with thumbnail overlay
+conda run -n gsplat_wg python visualize_circular_sampler_ikaligned.py \
+  --config configs/circular_traj_config.yaml \
+  --demo_names demo_0 --thumbnails_dir /path/to/thumbnails
 
 # Camera-delta NVS (scene + object + optional robot at perturbed poses)
 CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH conda run -n gsplat3 \
