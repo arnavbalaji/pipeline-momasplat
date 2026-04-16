@@ -2,7 +2,6 @@
 *.jpg
 *.npy
 *.mp4
-*.yaml
 *.bin
 *.json
 *.pyc
@@ -19,3 +18,5 @@ scratch_scripts/
 parallel_utils/
 tiago_gym/
 *.o
+utility_sripts/
+configs/
