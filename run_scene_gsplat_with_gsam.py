@@ -35,6 +35,7 @@ def main():
     nav_demo        = data_cfg.get('nav_demo', None)
     remove_list     = data_cfg.get('remove_list', None)
     colmap_dir_name = data_cfg.get('colmap_dir_name', 'scene_colmap')
+    colmap_subdir   = data_cfg.get('colmap_subdir', 'colmap')
 
     center_crop_colmap = cfg['params'].get('center_crop_colmap', False)
     homo_overlap       = cfg['params'].get('homo_overlap', None)
@@ -171,10 +172,13 @@ def main():
     # -------------------------------------------------------------------------
     if 'gsplat' not in skip:
         method = cfg['params'].get('method', 'wild-gaussians')
+        num_iterations = cfg['params'].get('num_iterations', None)
+        checkpoint = cfg['params'].get('checkpoint', None)
+        images_path = os.path.abspath(data_cfg.get('images_path', shared_frames_dir))
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
         data_arg = (
-            f"{colmap_out_path}/colmap"
-            f"#images_path={shared_frames_dir}"
+            f"{colmap_out_path}/{colmap_subdir}"
+            f"#images_path={images_path}"
             f"&sampling_masks_path={scene_masks_path}"
         )
         train_cmd = (
@@ -184,6 +188,10 @@ def main():
             f"--output {gsplat_output_dir} "
             f"--save-iters 5000::5000"
         )
+        if num_iterations is not None:
+            train_cmd += f" --set iterations={num_iterations}"
+        if checkpoint is not None:
+            train_cmd += f" --checkpoint {checkpoint}"
         run_step(
             "nerfbaselines_train",
             train_cmd,
@@ -200,11 +208,11 @@ def main():
     if 'interpolation' not in skip:
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
         interpolation_cmd = (
-            f"python3 /data/sateesh/3D-moma/gsplat/interpolate_frames.py "
-            f"--data_dir {colmap_out_path}/colmap "
+            f"python3 /data/sateesh/3D-moma/gsplat/interpolate_frames_with_outlier_detection.py "
+            f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "
-            f"--interpolate_to_end"
+            f"--interpolate_to_end --perc 0"
         )
         run_step(
             "interpolation",

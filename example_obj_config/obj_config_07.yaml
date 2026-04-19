@@ -1,0 +1,19 @@
+base: base_obj_config.yaml
+
+paths:
+  root_dir: "/data/sateesh/3D-moma/27th_feb_exp3_processed"
+  metadata_json: "metadata.json"
+  colmap_path: "scene_colmap"
+  intrinsics_json: "intrinsics.json"
+  il_frames_subdir: "il_frames_padded"
+
+params:
+  object_index: 0
+  iou_threshold: 0.7
+  skip: "filter vggt sim3"
+  use_ba: True
+  suffix: "fixed_intrinsics"
+  reference_frame_idx: "010476.png"
+  center_crop: True
+  nav_demo:  ["demo_1", "demo_4"]
+  max_reproj_error: 50

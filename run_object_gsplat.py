@@ -46,7 +46,7 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
 
-    CONDA = "/home/ec2-user/miniconda3/bin/conda"
+    CONDA = "/data/sateesh/miniconda3/bin/conda"
     env_prefix = (" ".join(f"{k}={v}" for k, v in extra_env.items()) + " ") if extra_env else ""
     if cuda_visible == "-1":
         full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 {CONDA} run --no-capture-output -n {env_name} {cmd}"
