@@ -50,11 +50,19 @@ def call_ik_pipeline(cfg, demo_names):
     if cfg.get("ik_debug", False):
         cmd.append("--debug")
     if cfg.get("ik_step") is not None:
-        cmd += ["--step", str(cfg["ik_step"])]
+        cmd += ["--debug_step", str(cfg["ik_step"])]
     if cfg.get("ik_overwrite", False):
         cmd.append("--overwrite")
     if cfg.get("ik_single_frame", False):
         cmd.append("--single_frame")
+
+    # Pass the EFS mirror of ik_root_out_dir so ik_pipeline can skip poses
+    # whose outputs were migrated to EFS by a prior orchestrator run.
+    efs_out_dir = cfg.get("efs_out_dir")
+    out_dir = cfg.get("out_dir")
+    if efs_out_dir and out_dir and efs_out_dir != out_dir:
+        rel = os.path.relpath(cfg["ik_root_out_dir"], out_dir)
+        cmd += ["--efs_root_out_dir", os.path.join(efs_out_dir, rel)]
 
     if cfg.get("use_rpc", True):
         cmd += [

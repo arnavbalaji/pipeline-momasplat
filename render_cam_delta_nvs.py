@@ -16,6 +16,7 @@ sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 import json
 import os
 import shutil
+import subprocess
 
 import cv2
 import h5py
@@ -91,6 +92,36 @@ def find_robot_delta_dir(robot_demo_dir, base_delta, tol=1e-3):
     if best_dir is not None and best_dist <= tol:
         return best_dir
     return None
+
+
+def _rsync_demo_from_efs(cfg, demo):
+    """Pull this demo's prior IK outputs from EFS to local before re-running IK.
+
+    The orchestrator moves local `out_dir` to `efs_out_dir` at the end of each
+    run and deletes local (see copytree/rmtree at end of main). On the next run,
+    local is empty — so IK would redo everything and the downstream compositor
+    would have no robot frames to read. Rsyncing the single demo we're about to
+    process restores the prior state for that demo only (avoids pulling the
+    full dataset for unrelated demos).
+
+    No-op when `efs_out_dir` is unset/equal to `out_dir`, or when EFS has no
+    prior output for this demo.
+    """
+    efs_out_dir = cfg.get("efs_out_dir")
+    out_dir = cfg.get("out_dir")
+    if not efs_out_dir or not out_dir or efs_out_dir == out_dir:
+        return
+    rel = os.path.relpath(cfg["ik_root_out_dir"], out_dir)
+    efs_demo_dir = os.path.join(efs_out_dir, rel, "rendered_robot", demo)
+    if not os.path.isdir(efs_demo_dir):
+        return
+    local_demo_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot", demo)
+    os.makedirs(local_demo_dir, exist_ok=True)
+    print(f"[INFO] rsync EFS -> local for {demo}: {efs_demo_dir} -> {local_demo_dir}", flush=True)
+    subprocess.run(
+        ["rsync", "-a", "--info=stats1", efs_demo_dir + "/", local_demo_dir + "/"],
+        check=True,
+    )
 
 
 def _check_ik_output(cam_deltas_path, rendered_robot_dir, demo_names):
@@ -520,11 +551,19 @@ def main():
                 #         len(os.listdir(demo_robot_dir)) > 0:
                 #     print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)
                 #     continue
+                if not cfg.get("ik_overwrite", False):
+                    _rsync_demo_from_efs(cfg, demo)
                 temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
                 with open(temp_json, "w") as f:
                     temp_data = {"base_deltas": per_demo_deltas[demo].get("base_deltas", [])}
                     if "cam_deltas" in per_demo_deltas[demo]:
                         temp_data["cam_deltas"] = per_demo_deltas[demo]["cam_deltas"]
+                    if "head_joints" in per_demo_deltas[demo]:
+                        temp_data["head_joints"] = per_demo_deltas[demo]["head_joints"]
+                    if "centroid_sim" in per_demo_deltas[demo]:
+                        temp_data["centroid_sim"] = per_demo_deltas[demo]["centroid_sim"]
+                    if "anchor_sim" in per_demo_deltas[demo]:
+                        temp_data["anchor_sim"] = per_demo_deltas[demo]["anchor_sim"]
                     json.dump(temp_data, f)
                 cfg_copy = dict(cfg)
                 cfg_copy["cam_deltas_json"] = temp_json
@@ -559,6 +598,9 @@ def main():
             ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
                 os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
             rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+            if not cfg.get("ik_overwrite", False):
+                for demo in demo_names:
+                    _rsync_demo_from_efs(cfg, demo)
             ik_complete = _check_ik_output(ik_cam_deltas_path, rendered_robot_dir, demo_names)
             if not cfg.get("ik_overwrite", False) and ik_complete:
                 print(f"[INFO] IK output already complete, skipping IK pipeline", flush=True)
