@@ -260,6 +260,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                 h5_writer = None
 
         try:
+            _pose_logged = False
             for frame_idx in tqdm(delta_frames, desc=f"  {demo_name} {delta_label}", leave=False):
                 # Get original poses
                 scene_c2w = scene_pose_dict[frame_idx]
@@ -273,6 +274,20 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
 
                 # Apply camera delta to scene pose
                 perturbed_pose34 = apply_cam_delta(scene_c2w[:3, :], cam_delta, delta_scale)
+
+                # Log poses passed to scene gsplat (first frame per delta, plus every frame concise)
+                np.set_printoptions(precision=4, suppress=True)
+                if not _pose_logged:
+                    print(f"\n[POSE-LOG] demo={demo_name} delta_label={delta_label} "
+                          f"cam_delta={np.asarray(cam_delta)} delta_scale={delta_scale}", flush=True)
+                    print(f"[POSE-LOG] frame={frame_idx} scene_c2w (original, 3x4):\n{scene_c2w[:3, :]}", flush=True)
+                    print(f"[POSE-LOG] frame={frame_idx} perturbed_pose34 -> scene gsplat:\n{perturbed_pose34}", flush=True)
+                    _pose_logged = True
+                else:
+                    t_orig = scene_c2w[:3, 3]
+                    t_pert = perturbed_pose34[:3, 3]
+                    print(f"[POSE-LOG] demo={demo_name} delta_label={delta_label} frame={frame_idx} "
+                          f"t_orig={t_orig} t_pert={t_pert} dt={t_pert - t_orig}", flush=True)
 
                 # Always render with depth for composed depth map
                 scene_bgr, scene_depth, obj_rgb, obj_alpha_arr, obj_depth = \

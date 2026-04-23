@@ -19,7 +19,10 @@ def call_ik_pipeline(cfg, demo_names):
         cfg: config dict (from render_cam_delta_nvs load_config_and_args)
         demo_names: list of demo names to process
     """
-    script = "ik_pipeline_rpc.py" if cfg.get("use_rpc", True) else "ik_pipeline.py"
+    if cfg.get("use_rpc", True):
+        script = cfg.get("ik_rpc_script", "ik_pipeline_rpc.py")
+    else:
+        script = "ik_pipeline.py"
     script_path = os.path.join(IK_BASE_DIR, script)
 
     cmd = [
@@ -50,7 +53,9 @@ def call_ik_pipeline(cfg, demo_names):
     if cfg.get("ik_debug", False):
         cmd.append("--debug")
     if cfg.get("ik_step") is not None:
-        cmd += ["--debug_step", str(cfg["ik_step"])]
+        # Local ik_pipeline.py uses --debug_step; RPC variants use --step.
+        step_flag = "--step" if script.startswith("ik_pipeline_rpc") else "--debug_step"
+        cmd += [step_flag, str(cfg["ik_step"])]
     if cfg.get("ik_overwrite", False):
         cmd.append("--overwrite")
     if cfg.get("ik_single_frame", False):

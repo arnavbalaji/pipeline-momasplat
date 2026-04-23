@@ -1,0 +1,83 @@
+scene_checkpoint: /mnt/efs/man_merged_3viewpoints_processed/gsplat_scene_finetuned/checkpoint-75000
+scene_colmap_dir: /mnt/efs/man_merged_3viewpoints_processed/scene_colmap_from_prev_v2/colmap_registered
+scene_images_dir: /mnt/efs/man_merged_3viewpoints_processed/scene_colmap_from_prev_v2/colmap_registered/images
+scene_poses: /mnt/efs/man_merged_3viewpoints_processed/scene_colmap_from_prev_v2/colmap_registered/scene_poses_interpolated.npz
+
+object_sources:
+  - object_ckpt: /mnt/efs/man_merged_3viewpoints_processed/object_gsplat_results_iou_0.7_obj_0_vp2_p2_0/ckpts/ckpt_59999_rank0.pt
+    object_data_dir: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp2_p2_0_all_0.7/
+    object_poses: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp2_p2_0_all_0.7/obj_poses_interpolated_smooth.npz
+  - object_ckpt: /mnt/efs/man_mar_28_viewpoint3_processed/object_gsplat_results_iou_0.7_obj_0_p7e_from_prev/ckpts/ckpt_59999_rank0.pt
+    object_data_dir: /mnt/efs/man_mar_28_viewpoint3_processed/filtered_obj_0p7e_from_prev_all_0.7/
+    object_poses: /mnt/efs/man_mar_28_viewpoint3_processed/filtered_obj_0p7e_from_prev_all_0.7/obj_poses_interpolated_smooth.npz
+  - object_ckpt: /mnt/efs/man_merged_3viewpoint_processed/object_gsplat_results_iou_0.7_obj_0_vp3_8d/ckpts/ckpt_59999_rank0.pt
+    object_data_dir: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp3_8d_all_0.7/
+    object_poses: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp3_8d_all_0.7/obj_poses_interpolated_smooth.npz
+  - object_ckpt: /mnt/efs/man_merged_3viewpoints_processed/object_gsplat_results_iou_0.7_obj_0_vp3_final/ckpts/ckpt_49999_rank0.pt
+    object_data_dir: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp3_final_all_0.7/
+    object_poses: /mnt/efs/man_merged_3viewpoints_processed/filtered_obj_0vp3_final_all_0.7/obj_poses_interpolated_smooth.npz
+
+start_stop_json: /mnt/efs/man_merged_3viewpoints_processed/global_start_end_frames.json
+cam_deltas_json: /home/ec2-user/pipeline-momasplat/test_128_no_anchor_deltas.json
+
+demo_names: []
+
+efs_out_dir: /home/ec2-user/pipeline-momasplat/test_no_head
+out_dir: /home/ec2-user/pipeline-momasplat/test_no_head
+
+obj_alpha: 1.0
+robot_alpha: 1.0
+fps: 5
+save_frames: true
+save_videos: true
+save_depth_npy: false
+depth_scale: 6.934
+delta_scale: 6.934
+
+source_h5_dir: /mnt/efs/man_merged_3viewpoints
+save_h5: false
+overwrite_h5: true
+wandb_project: 3dmoma_pipeline
+wandb_group: test_128_frame_diag
+wandb_run_name: test_128_frame_diag
+
+il_frames_dir: /mnt/efs/man_merged_3viewpoints_processed/il_frames_padded
+num_deltas: 100
+max_deltas: 5
+max_angle_deg: 30
+
+calib_cx: 960
+calib_cy: 540
+
+og_host: 127.0.0.1
+og_port: 5558
+
+h5_demo_dir: /mnt/efs/man_merged_3viewpoints
+
+render_robot: true
+ik_start_end_json: /mnt/efs/man_merged_3viewpoints_processed/start_end_frames.json
+use_rpc: true
+ik_conda_env: behavior
+ik_data_dir: /mnt/efs/man_merged_3viewpoints
+ik_root_out_dir: /home/ec2-user/pipeline-momasplat/test_no_head/robot_renderings
+cam_offset_json: /home/ec2-user/3dmoma-action-generation/cam_offsets/cam_offset_26th_feb.json
+ik_single_frame: false
+ik_debug: true
+ik_save_images: true
+ik_overwrite: true
+ik_skip: true
+ik_step: 10
+ik_real_scene: true
+ik_host: 127.0.0.1
+ik_port: 5556
+randomize_radius: true
+radius_noise_std: 0.015
+radius_noise_clamp: 0.05
+randomize_torso: false
+torso_noise_std: 0.015
+torso_noise_clamp: 0.05
+
+conda_bin: /home/ec2-user/miniconda3/bin/conda
+gsplat_env: gsplat_wg
+cuda_home: /usr/local/cuda-12.4
+gsplat_cuda_device: 0
