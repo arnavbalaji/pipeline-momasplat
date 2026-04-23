@@ -52,13 +52,18 @@ def build_pose_dict(npz_path):
     data = np.load(npz_path, allow_pickle=True)
     return {int(fi): c2w for fi, c2w in zip(data["frame_indices"], data["camtoworld"])}
 
-# Sim-to-COLMAP coordinate transform (from demo_21 first frame).
+# Sim-to-COLMAP coordinate transform. R fit on demo-21 first frame
+# (rotation residual median 1.34° across 119 demos, already near-optimal).
+# T refit from plane fit across all 27 148 COLMAP cam positions so the
+# cam-plane lands at sim_z ≈ 1.202 m (robot cam height). Original T put
+# the plane at sim_z ≈ 0.96 m, a 24 cm offset that showed up as
+# robot-vs-scene misalignment in composed frames.
 R_SIM_TO_COLMAP = np.array([
     [ 0.25604732,  0.96658476,  0.02269505],
     [ 0.29472547, -0.05537003, -0.95386098],
     [-0.92080067,  0.25098735, -0.29913949],
 ])
-T_SIM_TO_COLMAP = np.array([-2.74985498, 4.91813076, 7.84760498])
+T_SIM_TO_COLMAP = np.array([-2.78813192, 6.52689016, 8.35212658])
 
 
 def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_c2w_44):

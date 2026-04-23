@@ -10,7 +10,6 @@
 *.wandb
 *.txt
 debugging_scripts/
-claude_prompts/
 *.sh
 prev_codebase/
 wandb/

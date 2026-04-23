@@ -590,10 +590,53 @@ def main():
                 if os.path.isfile(demo_cam_deltas_path):
                     with open(demo_cam_deltas_path) as f:
                         ik_data = json.load(f)
-                    per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
-                    per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
-                    print(f"[INFO] Loaded {len(per_demo_deltas[demo]['cam_deltas'])} cam_deltas "
-                          f"from per-demo IK output for {demo}", flush=True)
+                    if cfg.get("cam_deltas_already_colmap", False):
+                        # Input JSON already has colmap-frame cam_deltas (e.g., from
+                        # colmap_deltas_from_sampler.py). Filter to the subset of
+                        # base_deltas that IK successfully processed, keep the
+                        # input's cam_deltas unchanged, and then overwrite the
+                        # IK-written cam_deltas.json so the on-disk state reflects
+                        # what the renderer actually applied (instead of IK's
+                        # sim-frame capture).
+                        ik_keys = set(
+                            tuple(round(float(v), 4) for v in bd)
+                            for bd in ik_data.get("base_deltas", [])
+                        )
+                        in_bd = per_demo_deltas[demo]["base_deltas"]
+                        in_cd = per_demo_deltas[demo]["cam_deltas"]
+                        kept = [
+                            (bd, cd) for bd, cd in zip(in_bd, in_cd)
+                            if tuple(round(float(v), 4) for v in bd) in ik_keys
+                        ]
+                        per_demo_deltas[demo]["base_deltas"] = [bd for bd, _ in kept]
+                        per_demo_deltas[demo]["cam_deltas"] = [cd for _, cd in kept]
+                        print(f"[INFO] {demo}: kept {len(kept)} colmap-frame cam_deltas "
+                              f"(filtered to IK-processed base_deltas)", flush=True)
+                        # Persist what we actually applied. Back up IK's sim-frame
+                        # JSON so the diagnostic record isn't lost.
+                        try:
+                            shutil.copy2(
+                                demo_cam_deltas_path,
+                                demo_cam_deltas_path + ".ik_sim_frame.json",
+                            )
+                            with open(demo_cam_deltas_path, "w") as _f:
+                                json.dump({
+                                    "frame": "colmap_opt_cam_local",
+                                    "reference": f"scene_c2w[{int(start_stop[demo][0])}]",
+                                    "base_deltas": [bd for bd, _ in kept],
+                                    "cam_deltas":  [cd for _, cd in kept],
+                                }, _f, indent=2)
+                            print(f"[INFO] {demo}: wrote colmap-frame cam_deltas -> "
+                                  f"{demo_cam_deltas_path} "
+                                  f"(sim-frame kept as .ik_sim_frame.json)", flush=True)
+                        except OSError as _e:
+                            print(f"[WARN] {demo}: could not rewrite cam_deltas.json: {_e}",
+                                  flush=True)
+                    else:
+                        per_demo_deltas[demo]["cam_deltas"] = ik_data.get("cam_deltas", [])
+                        per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                        print(f"[INFO] Loaded {len(per_demo_deltas[demo]['cam_deltas'])} cam_deltas "
+                              f"from per-demo IK output for {demo}", flush=True)
                 else:
                     # Fallback: global cam_deltas.json
                     ik_cam_deltas_out = cfg.get("ik_cam_deltas_out") or \

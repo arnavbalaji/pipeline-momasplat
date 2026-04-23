@@ -292,6 +292,118 @@ Maps demo names to `[man_start, man_end, nav_end, end_exclusive]`
 - **Poses**: Camera-to-world `[3, 4]`, saved as `.npz` with keys `image_names`, `camtoworld`
 - **Intrinsics**: `[fx, fy, cx, cy]`
 
+### Coordinate Frames
+
+Four frames interact across the pipeline. Staying consistent with their
+handedness, scale, and cam-local basis is load-bearing for cam-delta
+correctness; mis-applying any of them produces perceptible offsets
+(e.g. centroid projection drifting 100+ px off the object).
+
+| Frame | Axes | Cam-local basis | Units | Where used |
+|---|---|---|---|---|
+| **COLMAP world** | arbitrary (fit by SfM) | **OPT** — opencv optical: X-right, Y-down, Z-forward | COLMAP units (unitless; scene ≈ a few units across) | scene_poses_interpolated.npz, object obj_poses_*.npz, scene_c2w in gsplat, `centroid_world` in centroids.json |
+| **OG sim world** | Z-up, X-forward (OG default) | **USD** — OG camera convention: X-right, Y-up, Z-backward | meters | OG RPC cam pose (`cam.get_position_orientation()`), sampler's `cam_pos_local/cam_quat_local`, IK pipeline's `pC_A,qC_A` and `pc_B,qc_B`, `centroid_sim` |
+| **xtion ROS optical** | same physical cam as USD | **OPT** | meters | `robot.links["xtion_rgb_optical_frame"]` before `xtion_pose_to_cam_pose` flips to USD |
+| **Image pixel** | (u→right, v→down) | n/a | px | `projection_uv` in sampler JSON, `intrinsics.json` (1920×1080) |
+
+#### Cam-local basis flip
+
+```python
+FLIP = diag(1, -1, -1)     # USD → OPT, self-inverse
+```
+
+This is a 180° rotation about X; it flips Y (up↔down) and Z
+(forward↔backward) while keeping handedness. Applies ONLY to the
+cam-local axes — never to world axes.
+
+Converting a vector expressed in USD cam-local basis to OPT cam-local
+basis: `v_opt = FLIP @ v_usd`. Converting a rotation: `R_opt = FLIP @
+R_usd @ FLIP^T`.
+
+`ik_pipeline_rpc.py` uses this flip (`_USD_TO_OPT`) when emitting
+`cam_delta`; removing it silently leaves deltas in USD basis and the
+renderer (which expects OPT, to match scene_c2w) rotates around the
+wrong axes.
+
+#### Sim ↔ COLMAP world alignment (SIM3)
+
+A rigid-plus-scale transform, calibrated once on demo_21's first
+frame, fixed in [`compute_centroids.py:55-61`](compute_centroids.py#L55-L61):
+
+```python
+R_SIM_TO_COLMAP = 3x3 rotation  # ≈ 123° rotation; sim +Z maps to colmap −Y
+T_SIM_TO_COLMAP = 3-vector      # [-2.75, 4.92, 7.85]
+delta_scale     = 6.934         # sim-meters → COLMAP units
+```
+
+**Position**
+```
+pos_colmap = T_SIM_TO_COLMAP + delta_scale · R_SIM_TO_COLMAP @ pos_sim
+pos_sim    = R_SIM_TO_COLMAP^T · (pos_colmap − T_SIM_TO_COLMAP) / delta_scale
+```
+
+**Orientation** (cam-to-world; note the basis flip on the cam-local side)
+```
+R_cw_colmap_OPT = R_SIM_TO_COLMAP · R_cw_sim_USD · FLIP
+R_cw_sim_USD    = R_SIM_TO_COLMAP^T · R_cw_colmap_OPT · FLIP
+```
+
+**Projection is invariant** under this SIM3: projecting the centroid
+through either `(cam_sim, centroid_sim)` in sim world or
+`(SIM3(cam_sim), centroid_world)` in COLMAP world yields the same
+pixel (within rounding). This is why the sampler's `projection_uv`
+round-trips cleanly.
+
+#### Per-demo SIM3 residual
+
+`SIM3(·)` is NOT the alignment between OG sim and any given demo's
+COLMAP c2w. It is a single global fit. For demo_128 the residual
+between `SIM3(pC_A_sim @ anchor, H5 head)` and `scene_c2w[45958]` is
+≈ **24 cm in translation, 3.88° in rotation**. This residual is what
+breaks "Option A" — composing a sim-frame cam_delta onto
+`scene_c2w[F]`: you stack the residual onto the rotational part of
+the delta.
+
+Workaround: emit cam_delta relative to `scene_c2w[ref]` directly,
+using the sampler's `cam_pos_local/cam_quat_local` mapped into COLMAP
+via SIM3. See [`colmap_deltas_from_sampler.py`](colmap_deltas_from_sampler.py)
+and `cam_deltas_already_colmap: true` in the renderer config. Applied
+to `scene_c2w[ref]` via the existing `apply_cam_delta` path, the
+reconstructed cam pose equals `SIM3(sampler_cam_sim)` exactly — no
+SIM3 at render time.
+
+#### cam_delta schema
+
+6-element `[tx, ty, tz, rx, ry, rz]` in **cam-local OPT basis** of
+the "before" reference cam pose.
+
+- `tx, ty, tz` — **metric** meters. Renderer multiplies by
+  `delta_scale` to convert to COLMAP units.
+- `rx, ry, rz` — degrees, extrinsic XYZ Euler (scipy's
+  `Rotation.as_euler("xyz", degrees=True)`).
+- Renderer applies as `T_new = T_before @ [R_delta | t_delta·scale]`.
+
+For the post-processor output, the reference cam is
+`scene_c2w[man_start]` (COLMAP frame); for the sampler's raw output
+the reference is `pC0_sim` (sim frame) — mixing them produces the
+residual-amplified errors above.
+
+#### Reference-frame bookkeeping
+
+- Sampler start index: `start_idx = start_end_frames[demo][0] -
+  start_end_frames[demo][2]` (h5-local). `probe_frames_after_start:
+  [N]` → probe frame = `start_idx + N`.
+- IK pipeline start index: `start_idx = start_end_frames[demo][0]`
+  (raw). `ik_start_index_offset: N` → `gen_start_idx = start_idx +
+  N`.
+- These **differ** — sampler's start is offset by `ss[2]`. Aligning
+  both to demo man_start (h5 152 for demo_128) needs:
+  sampler `probe_frames_after_start: [149]` and renderer
+  `ik_start_index_offset: 0`.
+- Renderer looks up `scene_c2w[robot_offset + h5_idx]`;
+  `robot_offset = cumulative end-exclusive of prior demos` from
+  `global_start_end_frames.json` sorted by start.
+
 ---
 
 ## Data Utilities
