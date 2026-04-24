@@ -504,15 +504,30 @@ def main():
         print(f"[INFO] demo_names not provided; auto-selected {len(demo_names)} "
               f"demos registered in at least one object pose file", flush=True)
 
-    # Load camera deltas and base deltas -- detect flat vs per-demo format
-    with open(cfg["cam_deltas_json"]) as f:
-        deltas_data = json.load(f)
+    # The unified IK variant does its own sampling (no upstream cam_deltas_json).
+    # Seed empty per-demo deltas and let the post-IK loading step below
+    # populate them from each rendered_robot/{demo}/cam_deltas.json.
+    ik_variant = str(cfg.get("ik_variant", "rpc" if cfg.get("use_rpc", True) else "classic")).lower()
+    if ik_variant == "unified":
+        assert cfg.get("render_robot", False), \
+            "ik_variant=unified requires render_robot=true"
+        per_demo_deltas = {d: {"cam_deltas": [], "base_deltas": []} for d in demo_names}
+        cam_deltas = None
+        base_deltas = None
+        print(f"[INFO] ik_variant=unified: skipping cam_deltas_json load "
+              f"(unified pipeline generates samples for {len(per_demo_deltas)} demos)",
+              flush=True)
+        deltas_data = None
+    else:
+        # Load camera deltas and base deltas -- detect flat vs per-demo format
+        with open(cfg["cam_deltas_json"]) as f:
+            deltas_data = json.load(f)
 
     # Optional in-process sim-frame → COLMAP-frame conversion of sampler output.
     # Lets a single renderer invocation consume sampler_dir/perturbed_cam_deltas.json
     # directly; the post-processor's sibling base_delta_ik_perturbed.json provides
     # per-sample cam_pos_local/cam_quat_local.
-    if cfg.get("cam_deltas_post_process", False):
+    if ik_variant != "unified" and cfg.get("cam_deltas_post_process", False):
         from colmap_deltas_from_sampler import postprocess_cam_deltas_to_colmap
         if "cam_deltas" in deltas_data:
             raise SystemExit(
@@ -543,7 +558,10 @@ def main():
               flush=True)
         cfg["cam_deltas_already_colmap"] = True
 
-    if "cam_deltas" in deltas_data:
+    if ik_variant == "unified":
+        # per_demo_deltas already seeded empty; unified generates samples below.
+        pass
+    elif "cam_deltas" in deltas_data:
         # Flat format: same deltas for all demos
         per_demo_deltas = None
         cam_deltas = np.array(deltas_data["cam_deltas"])
@@ -559,8 +577,8 @@ def main():
         print(f"[INFO] Loaded per-demo deltas for {len(demo_keys)} demos "
               f"({n_deltas} deltas each, per-demo format)", flush=True)
 
-    # Subsample deltas if max_deltas is set
-    max_deltas = cfg.get("max_deltas")
+    # Subsample deltas if max_deltas is set (skipped for unified — num_samples lives in unified config)
+    max_deltas = cfg.get("max_deltas") if ik_variant != "unified" else None
     if max_deltas:
         if per_demo_deltas is not None:
             for demo_key in per_demo_deltas:
@@ -588,11 +606,33 @@ def main():
     # IK pipeline: render robot images before synthesis
     cfg.setdefault("ik_root_out_dir", os.path.join(cfg["out_dir"], "robot_renderings"))
     if cfg.get("render_robot", False):
-        assert cfg.get("ik_data_dir"), "ik_data_dir is required when render_robot=True"
+        if ik_variant != "unified":
+            assert cfg.get("ik_data_dir"), "ik_data_dir is required when render_robot=True"
         assert cfg.get("ik_conda_env"), "ik_conda_env is required when render_robot=True"
         os.makedirs(cfg["ik_root_out_dir"], exist_ok=True)
 
-        if per_demo_deltas is not None:
+        if ik_variant == "unified":
+            # Unified sampler+IK: one subprocess for all demos; then load each
+            # demo's rendered_robot/{demo}/cam_deltas.json (colmap-frame).
+            rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+            if not cfg.get("ik_overwrite", False):
+                for demo in demo_names:
+                    _rsync_demo_from_efs(cfg, demo)
+            call_ik_pipeline(cfg, demo_names)
+            print(f"[INFO] Unified IK pipeline completed for {len(demo_names)} demos", flush=True)
+
+            for demo in demo_names:
+                demo_cam_deltas_path = os.path.join(rendered_robot_dir, demo, "cam_deltas.json")
+                if not os.path.isfile(demo_cam_deltas_path):
+                    print(f"[WARN] {demo}: unified output missing {demo_cam_deltas_path}", flush=True)
+                    continue
+                with open(demo_cam_deltas_path) as f:
+                    ik_data = json.load(f)
+                per_demo_deltas[demo]["cam_deltas"]  = ik_data.get("cam_deltas", [])
+                per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                print(f"[INFO] {demo}: loaded {len(per_demo_deltas[demo]['cam_deltas'])} "
+                      f"cam_deltas from unified output", flush=True)
+        elif per_demo_deltas is not None:
             # Per-demo format: call IK pipeline once per demo with demo-specific deltas
             rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
             for demo in demo_names:

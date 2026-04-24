@@ -67,13 +67,13 @@ T_SIM_TO_COLMAP = np.array([-2.78813192, 6.52689016, 8.35212658])
 
 
 def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_c2w_44):
-    """Render object depth and alpha at the scene camera pose."""
+    """Render object rgb, depth, and alpha at the scene camera pose."""
     T_WO = compute_T_WO(scene_c2w_44, obj_c2w_44)
     T_OC = derive_object_pose(T_WO, scene_c2w_44)
-    _, obj_alpha, obj_depth = render_single_pose_raw(
+    obj_rgb, obj_alpha, obj_depth = render_single_pose_raw(
         runner, cfg_gsplat, K, obj_h, obj_w, T_OC,
     )
-    return obj_depth, obj_alpha
+    return obj_depth, obj_alpha, obj_rgb
 
 
 def _load_mask(il_frames_dir, demo_name, local_frame=0):
@@ -135,8 +135,9 @@ def _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy):
 
 
 def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
-                        il_frames_dir, fx, fy, cx, cy, obj_h, obj_w, local_frame=0):
-    """Save centroid dot overlaid on original RGB image (or alpha mask if no RGB/mask)."""
+                        il_frames_dir, fx, fy, cx, cy, obj_h, obj_w, local_frame=0,
+                        obj_rgb=None, obj_alpha=None):
+    """Save centroid dot overlaid on original RGB (or mask, or object gsplat render)."""
     u_obj, v_obj = _project_centroid_to_2d(centroid_world, c2w_44, fx, fy, cx, cy)
 
     # Scale from render resolution to image resolution
@@ -148,25 +149,34 @@ def _save_visualization(mask, centroid_world, c2w_44, demo_name, out_dir,
 
     vis_dir = os.path.join(out_dir, "visualizations")
     os.makedirs(vis_dir, exist_ok=True)
+    vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
 
-    # Overlay on original RGB
+    # Priority: il_frames RGB > segmentation mask > object gsplat render.
     rgb_path = os.path.join(il_frames_dir, demo_name, "rgb", f"{local_frame:06d}.png")
     if os.path.exists(rgb_path):
-        rgb_img = cv2.imread(rgb_path)
-        cv2.circle(rgb_img, center, 10, (0, 0, 255), -1)
-        cv2.circle(rgb_img, center, 12, (0, 255, 255), 2)
-        vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
-        cv2.imwrite(vis_path, rgb_img)
-        print(f"    Saved centroid on RGB: {vis_path}", flush=True)
+        base_bgr = cv2.imread(rgb_path)
+        source = "RGB"
     elif mask is not None:
-        # Fallback: overlay on segmentation mask
-        vis = (mask.astype(np.uint8) * 255)
-        vis_bgr = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
-        cv2.circle(vis_bgr, center, 10, (0, 0, 255), -1)
-        cv2.circle(vis_bgr, center, 12, (0, 255, 255), 2)
-        vis_path = os.path.join(vis_dir, f"{demo_name}_centroid_vis.png")
-        cv2.imwrite(vis_path, vis_bgr)
-        print(f"    Saved centroid on mask (no RGB found): {vis_path}", flush=True)
+        base_bgr = cv2.cvtColor(mask.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
+        source = "mask"
+    elif obj_rgb is not None:
+        # obj_rgb is already uint8 RGB [H, W, 3]; composite over a gray bg so
+        # the transparent region isn't just black.
+        base_bgr = cv2.cvtColor(obj_rgb, cv2.COLOR_RGB2BGR)
+        if obj_alpha is not None:
+            bg = np.full_like(base_bgr, 128)
+            a = obj_alpha[..., :1]  # [H, W, 1]
+            base_bgr = (a * base_bgr + (1.0 - a) * bg).astype(np.uint8)
+        source = "obj gsplat"
+    else:
+        print(f"  [WARN] {demo_name}: no RGB/mask/obj render available — skipping viz",
+              flush=True)
+        return
+
+    cv2.circle(base_bgr, center, 10, (0, 0, 255), -1)
+    cv2.circle(base_bgr, center, 12, (0, 255, 255), 2)
+    cv2.imwrite(vis_path, base_bgr)
+    print(f"    Saved centroid on {source}: {vis_path}", flush=True)
 
 
 def main():
@@ -300,7 +310,7 @@ def main():
         obj_c2w = obj_pose_dict[first_frame]
 
         # 1. Render object depth
-        obj_depth, obj_alpha = _render_object_depth(
+        obj_depth, obj_alpha, obj_rgb = _render_object_depth(
             runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w, obj_c2w
         )
 
@@ -332,6 +342,7 @@ def main():
             mask, centroid_world, scene_c2w, demo_name, config["out_dir"],
             config["il_frames_dir"], fx, fy, cx, cy, obj_h, obj_w,
             local_frame=local_man_start,
+            obj_rgb=obj_rgb, obj_alpha=obj_alpha,
         )
 
         results[demo_name] = {
