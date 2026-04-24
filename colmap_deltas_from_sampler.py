@@ -54,6 +54,98 @@ def compute_colmap_delta(cam_pos_sim, cam_quat_sim, scene_R, scene_t, delta_scal
     return [round(float(v), 6) for v in dp_local_meters.tolist() + euler.tolist()]
 
 
+def postprocess_cam_deltas_to_colmap(
+    cam_data,
+    base_data,
+    frame_to_c2w,
+    start_stop,
+    delta_scale=6.934,
+    ref_frame_key="man_start",
+):
+    """Rewrite per-demo ``cam_deltas`` in ``cam_data`` to COLMAP cam-local OPT
+    deltas relative to ``scene_c2w[ref_frame]``.
+
+    Mutates ``cam_data`` in place and returns it. Samples without
+    ``cam_pos_local`` in ``base_data`` are dropped (both from ``base_deltas``
+    and ``cam_deltas``). Zero base_delta rows are hardcoded to
+    ``[0, 0, 0, 0, 0, 0]``.
+
+    Parameters
+    ----------
+    cam_data : dict
+        Parsed ``perturbed_cam_deltas.json`` (per-demo format).
+    base_data : dict
+        Parsed ``base_delta_ik_perturbed.json``.
+    frame_to_c2w : dict[int, np.ndarray]
+        ``{frame_idx: c2w(4,4 or 3,4)}``, e.g. from ``build_pose_dict``.
+    start_stop : dict
+        Parsed ``global_start_end_frames.json``.
+    delta_scale : float
+        Sim-meters → COLMAP units conversion factor.
+    ref_frame_key : {"man_start", "nav_start"}
+        ``man_start`` picks ``start_stop[demo][0]``; ``nav_start`` picks ``[2]``.
+    """
+    for demo_name, demo_cam in cam_data.items():
+        demo_base = base_data["demos"].get(demo_name)
+        if demo_base is None:
+            print(f"[WARN] {demo_name}: missing in base_delta_ik_perturbed.json; skipping")
+            continue
+        if demo_name not in start_stop:
+            print(f"[WARN] {demo_name}: not in start_stop_json; skipping")
+            continue
+        ss = start_stop[demo_name]
+        ref_frame = int(ss[0]) if ref_frame_key == "man_start" else int(ss[2])
+        if ref_frame not in frame_to_c2w:
+            print(f"[WARN] {demo_name}: scene_c2w[{ref_frame}] missing; skipping")
+            continue
+        sc = np.asarray(frame_to_c2w[ref_frame], dtype=np.float64)
+        if sc.shape == (3, 4):
+            sc = np.vstack([sc, [[0, 0, 0, 1]]])
+        R_scene = sc[:3, :3]
+        t_scene = sc[:3, 3]
+
+        anchor = demo_base.get("anchor_sim", {}) or demo_cam.get("anchor_sim", {})
+        ayaw = float(anchor.get("yaw", 0.0)) if anchor else 0.0
+
+        lookup = {}
+        for s in demo_base.get("samples", []):
+            if "cam_pos_local" not in s or "cam_quat_local" not in s:
+                continue
+            dx = round(float(s["dx"]), 4)
+            dy = round(float(s["dy"]), 4)
+            dyaw_raw = float(s["yaw"]) - ayaw
+            dyaw = round(float(np.arctan2(np.sin(dyaw_raw), np.cos(dyaw_raw))), 4)
+            lookup[(dx, dy, dyaw)] = (s["cam_pos_local"], s["cam_quat_local"])
+
+        base_deltas = demo_cam.get("base_deltas", [])
+        new_cam_deltas = []
+        missing = 0
+        for bd in base_deltas:
+            is_zero = all(abs(v) < 1e-9 for v in bd)
+            if is_zero:
+                new_cam_deltas.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                continue
+            key = (round(float(bd[0]), 4), round(float(bd[1]), 4), round(float(bd[3]), 4))
+            if key not in lookup:
+                missing += 1
+                new_cam_deltas.append(None)
+                continue
+            pos_sim, quat_sim = lookup[key]
+            new_cam_deltas.append(
+                compute_colmap_delta(pos_sim, quat_sim, R_scene, t_scene, delta_scale)
+            )
+
+        keep = [(bd, cd) for bd, cd in zip(base_deltas, new_cam_deltas) if cd is not None]
+        if len(keep) != len(base_deltas):
+            print(f"[INFO] {demo_name}: dropped {len(base_deltas) - len(keep)} samples with no cam_pos_local")
+        demo_cam["base_deltas"] = [bd for bd, _ in keep]
+        demo_cam["cam_deltas"] = [cd for _, cd in keep]
+        print(f"[INFO] {demo_name}: wrote {len(keep)} colmap-frame cam_deltas "
+              f"(ref_frame={ref_frame}, missing={missing})")
+
+    return cam_data
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sampler_dir", required=True,
@@ -82,92 +174,14 @@ def main():
     sp = np.load(args.scene_poses, allow_pickle=True)
     frame_to_c2w = {int(fi): np.asarray(c2w) for fi, c2w in zip(sp["frame_indices"], sp["camtoworld"])}
 
-    for demo_name, demo_cam in cam_data.items():
-        demo_base = base_data["demos"].get(demo_name)
-        if demo_base is None:
-            print(f"[WARN] {demo_name}: missing in base_delta_ik_perturbed.json; skipping")
-            continue
-        if demo_name not in start_stop:
-            print(f"[WARN] {demo_name}: not in start_stop_json; skipping")
-            continue
-        ss = start_stop[demo_name]
-        ref_frame = int(ss[0]) if args.ref_frame_key == "man_start" else int(ss[2])
-        if ref_frame not in frame_to_c2w:
-            print(f"[WARN] {demo_name}: scene_c2w[{ref_frame}] missing; skipping")
-            continue
-        sc = np.asarray(frame_to_c2w[ref_frame], dtype=np.float64)
-        if sc.shape == (3, 4):
-            sc = np.vstack([sc, [[0, 0, 0, 1]]])
-        R_scene = sc[:3, :3]
-        t_scene = sc[:3, 3]
-
-        anchor = demo_base.get("anchor_sim", {}) or demo_cam.get("anchor_sim", {})
-        ayaw = float(anchor.get("yaw", 0.0)) if anchor else 0.0
-
-        # Build lookup: rounded (dx, dy, dyaw_wrapped) -> (cam_pos_sim, cam_quat_sim)
-        lookup = {}
-        for s in demo_base.get("samples", []):
-            if "cam_pos_local" not in s or "cam_quat_local" not in s:
-                continue
-            dx = round(float(s["dx"]), 4)
-            dy = round(float(s["dy"]), 4)
-            dyaw_raw = float(s["yaw"]) - ayaw
-            dyaw = round(float(np.arctan2(np.sin(dyaw_raw), np.cos(dyaw_raw))), 4)
-            lookup[(dx, dy, dyaw)] = (s["cam_pos_local"], s["cam_quat_local"])
-
-        # Origin cam (base@anchor, H5 head at probe frame). The sampler stores
-        # first_cam_pos_local / first_cam_quat_local captured with base @ origin.
-        # Rotate/translate by anchor_sim to get the cam pose at base @ anchor,
-        # which is what pC0 is for cam_delta computation.
-        origin_pos_base0 = demo_base.get("first_cam_pos_local")
-        origin_quat_base0 = demo_base.get("first_cam_quat_local")
-        origin_pos = origin_quat = None
-        if (origin_pos_base0 is not None and origin_quat_base0 is not None
-                and anchor is not None):
-            ax = float(anchor.get("x", 0.0))
-            ay = float(anchor.get("y", 0.0))
-            c, s = np.cos(ayaw), np.sin(ayaw)
-            R_yaw = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-            p0 = np.asarray(origin_pos_base0, dtype=np.float64)
-            origin_pos = (R_yaw @ p0 + np.array([ax, ay, 0.0])).tolist()
-            # Quaternion composition: R_yaw * R_first (apply first, then yaw).
-            q_yaw = np.array([0.0, 0.0, np.sin(ayaw / 2.0), np.cos(ayaw / 2.0)])
-            q_first = np.asarray(origin_quat_base0, dtype=np.float64)
-            R_first = Rotation.from_quat(q_first)
-            R_combined = Rotation.from_quat(q_yaw) * R_first
-            origin_quat = R_combined.as_quat().tolist()
-
-        base_deltas = demo_cam.get("base_deltas", [])
-        new_cam_deltas = []
-        missing = 0
-        for bd in base_deltas:
-            is_zero = all(abs(v) < 1e-9 for v in bd)
-            if is_zero:
-                # Keep zero base → zero cam_delta. The composed zero-delta
-                # frame then matches scene_c2w[ref] exactly (what COLMAP
-                # reconstructed). Robot pose is rendered by IK at pC_A_sim
-                # in OG; any SIM3 residual shows up as robot-vs-scene
-                # misalignment, which is the honest signal for calibration.
-                new_cam_deltas.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                continue
-            key = (round(float(bd[0]), 4), round(float(bd[1]), 4), round(float(bd[3]), 4))
-            if key not in lookup:
-                missing += 1
-                new_cam_deltas.append(None)
-                continue
-            pos_sim, quat_sim = lookup[key]
-            new_cam_deltas.append(
-                compute_colmap_delta(pos_sim, quat_sim, R_scene, t_scene, args.delta_scale)
-            )
-
-        # Drop entries we couldn't convert
-        keep = [(bd, cd) for bd, cd in zip(base_deltas, new_cam_deltas) if cd is not None]
-        if len(keep) != len(base_deltas):
-            print(f"[INFO] {demo_name}: dropped {len(base_deltas) - len(keep)} samples with no cam_pos_local")
-        demo_cam["base_deltas"] = [bd for bd, _ in keep]
-        demo_cam["cam_deltas"] = [cd for _, cd in keep]
-        print(f"[INFO] {demo_name}: wrote {len(keep)} colmap-frame cam_deltas "
-              f"(ref_frame={ref_frame}, missing={missing})")
+    postprocess_cam_deltas_to_colmap(
+        cam_data,
+        base_data,
+        frame_to_c2w,
+        start_stop,
+        delta_scale=args.delta_scale,
+        ref_frame_key=args.ref_frame_key,
+    )
 
     if args.backup:
         shutil.copy2(cam_path, cam_path + ".sim_backup.json")

@@ -508,6 +508,41 @@ def main():
     with open(cfg["cam_deltas_json"]) as f:
         deltas_data = json.load(f)
 
+    # Optional in-process sim-frame → COLMAP-frame conversion of sampler output.
+    # Lets a single renderer invocation consume sampler_dir/perturbed_cam_deltas.json
+    # directly; the post-processor's sibling base_delta_ik_perturbed.json provides
+    # per-sample cam_pos_local/cam_quat_local.
+    if cfg.get("cam_deltas_post_process", False):
+        from colmap_deltas_from_sampler import postprocess_cam_deltas_to_colmap
+        if "cam_deltas" in deltas_data:
+            raise SystemExit(
+                "cam_deltas_post_process=true requires per-demo cam_deltas_json "
+                "(sampler output); got flat-format JSON with no per-sample sim poses."
+            )
+        sampler_dir = os.path.dirname(os.path.abspath(cfg["cam_deltas_json"]))
+        base_path = os.path.join(sampler_dir, "base_delta_ik_perturbed.json")
+        if not os.path.isfile(base_path):
+            raise SystemExit(
+                f"cam_deltas_post_process=true but sibling base_delta_ik_perturbed.json "
+                f"not found next to cam_deltas_json ({base_path}). Point cam_deltas_json "
+                f"at the sampler output directory or disable the flag."
+            )
+        with open(base_path) as f:
+            base_data = json.load(f)
+        frame_to_c2w = build_pose_dict(cfg["scene_poses"])
+        postprocess_cam_deltas_to_colmap(
+            deltas_data, base_data, frame_to_c2w, start_stop,
+            delta_scale=cfg.get("delta_scale", 6.934),
+            ref_frame_key=cfg.get("cam_deltas_ref_frame", "man_start"),
+        )
+        os.makedirs(cfg["out_dir"], exist_ok=True)
+        audit_path = os.path.join(cfg["out_dir"], "perturbed_cam_deltas_colmap.json")
+        with open(audit_path, "w") as f:
+            json.dump(deltas_data, f, indent=2)
+        print(f"[INFO] cam_deltas_post_process: wrote colmap-frame deltas -> {audit_path}",
+              flush=True)
+        cfg["cam_deltas_already_colmap"] = True
+
     if "cam_deltas" in deltas_data:
         # Flat format: same deltas for all demos
         per_demo_deltas = None
@@ -533,11 +568,14 @@ def main():
                 bd = per_demo_deltas[demo_key].get("base_deltas", [])
                 items = cd if cd else bd
                 if len(items) > max_deltas:
-                    indices = np.linspace(0, len(items) - 1, max_deltas, dtype=int).tolist()
-                    if cd:
-                        per_demo_deltas[demo_key]["cam_deltas"] = [cd[i] for i in indices]
-                    if bd:
-                        per_demo_deltas[demo_key]["base_deltas"] = [bd[i] for i in indices]
+                    n_orig = len(items)
+                    indices = np.linspace(0, n_orig - 1, max_deltas, dtype=int).tolist()
+                    # Subsample every per-sample list (head_joints etc.), not
+                    # just cam/base — otherwise the IK pipeline pairs subsampled
+                    # base_deltas with unsliced head_joints positionally.
+                    for key, val in list(per_demo_deltas[demo_key].items()):
+                        if isinstance(val, list) and len(val) == n_orig:
+                            per_demo_deltas[demo_key][key] = [val[i] for i in indices]
             print(f"[INFO] Subsampled to {max_deltas} deltas per demo", flush=True)
         else:
             if len(cam_deltas) > max_deltas:

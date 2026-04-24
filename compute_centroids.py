@@ -186,30 +186,52 @@ def main():
 
     config.setdefault("demo_names", [])
 
-    # Load object gsplat model
-    print("[INFO] Loading object gsplat model...", flush=True)
-    runner, cfg_gsplat = load_runner(
-        config["object_ckpt"], config["object_data_dir"], config["out_dir"]
-    )
-    K, obj_h, obj_w = get_intrinsics(runner)
-    print(f"[INFO] Object render size: {obj_w}x{obj_h}", flush=True)
+    # Normalize object sources: prefer `object_sources: [...]`, fall back to the
+    # flat `object_ckpt` / `object_data_dir` / `object_poses` scalars. Each demo
+    # will be routed to the first source whose pose npz covers its ref frame.
+    if config.get("object_sources"):
+        object_sources = list(config["object_sources"])
+    else:
+        object_sources = [{
+            "object_ckpt":     config["object_ckpt"],
+            "object_data_dir": config["object_data_dir"],
+            "object_poses":    config["object_poses"],
+        }]
+    print(f"[INFO] {len(object_sources)} object source(s) configured", flush=True)
 
-    K_np = K.squeeze(0).cpu().numpy()
-    fx = float(K_np[0, 0])
-    fy = float(K_np[1, 1])
-    cx = float(config.get("calib_cx", K_np[0, 2]))
-    cy = float(config.get("calib_cy", K_np[1, 2]))
-    print(f"[INFO] Back-projection intrinsics: fx={fx:.2f} fy={fy:.2f} "
-          f"cx={cx:.2f} cy={cy:.2f}", flush=True)
+    # Load ALL object pose dicts up front (needed for per-demo source routing).
+    obj_pose_dicts = [build_pose_dict(s["object_poses"]) for s in object_sources]
+    for i, pd in enumerate(obj_pose_dicts):
+        print(f"[INFO]   obj[{i}] {len(pd)} frames ({object_sources[i]['object_poses']})",
+              flush=True)
 
-    # Load poses
+    # Lazy-load runners + intrinsics per source (same caching pattern as
+    # render_cam_delta_nvs.py / render_sample_viz.py).
+    runner_cache = {}
+
+    def _get_runner(idx):
+        if idx not in runner_cache:
+            s = object_sources[idx]
+            print(f"[INFO] Loading object runner[{idx}] ckpt={s['object_ckpt']}",
+                  flush=True)
+            r, cg = load_runner(s["object_ckpt"], s["object_data_dir"],
+                                config["out_dir"])
+            K_i, h_i, w_i = get_intrinsics(r)
+            K_np_i = K_i.squeeze(0).cpu().numpy()
+            fx_i = float(K_np_i[0, 0])
+            fy_i = float(K_np_i[1, 1])
+            cx_i = float(config.get("calib_cx", K_np_i[0, 2]))
+            cy_i = float(config.get("calib_cy", K_np_i[1, 2]))
+            runner_cache[idx] = (r, cg, K_i, h_i, w_i, fx_i, fy_i, cx_i, cy_i)
+            print(f"[INFO] Object[{idx}] render size: {w_i}x{h_i} "
+                  f"intr fx={fx_i:.2f} fy={fy_i:.2f} cx={cx_i:.2f} cy={cy_i:.2f}",
+                  flush=True)
+        return runner_cache[idx]
+
+    # Load scene poses
     print("[INFO] Loading scene poses...", flush=True)
     scene_pose_dict = build_pose_dict(config["scene_poses"])
     print(f"[INFO] Scene poses: {len(scene_pose_dict)} frames", flush=True)
-
-    print("[INFO] Loading object poses...", flush=True)
-    obj_pose_dict = build_pose_dict(config["object_poses"])
-    print(f"[INFO] Object poses: {len(obj_pose_dict)} frames", flush=True)
 
     with open(config["start_stop_json"]) as f:
         start_stop = json.load(f)
@@ -237,15 +259,42 @@ def main():
             print(f"[WARN] {demo_name} not in start_stop_json, skipping", flush=True)
             continue
 
-        first_frame = int(start_stop[demo_name][0])
-        print(f"[INFO] Processing {demo_name} (frame {first_frame})...", flush=True)
+        man_start = int(start_stop[demo_name][0])
+        demo_start = int(start_stop[demo_name][2])
+        demo_end = int(start_stop[demo_name][3])
+        print(f"[INFO] Processing {demo_name} (man_start={man_start})...", flush=True)
 
-        if first_frame not in scene_pose_dict:
-            print(f"  [SKIP] {demo_name}: frame {first_frame} not in scene poses", flush=True)
+        # Pick the first source whose pose npz has man_start; prefer man_start
+        # itself but fall back to any frame in [demo_start, man_start) so demos
+        # that start in the pre-manipulation window can still be centroided.
+        src_idx = None
+        first_frame = None
+        for idx, opd in enumerate(obj_pose_dicts):
+            if man_start in opd and man_start in scene_pose_dict:
+                src_idx, first_frame = idx, man_start
+                break
+        if src_idx is None:
+            for f in range(man_start - 1, demo_start - 1, -1):
+                if f not in scene_pose_dict:
+                    continue
+                for idx, opd in enumerate(obj_pose_dicts):
+                    if f in opd:
+                        src_idx, first_frame = idx, f
+                        break
+                if src_idx is not None:
+                    break
+        if src_idx is None:
+            print(f"  [SKIP] {demo_name}: no source covers a frame in "
+                  f"[{demo_start}, {man_start}] with scene+obj poses", flush=True)
             continue
-        if first_frame not in obj_pose_dict:
-            print(f"  [SKIP] {demo_name}: frame {first_frame} not in object poses", flush=True)
-            continue
+        if first_frame != man_start:
+            print(f"  [INFO] {demo_name}: man_start={man_start} uncovered; "
+                  f"fallback ref_frame={first_frame}", flush=True)
+        print(f"  [INFO] {demo_name}: using object_sources[{src_idx}] at "
+              f"frame {first_frame}", flush=True)
+
+        obj_pose_dict = obj_pose_dicts[src_idx]
+        runner, cfg_gsplat, K, obj_h, obj_w, fx, fy, cx, cy = _get_runner(src_idx)
 
         scene_c2w = scene_pose_dict[first_frame]
         obj_c2w = obj_pose_dict[first_frame]
