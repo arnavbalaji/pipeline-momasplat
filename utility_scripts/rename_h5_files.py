@@ -15,7 +15,7 @@ def parse_args():
     parser.add_argument("--start_idx", type=int, default=None,
                         help="Starting index for augmented demos (overrides auto-detection from original_dir)")
     parser.add_argument("--dry_run", action="store_true",
-                        help="Print what would be done without actually renaming")
+                        help="Print what would be done without actually creating symlinks")
     return parser.parse_args()
 
 def extract_demo_index(fname):
@@ -38,7 +38,7 @@ def main():
 
     dry = args.dry_run
     if dry:
-        print("=== DRY RUN (no files will be moved) ===")
+        print("=== DRY RUN (no symlinks will be created) ===")
     else:
         os.makedirs(args.out_dir, exist_ok=True)
 
@@ -50,14 +50,14 @@ def main():
         )
 
         for fname in original_files:
-            src = os.path.join(args.original_dir, fname)
+            src = os.path.abspath(os.path.join(args.original_dir, fname))
             dst = os.path.join(args.out_dir, fname)
-            if os.path.exists(dst):
+            if os.path.lexists(dst):
                 print(f"Skipping original file (already exists): {fname}")
                 continue
-            print(f"{'[DRY] ' if dry else ''}Renaming original file: {fname}")
+            print(f"{'[DRY] ' if dry else ''}Symlinking original file: {fname}")
             if not dry:
-                os.rename(src, dst)
+                os.symlink(src, dst)
 
             idx = extract_demo_index(fname)
             if idx is not None:
@@ -76,16 +76,16 @@ def main():
     skipped = 0
     for i, fname in enumerate(augmented_files):
         new_name = f"demo_{start_idx + i}.h5"
-        src = os.path.join(args.augmented_dir, fname)
+        src = os.path.abspath(os.path.join(args.augmented_dir, fname))
         dst = os.path.join(args.out_dir, new_name)
-        if os.path.exists(dst):
+        if os.path.lexists(dst):
             print(f"Skipping (already exists): {new_name}")
             skipped += 1
             continue
         original_demo_name = extract_original_demo_name(fname)
-        print(f"{'[DRY] ' if dry else ''}Renaming {fname} -> {new_name} (original: {original_demo_name})")
+        print(f"{'[DRY] ' if dry else ''}Symlinking {fname} -> {new_name} (original: {original_demo_name})")
         if not dry:
-            os.rename(src, dst)
+            os.symlink(src, dst)
             if original_demo_name:
                 with h5py.File(dst, "a") as f:
                     f.attrs["original_demo_name"] = original_demo_name
@@ -94,12 +94,12 @@ def main():
 
     if args.original_dir:
         print(
-            f"{'[DRY] ' if dry else ''}Renamed {len(original_files)} original demos (kept names) and "
+            f"{'[DRY] ' if dry else ''}Symlinked {len(original_files)} original demos (kept names) and "
             f"{len(augmented_files)} augmented demos (renamed from demo_{start_idx})"
         )
     else:
         print(
-            f"{'[DRY] ' if dry else ''}Renamed {len(augmented_files)} augmented demos (renamed from demo_{start_idx})"
+            f"{'[DRY] ' if dry else ''}Symlinked {len(augmented_files)} augmented demos (renamed from demo_{start_idx})"
         )
 if __name__ == "__main__":
     main()

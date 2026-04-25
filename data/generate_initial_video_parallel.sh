@@ -33,14 +33,14 @@ python3 pipeline_scripts/data/generate_videos_parallel.py \
    --workers "$WORKERS"
 
 echo "Running get_IL_frames_parallel.py (workers=$WORKERS)..."
-python3 pipeline_scripts/data/get_IL_frames_parallel.py \
+python3 "$SCRIPT_DIR/data/get_IL_frames_parallel.py" \
    --h5_path "$INPUT_DIR" \
    --output_json "$LOCAL_SE_FRAMES_JSON" \
    --out_images_path "$OUTPUT_ROOT/il_frames_start_end" \
    --workers "$WORKERS"
 
 echo "Running get_colmap_start_frames.py..."
-python3 pipeline_scripts/data/get_colmap_start_frames.py \
+python3 "$SCRIPT_DIR/data/get_colmap_start_frames.py" \
     --hdf5_path "$INPUT_DIR" \
     --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
     --output_json "$GLOBAL_SE_FRAMES_JSON" \
@@ -58,8 +58,8 @@ python3 pipeline_scripts/data/generate_images_from_video_segment_parallel.py \
     --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
     --workers "$WORKERS"
 
-python3 pipeline_scripts//data/generate_h5_files.py --original_h5_path $INPUT_DIR \
+python3 "$SCRIPT_DIR/data/generate_h5_files.py" --original_h5_path $INPUT_DIR \
  --output_h5_root_dir $OUTPUT_ROOT/original_il_data \
 --start_end_json $LOCAL_SE_FRAMES_JSON
 
-python3 pipeline_scripts/tiago_gym/tiago_gym/scripts/create_dataset.py --data_path $OUTPUT_ROOT/original_il_data --save_path $OUTPUT_ROOT/processed_il_data
+python3 "$SCRIPT_DIR/data/create_dataset.py" --data_path $OUTPUT_ROOT/original_il_data --save_path $OUTPUT_ROOT/processed_il_data

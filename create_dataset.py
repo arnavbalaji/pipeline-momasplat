@@ -50,7 +50,7 @@ def stats_for_actions_and_low_dim_obs(args, demos):
     print(stats)
     return stats
 
-def preprocess(data):
+def preprocess(data, convert_to_rgb=False):
     d = {}
     for k in data.keys():
         if k == 'obs':
@@ -60,6 +60,7 @@ def preprocess(data):
                   #  import pdb; pdb.set_trace()
                     obs_data = data[k][obs_key][:]
                     resized_obs_data = []
+                    is_color_image = ('image' in obs_key) and ('depth' not in obs_key) and obs_data.ndim == 4 and obs_data.shape[-1] == 3
                     for img in obs_data:
                         # if False and 'agentview' in obs_key:
                         #     im = img[-500:, 480:980]
@@ -76,6 +77,8 @@ def preprocess(data):
                             x0 = (w - s) // 2
                             img = img[y0:y0+s, x0:x0+s]
                         img = cv2.resize(img, (224, 224))
+                        if convert_to_rgb and is_color_image:
+                            img = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2RGB)
                         resized_obs_data.append(img.astype(np.float16))
                         
                     d[k][obs_key] = np.array(resized_obs_data)
@@ -89,10 +92,10 @@ def preprocess(data):
     print(d['obs']['privileged_info']) 
     return d
 
-def preprocess_demo(data_path, demo):
+def preprocess_demo(data_path, demo, convert_to_rgb=False):
     """Worker function: load and preprocess a single demo file."""
     with h5py.File(os.path.join(data_path, demo), 'r') as f:
-        d = preprocess(f)
+        d = preprocess(f, convert_to_rgb=convert_to_rgb)
     return demo, d
 
 def get_demo_id(filename):
@@ -105,9 +108,15 @@ if __name__=='__main__':
     parser.add_argument("--render", action="store_true", help="pass flag to render environment while data generation")
     parser.add_argument("--save_path", type=str, help="path to save directory")
     parser.add_argument("--group_size", type=int, default=100, help="no. of trajectories in each file")
+    parser.add_argument("--viz", action="store_true", help="save a 5-frame collage per demo to {save_path}/visualizations/")
+    parser.add_argument("--viz_n", type=int, default=5, help="number of random frames per demo collage")
+    parser.add_argument("--convert_to_rgb", action="store_true", help="convert color images from BGR to RGB during preprocessing")
     args = parser.parse_args()
 
     os.makedirs(args.save_path, exist_ok=True)
+    if args.viz:
+        viz_dir = os.path.join(args.save_path, 'visualizations')
+        os.makedirs(viz_dir, exist_ok=True)
 
     demos = sorted(os.listdir(args.data_path), key=get_demo_id)
     #demos = [d for d in demos if "slice" in d]  # filter only slice task
@@ -135,7 +144,7 @@ if __name__=='__main__':
         results = {}
         with ProcessPoolExecutor(max_workers=num_workers) as executor:
             futures = {
-                executor.submit(preprocess_demo, args.data_path, demo): demo
+                executor.submit(preprocess_demo, args.data_path, demo, args.convert_to_rgb): demo
                 for demo in group_demos
             }
             for future in as_completed(futures):
@@ -175,6 +184,22 @@ if __name__=='__main__':
 
                 ep_grp.attrs["num_samples"] = len(d['actions'])
                 total_num_samples += len(d['actions'])
+
+                if args.viz:
+                    image_keys = [k for k in d['obs'].keys() if 'image' in k and 'depth' not in k]
+                    if image_keys:
+                        T = len(d['actions'])
+                        n = min(args.viz_n, T)
+                        idxs = sorted(np.random.choice(T, n, replace=False).tolist())
+                        rows = []
+                        for ik in image_keys:
+                            frames = d['obs'][ik][idxs].astype(np.uint8)
+                            if frames.ndim == 4 and frames.shape[-1] == 3:
+                                frames = frames[..., ::-1]  # images stored as RGB, flip to BGR for cv2.imwrite
+                            rows.append(np.concatenate(list(frames), axis=1))
+                        collage = np.concatenate(rows, axis=0)
+                        out_path = os.path.join(viz_dir, f"{demo.split('.h5')[0]}_idx_{'_'.join(map(str, idxs))}.png")
+                        cv2.imwrite(out_path, collage)
 
                 if args.render:
                     for j, (img, depth) in enumerate(zip(d['obs']['tiago_head_image'], d['obs']['tiago_head_depth'])):
