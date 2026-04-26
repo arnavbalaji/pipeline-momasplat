@@ -168,7 +168,8 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  use_depth, save_frames, save_videos, fps,
                  save_h5=False, source_dsets=None, h5_out_dir=None,
                  overwrite_h5=False, all_common_frames=None,
-                 wandb_run=None, save_depth_npy=False, depth_maps_dir=None):
+                 wandb_run=None, save_depth_npy=False, depth_maps_dir=None,
+                 head_joints=None):
     """Render composed frames at camera-delta perturbed poses for one demo."""
     demo_videos_dir = os.path.join(videos_dir, demo_name) if save_videos else None
 
@@ -205,7 +206,11 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
         # --- HDF5 writer setup ---
         h5_writer = None
         if save_h5 and base_delta is not None:
-            h5_writer = HDF5Writer(h5_out_dir, demo_name, base_delta, overwrite_h5)
+            hj = (head_joints[delta_i]
+                  if head_joints is not None and delta_i < len(head_joints)
+                  else None)
+            h5_writer = HDF5Writer(h5_out_dir, demo_name, base_delta, overwrite_h5,
+                                   head_joints=hj)
             if h5_writer.should_skip():
                 print(f"  [SKIP-H5] {demo_name} {delta_label}: h5 already complete", flush=True)
                 h5_writer = None  # still render for PNG/video if needed
@@ -418,10 +423,34 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
         wandb_run.log(log_dict)
         print(f"  [INFO] Logged {len(log_dict)} videos to wandb for {demo_name}", flush=True)
 
-    # Save which deltas were used
+    # Save which deltas were used. If the file already exists (re-run for the
+    # same demo folder), merge with the prior record and dedupe rows so meta
+    # state accumulates instead of being clobbered.
     deltas_dir = os.path.join(os.path.dirname(frames_dir), "cam_deltas", demo_name)
     os.makedirs(deltas_dir, exist_ok=True)
-    np.save(os.path.join(deltas_dir, "cam_deltas.npy"), np.array(cam_deltas))
+    deltas_npy_path = os.path.join(deltas_dir, "cam_deltas.npy")
+    new_arr = np.array(cam_deltas)
+    if os.path.isfile(deltas_npy_path):
+        try:
+            prev_arr = np.load(deltas_npy_path)
+            if prev_arr.ndim == new_arr.ndim and (
+                    new_arr.size == 0 or prev_arr.shape[1:] == new_arr.shape[1:]):
+                combined = np.concatenate(
+                    [prev_arr, new_arr], axis=0
+                ) if new_arr.size else prev_arr
+                # Row-dedupe with rounding so float jitter doesn't defeat it.
+                _, idx = np.unique(np.round(combined, 6), axis=0, return_index=True)
+                new_arr = combined[np.sort(idx)]
+                print(f"  [INFO] {demo_name}: merged {len(prev_arr)} prior + "
+                      f"{len(cam_deltas)} new -> {len(new_arr)} cam_deltas",
+                      flush=True)
+            else:
+                print(f"  [WARN] {deltas_npy_path}: shape mismatch with new deltas; "
+                      f"overwriting", flush=True)
+        except (OSError, ValueError) as e:
+            print(f"  [WARN] {deltas_npy_path}: could not merge ({e}); overwriting",
+                  flush=True)
+    np.save(deltas_npy_path, new_arr)
 
 
 def main():
@@ -630,6 +659,8 @@ def main():
                     ik_data = json.load(f)
                 per_demo_deltas[demo]["cam_deltas"]  = ik_data.get("cam_deltas", [])
                 per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
+                if "head_joints" in ik_data:
+                    per_demo_deltas[demo]["head_joints"] = ik_data["head_joints"]
                 print(f"[INFO] {demo}: loaded {len(per_demo_deltas[demo]['cam_deltas'])} "
                       f"cam_deltas from unified output", flush=True)
         elif per_demo_deltas is not None:
@@ -897,9 +928,11 @@ def main():
                     continue
                 demo_cam_deltas = np.array(per_demo_deltas[demo_name]["cam_deltas"])
                 demo_base_deltas = np.array(per_demo_deltas[demo_name].get("base_deltas", []))
+                demo_head_joints = per_demo_deltas[demo_name].get("head_joints")
             else:
                 demo_cam_deltas = cam_deltas
                 demo_base_deltas = base_deltas
+                demo_head_joints = None
 
             print(f"[INFO] {demo_name}: {len(all_common_frames)} total frames, "
                   f"{len(sampled_frames)} sampled, "
@@ -927,6 +960,7 @@ def main():
                 wandb_run=wandb_run,
                 save_depth_npy=cfg["save_depth_npy"],
                 depth_maps_dir=depth_maps_dir,
+                head_joints=demo_head_joints,
             )
             demos_processed += 1
 

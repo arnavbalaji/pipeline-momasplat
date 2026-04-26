@@ -50,16 +50,41 @@ Example: `/mnt/efs/27th_feb_exp3_processed/data_generation_run_0_mar_20_v2_60`
    The trailing `exec bash` keeps the pane alive after completion so logs remain inspectable.
 
 5. **Report to the user:** the session name and `tmux attach -t {session}` to view progress.
-6. **Actively monitor until completion.** After launching, schedule periodic wake-ups via `ScheduleWakeup` to poll progress without blocking on the user.
-   - On each wake-up, capture each session's pane: `tmux capture-pane -t {session} -p -S -50 | tail -25`.
-   - Detect completion by the marker `--- pipeline finished (exit N)` in the pane. `N=0` means success; non-zero is a failure — report the failing stage with the surrounding log lines.
-   - If not yet finished, infer current stage from the log tail and report it tersely:
+6. **Actively monitor until completion.** After launching, start a background watcher that fires a notification whenever a session prints the `--- pipeline finished` marker. Use `Bash` with `run_in_background=true`, then `Monitor` it so each completion arrives as a notification — no polling, no blocking on the user.
+
+   Watcher script (substitute the launched session names; `sleep 60` is the poll interval inside the watcher itself, not the agent):
+
+   ```bash
+   remaining="{session1} {session2}"
+   while [ -n "$remaining" ]; do
+     new_remaining=""
+     for s in $remaining; do
+       if ! tmux has-session -t "$s" 2>/dev/null; then
+         echo "[$(date +%H:%M:%S)] $s: SESSION GONE (killed or crashed before completion marker)"
+         continue
+       fi
+       pane=$(tmux capture-pane -t "$s" -p -S -10 2>/dev/null || echo "")
+       if echo "$pane" | grep -q "pipeline finished"; then
+         exit_line=$(echo "$pane" | grep "pipeline finished" | tail -1)
+         echo "[$(date +%H:%M:%S)] $s: $exit_line"
+       else
+         new_remaining="$new_remaining $s"
+       fi
+     done
+     remaining="$new_remaining"
+     [ -n "$remaining" ] && sleep 60
+   done
+   echo "[done] all sessions finished"
+   ```
+
+   Use `persistent: true` on the `Monitor` call — stage 2 alone can exceed the 1-hour `Monitor` timeout cap on large runs.
+
+   - **Detect failure:** completion lines like `pipeline finished (exit N)` with `N != 0` indicate a failure — capture more pane lines (`-S -200`) and report the failing stage.
+   - **On any completion notification:** verify outputs exist (`ls {data_dir}/processed_il_data*/`) and report the dataset h5 names plus visualization count to the user.
+   - **Stage progress (between completions):** if the user asks for status, capture each pane and infer the stage from the log tail:
      - `Symlinking …` → stage 1 (rename)
      - `Preprocessed …` / `Writing demo_…` / per-demo numpy prints → stage 2 (create_dataset)
      - `[transform] … -> …` → stage 3 (camera-frame transform)
-   - **Cadence:** stage 2 (`create_dataset.py`) is the long stage — minutes for small runs, well over an hour for thousands of demos. Use `delaySeconds` of **1500–1800** (25–30 min) for the first few wake-ups while stage 2 is running. Once a session enters stage 3 (`[transform]` lines appear), drop to **270** so the wake-up stays inside the prompt-cache window for the final-stretch checks.
-   - **Multiple sessions:** poll them all in one wake-up. Stop scheduling further wake-ups only when every tracked session shows the `pipeline finished` marker.
-   - **On completion:** verify outputs exist (`ls {data_dir}/processed_il_data*/`) and report the dataset h5 names plus visualization count.
 
 ## Notes
 

@@ -8,8 +8,9 @@ replace OmniGibson-rendered data for downstream training.
 
 Output h5 structure:
     attrs:
-        offset        — gen_start_idx (int)
-        pose          — base_delta as float32 array
+        offset           — gen_start_idx (int)
+        pose             — base_delta as float32 array
+        h5_head_joints   — [head_1_joint, head_2_joint] as float32 array (optional)
     obs/
         left_original — (N, 8) original EE pose from source h5
         left          — (N, 8) rebased EE pose after base movement
@@ -44,18 +45,24 @@ def _format_pose_label(base_delta):
 class HDF5Writer:
     """Manages HDF5 output files for render_cam_delta_nvs.py."""
 
-    def __init__(self, h5_dir, demo_name, base_delta, overwrite=False):
+    def __init__(self, h5_dir, demo_name, base_delta, overwrite=False,
+                 head_joints=None):
         """
         Args:
             h5_dir: output directory for h5 files
             demo_name: e.g. "demo_21"
             base_delta: [dx, dy, dz, yaw] array
             overwrite: if True, always rewrite existing files
+            head_joints: optional [head_1_joint, head_2_joint] used at IK time
         """
         self.h5_dir = h5_dir
         self.demo_name = demo_name
         self.base_delta = np.asarray(base_delta, dtype=np.float32)
         self.overwrite = overwrite
+        self.head_joints = (
+            np.asarray(head_joints, dtype=np.float32)
+            if head_joints is not None else None
+        )
 
         pose_label = _format_pose_label(base_delta)
         self.filename = f"demo_{demo_name}_pose_{pose_label}.h5"
@@ -108,6 +115,8 @@ class HDF5Writer:
         self.file = h5py.File(self.h5_path, "w")
         self.file.attrs["offset"] = gen_start_idx
         self.file.attrs["pose"] = self.base_delta
+        if self.head_joints is not None:
+            self.file.attrs["h5_head_joints"] = self.head_joints
 
         obs = self.file.create_group("obs")
         obs.create_dataset(
