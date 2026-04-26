@@ -46,14 +46,22 @@ class HDF5Writer:
     """Manages HDF5 output files for render_cam_delta_nvs.py."""
 
     def __init__(self, h5_dir, demo_name, base_delta, overwrite=False,
-                 head_joints=None):
+                 head_joints=None, anchor_yaw=0.0):
         """
         Args:
             h5_dir: output directory for h5 files
             demo_name: e.g. "demo_21"
-            base_delta: [dx, dy, dz, yaw] array
+            base_delta: [dx, dy, dz, yaw] (dx, dy, dz are WORLD-frame additions
+                to the anchor — matching ik_pipeline_rpc.py:365's
+                set_robot_pos([ax+dx, ay+dy, 0], ...)).
             overwrite: if True, always rewrite existing files
             head_joints: optional [head_1_joint, head_2_joint] used at IK time
+            anchor_yaw: anchor's world yaw (rad). Used to rotate the world-frame
+                (dx, dy, dz) into the OLD-BASE frame before calling
+                ee_pose_after_base_move_keep_world_fixed (which expects
+                dpos_b0). Required for correct obs/left rebase when the anchor
+                yaw is non-zero — without it the rebased pose is off by
+                ‖R_yaw(anchor_yaw)·(dx,dy,0) − (dx,dy,0)‖ in world.
         """
         self.h5_dir = h5_dir
         self.demo_name = demo_name
@@ -63,6 +71,7 @@ class HDF5Writer:
             np.asarray(head_joints, dtype=np.float32)
             if head_joints is not None else None
         )
+        self.anchor_yaw = float(anchor_yaw)
 
         pose_label = _format_pose_label(base_delta)
         self.filename = f"demo_{demo_name}_pose_{pose_label}.h5"
@@ -174,17 +183,28 @@ class HDF5Writer:
             local_idx: 0-based index within the h5 datasets
             source_left_row: (8,) array [pos(3), quat_xyzw(4), gripper(1)]
                              from source h5
-            base_delta: [dx, dy, dz, yaw] base delta
+            base_delta: [dx, dy, dz, yaw] base delta — (dx, dy, dz) in WORLD,
+                yaw is the dyaw step.
         """
         ee_pos = source_left_row[:3]
         ee_quat = source_left_row[3:7]
         gripper = source_left_row[7]
 
-        dpos = [base_delta[0], base_delta[1], base_delta[2]]
+        # ee_pose_after_base_move_keep_world_fixed expects dpos_b0 in the OLD
+        # BASE frame, but the IK pipeline places the base at world position
+        # (anchor + (dx, dy, 0)) — so (dx, dy, dz) is in WORLD frame. Rotate
+        # by R_yaw(-anchor_yaw) to convert world -> old base before calling the
+        # rebase. When anchor_yaw == 0 this is a no-op.
+        from scipy.spatial.transform import Rotation
+        R_world_oldbase = Rotation.from_euler("z", self.anchor_yaw).as_matrix()
+        dpos_world = np.array(
+            [base_delta[0], base_delta[1], base_delta[2]], dtype=np.float64,
+        )
+        dpos_b0 = R_world_oldbase.T @ dpos_world
         yaw = float(base_delta[3])
 
         new_pos, new_quat = ee_pose_after_base_move_keep_world_fixed(
-            ee_pos, ee_quat, dpos, yaw
+            ee_pos, ee_quat, dpos_b0, yaw
         )
 
         self.file["obs"]["left"][local_idx, :3] = np.array(new_pos, np.float64)

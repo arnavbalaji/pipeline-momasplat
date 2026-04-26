@@ -169,7 +169,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  save_h5=False, source_dsets=None, h5_out_dir=None,
                  overwrite_h5=False, all_common_frames=None,
                  wandb_run=None, save_depth_npy=False, depth_maps_dir=None,
-                 head_joints=None):
+                 head_joints=None, anchor_yaw=0.0):
     """Render composed frames at camera-delta perturbed poses for one demo."""
     demo_videos_dir = os.path.join(videos_dir, demo_name) if save_videos else None
 
@@ -210,7 +210,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                   if head_joints is not None and delta_i < len(head_joints)
                   else None)
             h5_writer = HDF5Writer(h5_out_dir, demo_name, base_delta, overwrite_h5,
-                                   head_joints=hj)
+                                   head_joints=hj, anchor_yaw=anchor_yaw)
             if h5_writer.should_skip():
                 print(f"  [SKIP-H5] {demo_name} {delta_label}: h5 already complete", flush=True)
                 h5_writer = None  # still render for PNG/video if needed
@@ -934,9 +934,18 @@ def main():
                 demo_base_deltas = base_deltas
                 demo_head_joints = None
 
+            # Anchor world yaw — needed by HDF5Writer to convert (dx, dy, dz)
+            # from world frame (IK base placement) to old-base frame (rebase).
+            anchor_yaw = 0.0
+            if per_demo_deltas is not None:
+                demo_entry = per_demo_deltas.get(demo_name, {}) or {}
+                anchor_sim = demo_entry.get("anchor_sim") or {}
+                anchor_yaw = float(anchor_sim.get("yaw", 0.0))
+
             print(f"[INFO] {demo_name}: {len(all_common_frames)} total frames, "
                   f"{len(sampled_frames)} sampled, "
-                  f"{len(demo_cam_deltas)} deltas, robot={'yes' if has_robot else 'no'}", flush=True)
+                  f"{len(demo_cam_deltas)} deltas, robot={'yes' if has_robot else 'no'}, "
+                  f"anchor_yaw={np.degrees(anchor_yaw):+.2f}°", flush=True)
 
             process_demo(
                 demo_name, sampled_frames, scene_pose_dict, obj_pose_dict,
@@ -961,6 +970,7 @@ def main():
                 save_depth_npy=cfg["save_depth_npy"],
                 depth_maps_dir=depth_maps_dir,
                 head_joints=demo_head_joints,
+                anchor_yaw=anchor_yaw,
             )
             demos_processed += 1
 
