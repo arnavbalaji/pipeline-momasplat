@@ -50,6 +50,32 @@ def stats_for_actions_and_low_dim_obs(args, demos):
     print(stats)
     return stats
 
+def _extract_head_joints(h5_file, n_frames):
+    """Return head_joints as np.float32 array of shape (n_frames, 2).
+
+    Two storage formats:
+      - per-frame:  h5_file['obs/head_joints']  shape (T, 2)
+                    (originals at /mnt/efs/man_merged_3viewpoints/)
+      - per-demo:   h5_file.attrs['head_joints']  shape (2,) broadcast to (T, 2)
+                    (generated at .../unified_out_varied_head_fixed_left_pose/)
+    """
+    if 'obs' in h5_file and 'head_joints' in h5_file['obs']:
+        arr = np.asarray(h5_file['obs/head_joints'][:], dtype=np.float32)
+        assert arr.shape == (n_frames, 2), \
+            f"obs/head_joints shape {arr.shape} != ({n_frames}, 2)"
+        return arr
+
+    if 'head_joints' in h5_file.attrs:
+        v = np.asarray(h5_file.attrs['head_joints'], dtype=np.float32).reshape(-1)
+        assert v.shape == (2,), f"attrs['head_joints'] shape {v.shape} != (2,)"
+        return np.broadcast_to(v[None, :], (n_frames, 2)).astype(np.float32).copy()
+
+    raise KeyError(
+        f"head_joints not found in {h5_file.filename}: "
+        f"no obs/head_joints and no attrs['head_joints']"
+    )
+
+
 def preprocess(data, convert_to_rgb=False):
     d = {}
     for k in data.keys():
@@ -87,9 +113,11 @@ def preprocess(data, convert_to_rgb=False):
 
         else:
             d[k] = data[k][:]
-    d['obs']['privileged_info'] = np.zeros((len(d['actions']), 2))
+    n_frames = len(d['actions'])
+    d['obs']['head_joints'] = _extract_head_joints(data, n_frames)
+    d['obs']['privileged_info'] = np.zeros((n_frames, 2))
     d['obs']['privileged_info'][:, 1] = 1
-    print(d['obs']['privileged_info']) 
+    print(d['obs']['privileged_info'])
     return d
 
 def preprocess_demo(data_path, demo, convert_to_rgb=False):

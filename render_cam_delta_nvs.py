@@ -661,8 +661,36 @@ def main():
                 per_demo_deltas[demo]["base_deltas"] = ik_data.get("base_deltas", [])
                 if "head_joints" in ik_data:
                     per_demo_deltas[demo]["head_joints"] = ik_data["head_joints"]
+                # anchor_sim source order:
+                #   1) per-demo cam_deltas.json — written by
+                #      sample_and_ik_postprocess.write_per_demo_colmap_cam_deltas_json
+                #      (newer runs, post fix)
+                #   2) upstream perturbed_cam_deltas.json in out_dir / efs_out_dir
+                #      (backward-compat for already-generated runs)
+                # HDF5Writer needs this for the obs/left rebase fix
+                # (R_yaw(-anchor_yaw) world->old-base rotation).
+                if "anchor_sim" in ik_data:
+                    per_demo_deltas[demo]["anchor_sim"] = ik_data["anchor_sim"]
+                if "anchor_sim" not in per_demo_deltas[demo]:
+                    for d in (cfg.get("out_dir"), cfg.get("efs_out_dir")):
+                        if not d:
+                            continue
+                        pcd_path = os.path.join(d, "perturbed_cam_deltas.json")
+                        if not os.path.isfile(pcd_path):
+                            continue
+                        try:
+                            with open(pcd_path) as g:
+                                upstream = json.load(g)
+                            if demo in upstream and "anchor_sim" in upstream[demo]:
+                                per_demo_deltas[demo]["anchor_sim"] = upstream[demo]["anchor_sim"]
+                                break
+                        except Exception as _e:
+                            print(f"[WARN] {demo}: failed to read anchor_sim from {pcd_path}: {_e}", flush=True)
+                src = "per-demo" if "anchor_sim" in ik_data else (
+                    "upstream-pcd" if "anchor_sim" in per_demo_deltas[demo] else "MISSING"
+                )
                 print(f"[INFO] {demo}: loaded {len(per_demo_deltas[demo]['cam_deltas'])} "
-                      f"cam_deltas from unified output", flush=True)
+                      f"cam_deltas from unified output  anchor_sim={src}", flush=True)
         elif per_demo_deltas is not None:
             # Per-demo format: call IK pipeline once per demo with demo-specific deltas
             rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
