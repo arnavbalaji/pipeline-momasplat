@@ -23,6 +23,24 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Output**: Masks in `il_frames_padded/demo_*/masks_{obj_id}/`, scene masks in `{colmap_dir}/scene_masks/`
 - **Usage**: `python run_segmentation.py --config config_scene.yaml`
 
+**`run_segmentation_parallel_diff.py`** - Re-run segmentation only for demos whose `start_clicks.json` changed
+- **Input**: `--config` (same schema as `segmentation_conf.yaml`; `class_name`/`class_names_json` not needed — GSAM is skipped), `--old_clicks` and `--new_clicks` JSON paths
+- **Behavior**:
+  - Diffs the two clicks JSONs; demos that differ (modified or added) are "changed".
+  - Writes a filtered `changed_start_clicks.json` and runs `run_sam_video_parallel.py` on those demos only (with `--overwrite`).
+  - Aggregate steps (`generate_masked_rgb_*`, `merge_demos_*`, `pack_rgba_*`, `invert_masks`, `sam2_sanity_check`) re-run with `--overwrite` because they pool all demos.
+  - If no demos changed, only copies the new clicks file into place and exits.
+  - Skips GSAM and the manual verification gate (caller supplies clicks).
+- **Output**: Updated SAM2/merged outputs under `gsam_data_dir`; logs and `diff_manifest.json` under `{input_dir}/scene_logs/segmentation[_cropped]_diff/`
+- **Flags**: `--dry_run` prints the diff and exits without running anything
+- **Usage**:
+  ```bash
+  python run_segmentation_parallel_diff.py \
+    --config configs/segmentation_<scene>.yaml \
+    --old_clicks <old_start_clicks.json> \
+    --new_clicks <new_start_clicks.json>
+  ```
+
 ### Scene Reconstruction
 **`run_scene_gsplat_with_gsam.py`** - Full scene reconstruction
 - **Input**: `merged.mp4`, `global_start_end_frames.json`, scene masks
@@ -40,7 +58,7 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Key args**:
   - `--ease_power` (default 2.0): ease-in exponent; >1 = slow start, bigger changes at end
   - `--cyclic_ratio` (default 0.45): drops keyframe K if `d(prev,next) < ratio*d(prev,K)` (backtracking)
-  - `--smooth_trans_thr` (default 0.03) + `--smooth_rot_thr` (default 2.0°): drop near-stationary keyframes
+  - `--smooth_trans_thr` (default 0.05) + `--smooth_rot_thr` (default 3.0°): drop near-stationary keyframes. Note: 3.0° default has not been verified against prior-scale scenes.
   - `--se3_rot_weight` (default 1.0): rotation weight in SE(3) distance
   - `--k`, `--perc`: global kNN outlier detection (same as original)
   - `--interpolate_to_end`: hold last pose to desired end frame
@@ -511,6 +529,12 @@ Regression test for `merge_preprocessed_folders.py`. Creates two 2-demo subsets 
 ### Segmentation
 ```bash
 python run_segmentation.py --config config_scene.yaml
+
+# Re-run only demos whose clicks changed (skips GSAM + verification gate)
+python run_segmentation_parallel_diff.py \
+  --config configs/segmentation_<scene>.yaml \
+  --old_clicks <old_start_clicks.json> \
+  --new_clicks <new_start_clicks.json>
 ```
 
 ### Scene Reconstruction

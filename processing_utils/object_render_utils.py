@@ -353,11 +353,23 @@ def save_mp4_and_frames(frames_pil, out_dir, stem, suffix, save_frames, fps=5):
 # ---------------------------------------------------------------------------
 
 def get_sorted_parser_poses(runner):
-    """Return (image_paths, camtoworlds [N,4,4]) sorted by frame index."""
+    """Return (image_paths, camtoworlds [N,4,4]) sorted by frame index.
+
+    Sorts by the trailing integer in the filename stem (e.g. 'vid2_2_000030' -> 30).
+    Falls back to lexicographic order if no trailing digits are found.
+    """
+    import re
     image_paths = runner.parser.image_paths
     camtoworlds = np.array(runner.parser.camtoworlds)  # (N, 4, 4)
-    frame_indices = np.array([int(os.path.splitext(os.path.basename(p))[0]) for p in image_paths])
-    order = np.argsort(frame_indices)
+    def _idx(p):
+        stem = os.path.splitext(os.path.basename(p))[0]
+        m = re.search(r"(\d+)$", stem)
+        return int(m.group(1)) if m else -1
+    frame_indices = np.array([_idx(p) for p in image_paths])
+    if np.all(frame_indices == -1):
+        order = np.argsort([os.path.basename(p) for p in image_paths])
+    else:
+        order = np.argsort(frame_indices)
     return [image_paths[i] for i in order], camtoworlds[order]
 
 
@@ -381,11 +393,11 @@ def composite_frame(obj_rgb, alpha, bg_bgr, blend_alpha=1.0):
     return (effective_alpha * obj_bgr + (1.0 - effective_alpha) * bg_bgr).astype(np.uint8)
 
 
-def load_bg(background_dir, frame_idx):
-    """Load background image by frame index; tries 6-digit then 5-digit zero-padding."""
-    bg_path = os.path.join(background_dir, f"{frame_idx:06d}.png")
+def load_bg(background_dir, frame_idx, prefix=""):
+    """Load background image by frame index; tries {prefix}{6-digit}.png then 5-digit."""
+    bg_path = os.path.join(background_dir, f"{prefix}{frame_idx:06d}.png")
     if not os.path.exists(bg_path):
-        bg_path = os.path.join(background_dir, f"{frame_idx:05d}.png")
+        bg_path = os.path.join(background_dir, f"{prefix}{frame_idx:05d}.png")
     return cv2.imread(bg_path)
 
 

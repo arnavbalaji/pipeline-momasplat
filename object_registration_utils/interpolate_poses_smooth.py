@@ -424,8 +424,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--normalize", action="store_true")
     ap.add_argument("--test_every", type=int, default=8)
     ap.add_argument(
-        "--il_start_end_frames_path", type=str, required=True,
-        help="JSON file with {key: [start_frame_id, end_frame_id]} pairs",
+        "--il_start_end_frames_path", type=str, default=None,
+        help="JSON file with {key: [start_frame_id, end_frame_id]} pairs. "
+             "Ignored when --single_segment is set.",
+    )
+    ap.add_argument(
+        "--name_prefix", type=str, default="",
+        help="Filter COLMAP images to those whose basename starts with this "
+             "prefix (e.g. 'vid3_'). Also used to construct start/end image "
+             "names as f'{prefix}{frame_id:06d}.png'.",
+    )
+    ap.add_argument(
+        "--single_segment", action="store_true",
+        help="Skip JSON; build one segment spanning "
+             "[min..max] of filtered registered frames.",
     )
     ap.add_argument("--out_npz", type=str, default="interp_cam2world_smooth.npz")
     ap.add_argument("--k", type=int, default=10,
@@ -448,12 +460,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
-        "--smooth_rot_thr", type=float, default=2.0,
+        "--smooth_rot_thr", type=float, default=3.0,
         help=(
             "Smoothness: drop a keyframe if its rotation change from the\n"
             "previous kept keyframe is below this threshold (degrees).\n"
             "Set 0 to disable.\n"
-            "Default: 2.0 (calibrated for 27th_feb_exp3 scale)."
+            "Default: 3.0."
         ),
     )
     ap.add_argument(
@@ -518,7 +530,36 @@ def main():
 
     camtoworlds = np.array(parser.camtoworlds, dtype=np.float64)
     image_names = np.array(parser.image_names, dtype=object)
-    frame_ids   = np.array([get_frame_id_from_name(n) for n in image_names], dtype=np.int32)
+
+    def _frame_id_tolerant(n: str) -> int:
+        import re, os as _os
+        stem = _os.path.splitext(_os.path.basename(n))[0]
+        m = re.search(r"(\d+)$", stem)
+        if m is None:
+            raise ValueError(f"No trailing digits in image name: {n}")
+        return int(m.group(1))
+
+    # Optional filtering by basename prefix (e.g. 'vid3_')
+    if args.name_prefix:
+        import os as _os
+        keep_mask = np.array([
+            _os.path.basename(str(n)).startswith(args.name_prefix)
+            for n in image_names
+        ])
+        n_before = len(image_names)
+        image_names = image_names[keep_mask]
+        camtoworlds = camtoworlds[keep_mask]
+        print(f"[name_prefix] filtered to '{args.name_prefix}*': "
+              f"{len(image_names)}/{n_before} images")
+        if len(image_names) == 0:
+            raise SystemExit("No images match --name_prefix")
+
+    # Use tolerant frame-id extractor so prefixed names like 'vid3_000030.png'
+    # work alongside plain '000036.png' / 'frame_0000001632.jpg'.
+    try:
+        frame_ids = np.array([get_frame_id_from_name(n) for n in image_names], dtype=np.int32)
+    except Exception:
+        frame_ids = np.array([_frame_id_tolerant(n) for n in image_names], dtype=np.int32)
 
     # global kNN outlier detection
     outlier_mask, _, thr = detect_pose_outliers(camtoworlds, k=args.k, perc=args.perc)
@@ -529,10 +570,18 @@ def main():
     )
 
     # load segment definitions
-    raw = json.load(open(args.il_start_end_frames_path, "r"))
-    start_end_list = []
-    for key in raw:
-        start_end_list.extend([raw[key][0], raw[key][1]])
+    if args.single_segment:
+        sid_min = int(frame_ids.min())
+        sid_max = int(frame_ids.max())
+        start_end_list = [sid_min, sid_max]
+        print(f"[single_segment] using [{sid_min}..{sid_max}]")
+    else:
+        if not args.il_start_end_frames_path:
+            raise SystemExit("Must provide --il_start_end_frames_path or --single_segment")
+        raw = json.load(open(args.il_start_end_frames_path, "r"))
+        start_end_list = []
+        for key in raw:
+            start_end_list.extend([raw[key][0], raw[key][1]])
 
     out_frames, out_Ts, seg_meta = [], [], []
     num_pairs = len(start_end_list) // 2
@@ -541,7 +590,10 @@ def main():
     for seg_idx in range(num_pairs):
         sid = start_end_list[2 * seg_idx]
         eid = start_end_list[2 * seg_idx + 1]
-        if use_frame_prefix:
+        if args.name_prefix:
+            start_name = args.name_prefix + str(sid).zfill(6) + ".png"
+            end_name   = args.name_prefix + str(eid).zfill(6) + ".png"
+        elif use_frame_prefix:
             start_name = "frame_" + str(sid).zfill(10) + ".jpg"
             end_name   = "frame_" + str(eid).zfill(10) + ".jpg"
         else:
@@ -602,7 +654,7 @@ def main():
 
     out_frames_arr = np.array(out_frames, dtype=np.int32)
     out_Ts_arr     = np.stack(out_Ts, axis=0)
-    out_names      = np.array([f"{int(f):06d}.png" for f in out_frames_arr], dtype=object)
+    out_names      = np.array([f"{args.name_prefix}{int(f):06d}.png" for f in out_frames_arr], dtype=object)
 
     np.savez(
         args.out_npz,
