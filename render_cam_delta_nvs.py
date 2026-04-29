@@ -16,6 +16,7 @@ sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 import json
 import os
 import shutil
+import subprocess
 
 import cv2
 import h5py
@@ -93,6 +94,36 @@ def find_robot_delta_dir(robot_demo_dir, base_delta, tol=1e-3):
     return None
 
 
+def _rsync_demo_from_efs(cfg, demo):
+    """Pull this demo's prior IK outputs from EFS to local before re-running IK.
+
+    The orchestrator moves local `out_dir` to `efs_out_dir` at the end of each
+    run and deletes local (see copytree/rmtree at end of main). On the next run,
+    local is empty — so IK would redo everything and the downstream compositor
+    would have no robot frames to read. Rsyncing the single demo we're about to
+    process restores the prior state for that demo only (avoids pulling the
+    full dataset for unrelated demos).
+
+    No-op when `efs_out_dir` is unset/equal to `out_dir`, or when EFS has no
+    prior output for this demo.
+    """
+    efs_out_dir = cfg.get("efs_out_dir")
+    out_dir = cfg.get("out_dir")
+    if not efs_out_dir or not out_dir or efs_out_dir == out_dir:
+        return
+    rel = os.path.relpath(cfg["ik_root_out_dir"], out_dir)
+    efs_demo_dir = os.path.join(efs_out_dir, rel, "rendered_robot", demo)
+    if not os.path.isdir(efs_demo_dir):
+        return
+    local_demo_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot", demo)
+    os.makedirs(local_demo_dir, exist_ok=True)
+    print(f"[INFO] rsync EFS -> local for {demo}: {efs_demo_dir} -> {local_demo_dir}", flush=True)
+    subprocess.run(
+        ["rsync", "-a", "--info=stats1", efs_demo_dir + "/", local_demo_dir + "/"],
+        check=True,
+    )
+
+
 def _check_ik_output(cam_deltas_path, rendered_robot_dir, demo_names):
     """Return True if cam_deltas.json and all per-demo/delta dirs exist."""
     if not os.path.isfile(cam_deltas_path):
@@ -137,7 +168,7 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                  use_depth, save_frames, save_videos, fps,
                  save_h5=False, source_dsets=None, h5_out_dir=None,
                  overwrite_h5=False, all_common_frames=None,
-                 wandb_run=None):
+                 wandb_run=None, save_depth_npy=False, depth_maps_dir=None):
     """Render composed frames at camera-delta perturbed poses for one demo."""
     demo_videos_dir = os.path.join(videos_dir, demo_name) if save_videos else None
 
@@ -328,6 +359,14 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                     cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth_viz.jpg"), depth_viz,
                                 [cv2.IMWRITE_JPEG_QUALITY, 85])
 
+                # --- Save raw composed depth as .npy ---
+                if save_depth_npy and frame_idx in sampled_set and depth_maps_dir is not None:
+                    local_idx_npy = frame_idx - robot_offset
+                    demo_depth_dir = os.path.join(depth_maps_dir, demo_name, delta_label)
+                    os.makedirs(demo_depth_dir, exist_ok=True)
+                    np.save(os.path.join(demo_depth_dir, f"{local_idx_npy:06d}_depth.npy"),
+                            composed_depth.astype(np.float32))
+
                 # Collect for video (only for sampled frames)
                 if frame_idx in sampled_set:
                     frames_pil.append(Image.fromarray(result_bgr[:, :, ::-1]))
@@ -402,7 +441,53 @@ def main():
     with open(cfg["start_stop_json"]) as f:
         start_stop = json.load(f)
 
-    demo_names = cfg["demo_names"] if cfg["demo_names"] else list(start_stop.keys())
+    # Build parallel lists (ckpt / poses / data_dir) of the objects to composite.
+    # Supports either:
+    #   object_sources: [{object_ckpt, object_data_dir, object_poses}, ...]
+    # or the flat scalar/list form:
+    #   object_ckpt, object_data_dir, object_poses
+    def _as_list(x):
+        return list(x) if isinstance(x, (list, tuple)) else [x]
+
+    if cfg.get("object_sources"):
+        sources = cfg["object_sources"]
+        object_ckpts     = [s["object_ckpt"]     for s in sources]
+        object_poses_list = [s["object_poses"]    for s in sources]
+        object_data_dirs = [s["object_data_dir"] for s in sources]
+    else:
+        object_ckpts = _as_list(cfg["object_ckpt"])
+        object_poses_list = _as_list(cfg["object_poses"])
+        object_data_dirs = _as_list(cfg["object_data_dir"])
+    assert len(object_ckpts) == len(object_poses_list) == len(object_data_dirs), (
+        f"object_ckpt ({len(object_ckpts)}), object_poses ({len(object_poses_list)}), "
+        f"object_data_dir ({len(object_data_dirs)}) must have matching lengths")
+    print(f"[INFO] {len(object_ckpts)} object(s) configured", flush=True)
+
+    # Load all object pose dicts up front; used both for demo selection and rendering.
+    print("[INFO] Loading object poses...", flush=True)
+    obj_pose_dicts = [build_pose_dict(p) for p in object_poses_list]
+    obj_pose_frame_sets = [set(pd.keys()) for pd in obj_pose_dicts]
+    for i, (p, pd) in enumerate(zip(object_poses_list, obj_pose_dicts)):
+        print(f"[INFO]   obj[{i}] {len(pd)} frames ({p})", flush=True)
+
+    def _find_obj_idx_for_demo(demo):
+        """Return the index of the first obj pose file with a frame in this demo's
+        manipulation range [man_start, man_end), or None if none registered."""
+        if demo not in start_stop:
+            return None
+        demo_range = range(int(start_stop[demo][0]), int(start_stop[demo][1]))
+        demo_frames = set(demo_range)
+        for i, fs in enumerate(obj_pose_frame_sets):
+            if demo_frames & fs:
+                return i
+        return None
+
+    if cfg["demo_names"]:
+        demo_names = cfg["demo_names"]
+    else:
+        demo_names = [d for d in start_stop if _find_obj_idx_for_demo(d) is not None]
+        print(f"[INFO] demo_names not provided; auto-selected {len(demo_names)} "
+              f"demos registered in at least one object pose file", flush=True)
 
     # Load camera deltas and base deltas -- detect flat vs per-demo format
     with open(cfg["cam_deltas_json"]) as f:
@@ -466,11 +551,19 @@ def main():
                 #         len(os.listdir(demo_robot_dir)) > 0:
                 #     print(f"[INFO] IK output for {demo} already exists, skipping", flush=True)
                 #     continue
+                if not cfg.get("ik_overwrite", False):
+                    _rsync_demo_from_efs(cfg, demo)
                 temp_json = os.path.join(cfg["ik_root_out_dir"], f"_temp_deltas_{demo}.json")
                 with open(temp_json, "w") as f:
                     temp_data = {"base_deltas": per_demo_deltas[demo].get("base_deltas", [])}
                     if "cam_deltas" in per_demo_deltas[demo]:
                         temp_data["cam_deltas"] = per_demo_deltas[demo]["cam_deltas"]
+                    if "head_joints" in per_demo_deltas[demo]:
+                        temp_data["head_joints"] = per_demo_deltas[demo]["head_joints"]
+                    if "centroid_sim" in per_demo_deltas[demo]:
+                        temp_data["centroid_sim"] = per_demo_deltas[demo]["centroid_sim"]
+                    if "anchor_sim" in per_demo_deltas[demo]:
+                        temp_data["anchor_sim"] = per_demo_deltas[demo]["anchor_sim"]
                     json.dump(temp_data, f)
                 cfg_copy = dict(cfg)
                 cfg_copy["cam_deltas_json"] = temp_json
@@ -505,6 +598,9 @@ def main():
             ik_cam_deltas_path = cfg.get("ik_cam_deltas_out") or \
                 os.path.join(cfg["ik_root_out_dir"], "cam_deltas.json")
             rendered_robot_dir = os.path.join(cfg["ik_root_out_dir"], "rendered_robot")
+            if not cfg.get("ik_overwrite", False):
+                for demo in demo_names:
+                    _rsync_demo_from_efs(cfg, demo)
             ik_complete = _check_ik_output(ik_cam_deltas_path, rendered_robot_dir, demo_names)
             if not cfg.get("ik_overwrite", False) and ik_complete:
                 print(f"[INFO] IK output already complete, skipping IK pipeline", flush=True)
@@ -527,10 +623,6 @@ def main():
     scene_pose_dict = build_pose_dict(cfg["scene_poses"])
     print(f"[INFO] Scene poses: {len(scene_pose_dict)} frames", flush=True)
 
-    print("[INFO] Loading object poses...", flush=True)
-    obj_pose_dict = build_pose_dict(cfg["object_poses"])
-    print(f"[INFO] Object poses: {len(obj_pose_dict)} frames", flush=True)
-
     # Load COLMAP cameras (for intrinsics)
     print("[INFO] Loading COLMAP cameras...", flush=True)
     dataset = load_colmap_cameras(
@@ -543,6 +635,7 @@ def main():
     out_dir = cfg["out_dir"]
     frames_dir = os.path.join(out_dir, "frames")
     videos_dir = os.path.join(out_dir, "videos")
+    depth_maps_dir = os.path.join(out_dir, "depth_maps")
     os.makedirs(out_dir, exist_ok=True)
 
     # Check robot availability
@@ -572,17 +665,32 @@ def main():
 
     # Load models
     print("[INFO] Loading scene checkpoint...", flush=True)
-    with load_checkpoint(cfg["scene_checkpoint"], backend="python") as (method, _):
-        print("[INFO] Loading object runner...", flush=True)
-        runner, cfg_gsplat = load_runner(cfg["object_ckpt"], cfg["object_data_dir"], out_dir)
-        K, height, width = get_intrinsics(runner)
-        print(f"[INFO] Object render size: {width}x{height}", flush=True)
+    runner_cache = {}
 
+    def _get_runner(obj_idx):
+        """Lazily load and cache the runner/intrinsics for an object index."""
+        if obj_idx not in runner_cache:
+            print(f"[INFO] Loading object runner [{obj_idx}] "
+                  f"ckpt={object_ckpts[obj_idx]}", flush=True)
+            r, cg = load_runner(object_ckpts[obj_idx], object_data_dirs[obj_idx], out_dir)
+            K_, h_, w_ = get_intrinsics(r)
+            print(f"[INFO] Object[{obj_idx}] render size: {w_}x{h_}", flush=True)
+            runner_cache[obj_idx] = (r, cg, K_, h_, w_)
+        return runner_cache[obj_idx]
+
+    with load_checkpoint(cfg["scene_checkpoint"], backend="python") as (method, _):
         demos_processed = 0
         for demo_name in tqdm(demo_names, desc="Demos"):
             if demo_name not in start_stop:
                 print(f"[WARN] {demo_name} not in start_stop_json, skipping.", flush=True)
                 continue
+
+            obj_idx = _find_obj_idx_for_demo(demo_name)
+            if obj_idx is None:
+                print(f"[WARN] {demo_name} not registered in any object pose file, skipping.", flush=True)
+                continue
+            obj_pose_dict = obj_pose_dicts[obj_idx]
+            runner, cfg_gsplat, K, height, width = _get_runner(obj_idx)
 
             man_start     = int(start_stop[demo_name][0])
             man_end       = int(start_stop[demo_name][1])
@@ -681,6 +789,8 @@ def main():
                 overwrite_h5=cfg["overwrite_h5"],
                 all_common_frames=all_common_frames,
                 wandb_run=wandb_run,
+                save_depth_npy=cfg["save_depth_npy"],
+                depth_maps_dir=depth_maps_dir,
             )
             demos_processed += 1
 

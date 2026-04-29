@@ -36,6 +36,8 @@ def load_config_and_args():
     parser.add_argument("--fps",         type=int,   default=None)
     parser.add_argument("--save_frames", action="store_true", default=None)
     parser.add_argument("--save_videos", action="store_true", default=None)
+    parser.add_argument("--save_depth_npy", action="store_true", default=None,
+                        help="Save raw composed depth maps per frame as .npy")
     parser.add_argument("--save_h5",     action="store_true", default=None)
     parser.add_argument("--source_h5_dir", default=None,
                         help="Dir with source demo_*.h5 (required when --save_h5)")
@@ -89,6 +91,8 @@ def load_config_and_args():
         cfg["save_frames"] = True
     if cli.save_videos:
         cfg["save_videos"] = True
+    if cli.save_depth_npy:
+        cfg["save_depth_npy"] = True
     if cli.save_h5:
         cfg["save_h5"] = True
     if cli.source_h5_dir is not None:
@@ -134,6 +138,7 @@ def load_config_and_args():
     cfg.setdefault("efs_out_dir", None)
     cfg.setdefault("save_frames", False)
     cfg.setdefault("save_videos", True)
+    cfg.setdefault("save_depth_npy", False)
     cfg.setdefault("save_h5", False)
     cfg.setdefault("source_h5_dir", None)
     cfg.setdefault("h5_out_dir", None)
