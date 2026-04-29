@@ -1,4 +1,4 @@
-"""YAML + CLI config loader for render_cam_delta_nvs.py."""
+"""YAML + CLI config loaders for pipeline scripts."""
 
 import argparse
 import yaml
@@ -176,5 +176,116 @@ def load_config_and_args():
     cfg.setdefault("wandb_run_id", None)
     cfg.setdefault("wandb_group", None)
     cfg.setdefault("wandb_job_type", None)
+
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Composed NVS config loader
+# ---------------------------------------------------------------------------
+
+_ORBIT_AXIS_CHOICES = [
+    "camera_up", "camera_right", "camera_fwd",
+    "world_x", "world_y", "world_z",
+]
+
+
+def load_composed_nvs_config():
+    """Load YAML config then override with any explicitly provided CLI args
+    for test_composed_novel_view_synthesis.py."""
+    parser = argparse.ArgumentParser(
+        description="Composed NVS: orbit and offset videos with scene + object rendered together."
+    )
+    parser.add_argument("--config", required=True, help="Path to YAML config file")
+
+    # All config fields as optional CLI overrides
+    # Scene inputs
+    parser.add_argument("--scene_checkpoint", default=None)
+    parser.add_argument("--scene_colmap_dir", default=None)
+    parser.add_argument("--scene_images_dir", default=None)
+    parser.add_argument("--scene_poses", default=None)
+
+    # Object inputs
+    parser.add_argument("--object_ckpt", default=None)
+    parser.add_argument("--object_data_dir", default=None)
+    parser.add_argument("--object_poses", default=None)
+
+    # Demo selection
+    parser.add_argument("--start_stop_json", default=None)
+    parser.add_argument("--demo_names", nargs="+", default=None)
+
+    # Output
+    parser.add_argument("--out_dir", default=None)
+
+    # Orbit options
+    parser.add_argument("--orbit_frames", type=int, default=None)
+    parser.add_argument("--orbit_radius", type=float, default=None)
+    parser.add_argument("--orbit_angle", type=float, default=None)
+    parser.add_argument("--orbit_axis", default=None, choices=_ORBIT_AXIS_CHOICES)
+
+    # Offset options
+    parser.add_argument("--offset_frames", type=int, default=None)
+    parser.add_argument("--offset_horiz", type=float, default=None)
+    parser.add_argument("--offset_vert", type=float, default=None)
+
+    # Video options
+    parser.add_argument("--fps", type=int, default=None)
+    parser.add_argument("--save_frames", action="store_true", default=False)
+    parser.add_argument("--no_collage", action="store_true", default=False)
+
+    # Reconstruction options
+    parser.add_argument("--reconstruction", action="store_true", default=False)
+    parser.add_argument("--recon_sample_rate", type=int, default=None)
+
+    # Wandb
+    parser.add_argument("--wandb_project", default=None)
+    parser.add_argument("--wandb_run_name", default=None)
+    parser.add_argument("--log_wandb", action="store_true", default=False)
+
+    cli = parser.parse_args()
+
+    with open(cli.config) as f:
+        cfg = yaml.safe_load(f)
+
+    # Apply CLI overrides (non-None values only)
+    for key in ["scene_checkpoint", "scene_colmap_dir", "scene_images_dir", "scene_poses",
+                "object_ckpt", "object_data_dir", "object_poses",
+                "start_stop_json", "demo_names", "out_dir",
+                "orbit_frames", "orbit_radius", "orbit_angle", "orbit_axis",
+                "offset_frames", "offset_horiz", "offset_vert",
+                "fps", "recon_sample_rate",
+                "wandb_project", "wandb_run_name"]:
+        val = getattr(cli, key)
+        if val is not None:
+            cfg[key] = val
+    # Boolean flags — only override when explicitly set on CLI
+    if cli.save_frames:
+        cfg["save_frames"] = True
+    if cli.no_collage:
+        cfg["no_collage"] = True
+    if cli.reconstruction:
+        cfg["reconstruction"] = True
+    if cli.log_wandb:
+        cfg["log_wandb"] = True
+
+    # Defaults
+    cfg.setdefault("scene_images_dir", None)
+    cfg.setdefault("scene_poses", None)
+    cfg.setdefault("demo_names", [])
+    cfg.setdefault("orbit_frames", 30)
+    cfg.setdefault("orbit_radius", 3.0)
+    cfg.setdefault("orbit_angle", 15.0)
+    cfg.setdefault("orbit_axis", "world_y")
+    cfg.setdefault("offset_frames", 30)
+    cfg.setdefault("offset_horiz", 1.0)
+    cfg.setdefault("offset_vert", 0.5)
+    cfg.setdefault("fps", 5)
+    cfg.setdefault("save_frames", False)
+    cfg.setdefault("no_collage", False)
+    cfg.setdefault("reconstruction", False)
+    cfg.setdefault("recon_sample_rate", 10)
+    cfg.setdefault("wandb_project", "3dmoma_pipeline")
+    cfg.setdefault("wandb_run_name", None)
+    cfg.setdefault("log_wandb", False)
 
     return cfg

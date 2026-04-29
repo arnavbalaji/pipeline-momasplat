@@ -45,28 +45,36 @@ from processing_utils.object_render_utils import (
 
 
 def render_segment(runner, cfg, K, height, width, seg_poses, seg_frames,
-                   background_dir, mp4_path, frames_dir, fps, save_frames, blend_alpha=1.0):
+                   background_dir, mp4_path, frames_dir, fps, save_frames, blend_alpha=1.0,
+                   bg_prefix=""):
     """Render one sequence of poses and composite onto background; write MP4 and optional PNGs.
 
     seg_poses: (N, 4, 4) numpy array of cam-to-world matrices.
+    Frames with no matching background image are skipped.
     """
     writer = imageio.get_writer(mp4_path, fps=fps, codec="libx264", quality=8)
 
+    n_skipped = 0
     for i in tqdm(range(len(seg_poses))):
         frame_idx = int(seg_frames[i])
+        bg_bgr = load_bg(background_dir, frame_idx, prefix=bg_prefix)
+        if bg_bgr is None:
+            n_skipped += 1
+            continue
         obj_rgb, alpha, _ = render_single_pose_raw(runner, cfg, K, height, width, seg_poses[i])
-
-        bg_bgr = load_bg(background_dir, frame_idx)
         merged_bgr = composite_frame(obj_rgb, alpha, bg_bgr, blend_alpha=blend_alpha)
 
         if save_frames:
-            cv2.imwrite(os.path.join(frames_dir, f"{frame_idx:06d}.png"), merged_bgr)
+            out_name = f"{bg_prefix}{frame_idx:06d}.png" if bg_prefix else f"{frame_idx:06d}.png"
+            cv2.imwrite(os.path.join(frames_dir, out_name), merged_bgr)
         writer.append_data(merged_bgr[:, :, ::-1])  # imageio expects RGB
 
     writer.close()
+    if n_skipped:
+        print(f"[render_segment] skipped {n_skipped}/{len(seg_poses)} frames (no bg image)", flush=True)
 
 
-def render_from_npz(runner, cfg, K, height, width, poses_path, background_dir, out_dir, fps, save_frames, blend_alpha=1.0, wandb_run=None):
+def render_from_npz(runner, cfg, K, height, width, poses_path, background_dir, out_dir, fps, save_frames, blend_alpha=1.0, wandb_run=None, bg_prefix=""):
     """Render using interpolated poses npz; outputs one MP4 per segment."""
     poses_data = np.load(poses_path, allow_pickle=True)
     camtoworlds = poses_data["camtoworld"]        # (M, 4, 4)
@@ -94,13 +102,14 @@ def render_from_npz(runner, cfg, K, height, width, poses_path, background_dir, o
             os.makedirs(frames_dir, exist_ok=True)
 
         render_segment(runner, cfg, K, height, width, seg_poses, seg_frames,
-                       background_dir, mp4_path, frames_dir, fps, save_frames, blend_alpha=blend_alpha)
+                       background_dir, mp4_path, frames_dir, fps, save_frames, blend_alpha=blend_alpha,
+                       bg_prefix=bg_prefix)
         print(f"[INFO] Saved {mp4_path}", flush=True)
         if wandb_run is not None:
             log_video_to_wandb(wandb_run, demo_name, mp4_path, fps)
 
 
-def render_from_colmap(runner, cfg, K, height, width, background_dir, out_dir, fps, save_frames, blend_alpha=1.0, wandb_run=None):
+def render_from_colmap(runner, cfg, K, height, width, background_dir, out_dir, fps, save_frames, blend_alpha=1.0, wandb_run=None, bg_prefix=""):
     """Render using COLMAP training poses from runner.parser; outputs a single rendered.mp4."""
     image_names = runner.parser.image_names
     camtoworlds = np.array(runner.parser.camtoworlds)  # (N, 4, 4)
@@ -144,11 +153,11 @@ def main(args):
     if args.poses:
         render_from_npz(runner, cfg, K, height, width, args.poses,
                         args.background_dir, args.out_dir, args.fps, args.save_frames,
-                        blend_alpha=args.blend_alpha, wandb_run=wandb_run)
+                        blend_alpha=args.blend_alpha, wandb_run=wandb_run, bg_prefix=args.bg_prefix)
     else:
         render_from_colmap(runner, cfg, K, height, width,
                            args.background_dir, args.out_dir, args.fps, args.save_frames,
-                           blend_alpha=args.blend_alpha, wandb_run=wandb_run)
+                           blend_alpha=args.blend_alpha, wandb_run=wandb_run, bg_prefix=args.bg_prefix)
 
     if wandb_run is not None:
         wandb.finish()
@@ -158,7 +167,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Render object gsplat and paste onto background images.")
     parser.add_argument("--ckpt",           required=True,              help="Path to checkpoint .pt file")
     parser.add_argument("--data_dir",       required=True,              help="Object model root dir (for COLMAP Parser)")
-    parser.add_argument("--background_dir", required=True,              help="Dir with background images ({frame:06d}.png)")
+    parser.add_argument("--background_dir", required=True,              help="Dir with background images ({prefix}{frame:06d}.png)")
+    parser.add_argument("--bg_prefix",      default="",                 help="Prefix for background filenames, e.g. 'vid3_'. Default: '' (none).")
     parser.add_argument("--out_dir",        required=True,              help="Output directory")
     parser.add_argument("--poses",          default=None,               help="Path to obj_poses_interpolated.npz (optional; omit to use COLMAP poses)")
     parser.add_argument("--fps",            type=int,   default=5,      help="MP4 frame rate (default: 5)")

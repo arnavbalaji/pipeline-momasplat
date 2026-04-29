@@ -95,6 +95,7 @@ def main():
         )
     center_crop_colmap = cfg['params'].get('center_crop_colmap', False)
     homo_overlap       = cfg['params'].get('homo_overlap', None)
+    use_box_prompt     = cfg['params'].get('use_box_prompt', True)
 
     # Parse GPU IDs from cuda_devices string (e.g. "0" -> [0], "0,1" -> [0, 1])
     gpu_ids = [int(g.strip()) for g in str(env_cfg['cuda_devices']).split(',')]
@@ -234,24 +235,29 @@ def main():
             )
 
     # -------------------------------------------------------------------------
-    # Verification gate: pause after GSAM and wait for user confirmation
+    # Verification gate: pause after GSAM and wait for user confirmation.
+    # Skipped when GSAM was skipped (e.g. manual_clicks_app already used).
     # -------------------------------------------------------------------------
-    print("\n" + "="*70)
-    print("GSAM extraction complete.")
-    print(f"  GSAM outputs:     {gsam_output_dir}")
-    print(f"  start_clicks.json: {start_clicks_json}")
-    print("\nPlease verify the segmentation masks before continuing.")
-    print("="*70)
-    while True:
-        answer = input("Have you verified the segmentation masks? [yes/no]: ").strip().lower()
-        if answer in ("yes", "y"):
-            break
-        elif answer in ("no", "n"):
-            print("Pipeline paused. Re-run when verification is complete.")
-            raise SystemExit(0)
-        else:
-            print("Please enter 'yes' or 'no'.")
-    print("Verification confirmed. Continuing with SAM2 segmentation...\n")
+    if 'gsam' in skip:
+        print("\nGSAM skipped — verification gate also skipped "
+              "(start_clicks.json assumed pre-validated).\n")
+    else:
+        print("\n" + "="*70)
+        print("GSAM extraction complete.")
+        print(f"  GSAM outputs:     {gsam_output_dir}")
+        print(f"  start_clicks.json: {start_clicks_json}")
+        print("\nPlease verify the segmentation masks before continuing.")
+        print("="*70)
+        while True:
+            answer = input("Have you verified the segmentation masks? [yes/no]: ").strip().lower()
+            if answer in ("yes", "y"):
+                break
+            elif answer in ("no", "n"):
+                print("Pipeline paused. Re-run when verification is complete.")
+                raise SystemExit(0)
+            else:
+                print("Please enter 'yes' or 'no'.")
+        print("Verification confirmed. Continuing with SAM2 segmentation...\n")
 
     # -------------------------------------------------------------------------
     # Task 1: SAM2 Video Segmentation (parallel across GPUs)
@@ -272,9 +278,9 @@ def main():
             f"--root_dir {gsam_data_dir} "
             f"--clicks_json {start_clicks_json} "
             f"--num_objects {num_objects} "
-            f"--use_box_prompt "
-            f"{'--overwrite ' if overwrite_sam2 else ''}"
-            f"--gpu_ids {gpu_ids_str}"
+            + ("--use_box_prompt " if use_box_prompt else "")
+            + f"{'--overwrite ' if overwrite_sam2 else ''}"
+            + f"--gpu_ids {gpu_ids_str}"
         )
         run_step(
             "sam2_video_parallel",

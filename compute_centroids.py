@@ -48,7 +48,20 @@ def derive_object_pose(T_WO, T_WC_new):
     return np.linalg.inv(T_WO) @ T_WC_new
 
 def build_pose_dict(npz_path):
-    """Load interpolated poses NPZ → {frame_idx(int): c2w(4,4)}."""
+    """Load interpolated poses NPZ → {frame_idx(int): c2w(4,4)}.
+
+    Accepts a single path (str) or a list of paths; in the list case, pose
+    dicts are merged in order (later entries override earlier on conflicting
+    frame indices). Useful when demos span multiple capture sessions with
+    separate obj_poses npz files.
+    """
+    if isinstance(npz_path, (list, tuple)):
+        merged = {}
+        for p in npz_path:
+            data = np.load(p, allow_pickle=True)
+            merged.update({int(fi): c2w for fi, c2w
+                           in zip(data["frame_indices"], data["camtoworld"])})
+        return merged
     data = np.load(npz_path, allow_pickle=True)
     return {int(fi): c2w for fi, c2w in zip(data["frame_indices"], data["camtoworld"])}
 
@@ -181,30 +194,51 @@ def main():
 
     config.setdefault("demo_names", [])
 
-    # Load object gsplat model
-    print("[INFO] Loading object gsplat model...", flush=True)
-    runner, cfg_gsplat = load_runner(
-        config["object_ckpt"], config["object_data_dir"], config["out_dir"]
-    )
-    K, obj_h, obj_w = get_intrinsics(runner)
-    print(f"[INFO] Object render size: {obj_w}x{obj_h}", flush=True)
+    # Resolve object sources (multi-source schema with single-source backcompat).
+    # Each source is {object_ckpt, object_data_dir, object_poses}; per-demo routing
+    # selects the source whose obj_pose_dict contains the demo's first_frame.
+    if "object_sources" in config:
+        sources_cfg = config["object_sources"]
+    else:
+        sources_cfg = [{
+            "object_ckpt": config["object_ckpt"],
+            "object_data_dir": config["object_data_dir"],
+            "object_poses": config["object_poses"],
+        }]
 
-    K_np = K.squeeze(0).cpu().numpy()
-    fx = float(K_np[0, 0])
-    fy = float(K_np[1, 1])
-    cx = float(config.get("calib_cx", K_np[0, 2]))
-    cy = float(config.get("calib_cy", K_np[1, 2]))
-    print(f"[INFO] Back-projection intrinsics: fx={fx:.2f} fy={fy:.2f} "
+    print(f"[INFO] Loading {len(sources_cfg)} object gsplat source(s)...", flush=True)
+    sources = []
+    fx = fy = cx = cy = None
+    obj_h = obj_w = None
+    for i, src in enumerate(sources_cfg):
+        print(f"[INFO]  source[{i}] ckpt={src['object_ckpt']}", flush=True)
+        runner_i, cfg_i = load_runner(
+            src["object_ckpt"], src["object_data_dir"], config["out_dir"]
+        )
+        K_i, h_i, w_i = get_intrinsics(runner_i)
+        K_np = K_i.squeeze(0).cpu().numpy()
+        fx_i = float(K_np[0, 0]); fy_i = float(K_np[1, 1])
+        cx_i = float(config.get("calib_cx", K_np[0, 2]))
+        cy_i = float(config.get("calib_cy", K_np[1, 2]))
+        pose_dict_i = build_pose_dict(src["object_poses"])
+        print(f"[INFO]  source[{i}] render={w_i}x{h_i} poses={len(pose_dict_i)} frames",
+              flush=True)
+        sources.append({
+            "runner": runner_i, "cfg": cfg_i, "K": K_i,
+            "h": h_i, "w": w_i,
+            "fx": fx_i, "fy": fy_i, "cx": cx_i, "cy": cy_i,
+            "pose_dict": pose_dict_i,
+        })
+        if fx is None:
+            fx, fy, cx, cy = fx_i, fy_i, cx_i, cy_i
+            obj_h, obj_w = h_i, w_i
+    print(f"[INFO] Back-projection intrinsics (source[0]): fx={fx:.2f} fy={fy:.2f} "
           f"cx={cx:.2f} cy={cy:.2f}", flush=True)
 
-    # Load poses
+    # Load scene poses (shared)
     print("[INFO] Loading scene poses...", flush=True)
     scene_pose_dict = build_pose_dict(config["scene_poses"])
     print(f"[INFO] Scene poses: {len(scene_pose_dict)} frames", flush=True)
-
-    print("[INFO] Loading object poses...", flush=True)
-    obj_pose_dict = build_pose_dict(config["object_poses"])
-    print(f"[INFO] Object poses: {len(obj_pose_dict)} frames", flush=True)
 
     with open(config["start_stop_json"]) as f:
         start_stop = json.load(f)
@@ -223,7 +257,10 @@ def main():
     delta_scale = float(config.get("delta_scale", 1.0))
 
     demo_names = config["demo_names"]
-    if not demo_names:
+    # Non-list sentinels (e.g. "from_centroids" used by the sampler) mean
+    # "process every demo in start_stop" — compute_centroids is the source of
+    # truth that decides which demos have object_source coverage.
+    if not demo_names or not isinstance(demo_names, list):
         demo_names = sorted(start_stop.keys(), key=lambda k: start_stop[k][0])
 
     results = {}
@@ -238,12 +275,23 @@ def main():
         if first_frame not in scene_pose_dict:
             print(f"  [SKIP] {demo_name}: frame {first_frame} not in scene poses", flush=True)
             continue
-        if first_frame not in obj_pose_dict:
-            print(f"  [SKIP] {demo_name}: frame {first_frame} not in object poses", flush=True)
+
+        # Route demo to the object source containing this first_frame.
+        matched = [i for i, s in enumerate(sources) if first_frame in s["pose_dict"]]
+        if not matched:
+            print(f"  [SKIP] {demo_name}: frame {first_frame} not in any object source",
+                  flush=True)
             continue
+        if len(matched) > 1:
+            print(f"  [WARN] {demo_name}: frame {first_frame} present in sources "
+                  f"{matched}; using source[{matched[0]}]", flush=True)
+        src = sources[matched[0]]
+        runner = src["runner"]; cfg_gsplat = src["cfg"]; K = src["K"]
+        obj_h, obj_w = src["h"], src["w"]
+        fx, fy, cx, cy = src["fx"], src["fy"], src["cx"], src["cy"]
 
         scene_c2w = scene_pose_dict[first_frame]
-        obj_c2w = obj_pose_dict[first_frame]
+        obj_c2w = src["pose_dict"][first_frame]
 
         # 1. Render object depth
         obj_depth, obj_alpha = _render_object_depth(
