@@ -7,9 +7,12 @@ from pathlib import Path
 
 from pipeline_utils import load_config, run_command, log_skip, get_video_longside
 
-GSAM_SCRIPT   = "/data/sateesh/gsam2/Grounded-SAM-2/grounded_sam2_gd1.5_demo.py"
-GSAM_WORK_DIR = "/data/sateesh/gsam2/Grounded-SAM-2"
-SAM2_WORK_DIR = "/data/sateesh/sam2"
+PIPELINE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Defaults preserved for back-compat with configs that don't set these env keys.
+DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
+DEFAULT_GSAM_SCRIPT = "grounded_sam2_gd1.5_demo.py"
+DEFAULT_SAM2_REPO   = "/data/sateesh/sam2"
 
 
 def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
@@ -81,6 +84,11 @@ def main():
 
     env_cfg  = cfg['env']
     data_cfg = cfg['data']
+
+    # External repo locations (configurable; defaults preserve previous behavior)
+    GSAM_WORK_DIR = env_cfg.get('gsam_repo', DEFAULT_GSAM_REPO)
+    GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
+    SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
 
     input_dir          = os.path.abspath(data_cfg['input_dir'])
     class_name         = data_cfg['class_name']
@@ -291,13 +299,21 @@ def main():
             cuda_visible=cuda_visible_str,
         )
 
+    # -------------------------------------------------------------------------
+    # Task 2: Postprocessing (per-object 02a/02b/02c + combined 03a/03b/03c/03d)
+    #   Skipped via skip='postprocessing'.
+    # -------------------------------------------------------------------------
+    if 'postprocessing' in skip:
+        log_skip(os.path.join(log_dir, "02_postprocessing.log"),
+                 "Postprocessing skipped via skip='postprocessing'.")
+    else:
         # --- Per-object: generate masked RGB, merge demos, pack RGBA ---
         for i in range(num_objects):
             merged_demos_dir = os.path.join(gsam_data_dir, f"merged_demos_{i}")
 
             run_step(
                 f"generate_masked_rgb_{i}",
-                f"python3 /data/sateesh/sam2/generate_masked_rgb_parallel.py "
+                f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
                 f"--root_dir {gsam_data_dir} "
                 f"--mask-dir masks_{i} "
                 f"--output-dir masked_rgb_{i} "
@@ -310,12 +326,13 @@ def main():
 
             run_step(
                 f"merge_demos_{i}",
-                f"python3 merge_demos.py "
+                f"python3 merge_demos_parallel.py "
                 f"--root_dir {gsam_data_dir} "
                 f"--output_dir {merged_demos_dir} "
                 f"--start_end_frame_json {global_frames_json} "
                 f"--masks_dir masks_{i} "
-                f"--masked_rgb_dir masked_rgb_{i}",
+                f"--masked_rgb_dir masked_rgb_{i} "
+                f"--workers 16",
                 log_file=os.path.join(log_dir, f"02b_merge_demos_{i}.log"),
                 env_name=env_cfg['sam2_env'],
                 work_dir=SAM2_WORK_DIR,
@@ -324,7 +341,7 @@ def main():
 
             run_step(
                 f"pack_rgba_{i}",
-                f"python3 /data/sateesh/3D-moma/pipeline_scripts/pack_rgba_parallel.py "
+                f"python3 {PIPELINE_DIR}/pack_rgba_parallel.py "
                 f"--images-dir {merged_demos_dir}/rgb "
                 f"--masks-dir {merged_demos_dir}/masks_{i} "
                 f"--output-dir {merged_demos_dir}/images_rgba_{i} "
@@ -340,7 +357,7 @@ def main():
 
         run_step(
             "generate_masked_rgb_combined",
-            f"python3 /data/sateesh/sam2/generate_masked_rgb_parallel.py "
+            f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
             f"--root_dir {gsam_data_dir} "
             f"--mask-dir masks_combined "
             f"--output-dir masked_rgb_combined "
@@ -353,12 +370,13 @@ def main():
 
         run_step(
             "merge_demos_combined",
-            f"python3 merge_demos.py "
+            f"python3 merge_demos_parallel.py "
             f"--root_dir {gsam_data_dir} "
             f"--output_dir {merged_demos_combined} "
             f"--start_end_frame_json {global_frames_json} "
             f"--masks_dir masks_combined "
-            f"--masked_rgb_dir masked_rgb_combined",
+            f"--masked_rgb_dir masked_rgb_combined "
+            f"--workers 16",
             log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
             env_name=env_cfg['sam2_env'],
             work_dir=SAM2_WORK_DIR,
@@ -368,7 +386,7 @@ def main():
         # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
         run_step(
             "invert_masks",
-            f"python3 /data/sateesh/3D-moma/pipeline_scripts/data/invert_masks_parallel.py "
+            f"python3 {PIPELINE_DIR}/data/invert_masks_parallel.py "
             f"--masks_dir {merged_demos_combined}/masks_combined "
             f"--out_dir {colmap_out_path}/scene_masks "
             f"--global_start_end_json {global_frames_json} "
@@ -382,7 +400,7 @@ def main():
         # Sanity check visualisation
         run_step(
             "sam2_sanity_check",
-            f"python3 /data/sateesh/3D-moma/pipeline_scripts/segmentation_utils/sam2_sanity_check.py "
+            f"python3 {PIPELINE_DIR}/segmentation_utils/sam2_sanity_check.py "
             f"--root_dir {gsam_data_dir} "
             f"--out_dir {input_dir}/sam2_sanity_check "
             f"--colmap_path {colmap_dir_name} "

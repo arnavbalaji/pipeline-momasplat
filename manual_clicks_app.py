@@ -1,0 +1,1238 @@
+"""
+Manual Clicks Web App
+=====================
+Annotate per-object positive/negative point clicks from scratch, replacing GSAM
+as the source of ``start_clicks.json``.
+
+For each ``demo_*`` directory under ``--data_dir``, the app samples 5 frames
+uniformly from ``demo_*/rgb`` and lets the user pick one to annotate. The user
+adds positive (green) and negative (red) points per object on the chosen frame.
+Each object requires exactly 2 positive points; optionally a 3rd negative
+point can be added (SAM2 ``run_sam_video.py`` accepts 2 or 3 points).
+
+Output JSON shape (consumed by SAM2 without ``--use_box_prompt``):
+
+    {
+      "demo_2": {
+        "start_frame": 712,
+        "0": [[x1, y1], [x2, y2]]               # 2 positive
+      },
+      "demo_3": {
+        "start_frame": 0,
+        "0": [[x1, y1], [x2, y2], [x3, y3]]     # 2 positive + 1 negative
+      }
+    }
+
+Usage:
+    python manual_clicks_app.py \\
+        --data_dir /path/to/il_frames_padded \\
+        --output_clicks_json /path/to/il_frames_padded/start_clicks.json \\
+        --mapping_json /path/to/mapping.json \\
+        --port 7860
+"""
+
+import argparse
+import glob
+import io
+import json
+import os
+import re
+import threading
+
+import numpy as np
+import torch
+from PIL import Image
+
+from flask import Flask, jsonify, request, send_file, render_template_string
+from flask_cors import CORS
+
+from sam2.build_sam import build_sam2
+from sam2.sam2_image_predictor import SAM2ImagePredictor
+
+
+# ---------------------------------------------------------------------------
+# Frame discovery
+# ---------------------------------------------------------------------------
+
+NUM_SAMPLED_FRAMES = 5
+
+
+def _frame_num(path):
+    name = os.path.splitext(os.path.basename(path))[0]
+    m = re.search(r"(\d+)$", name)
+    return int(m.group(1)) if m else 0
+
+
+def list_rgb_frames(demo_dir):
+    rgb_dir = os.path.join(demo_dir, "rgb")
+    if not os.path.isdir(rgb_dir):
+        return []
+    files = []
+    for ext in ("png", "jpg", "jpeg"):
+        files.extend(glob.glob(os.path.join(rgb_dir, f"*.{ext}")))
+    files.sort(key=_frame_num)
+    return files
+
+
+def sample_uniform(files, n):
+    if not files:
+        return []
+    if len(files) <= n:
+        return [_frame_num(f) for f in files]
+    idxs = [round(i * (len(files) - 1) / (n - 1)) for i in range(n)]
+    return [_frame_num(files[i]) for i in idxs]
+
+
+def discover_demos(data_dir):
+    out = []
+    for entry in sorted(os.listdir(data_dir)):
+        full = os.path.join(data_dir, entry)
+        if not os.path.isdir(full) or not entry.startswith("demo_"):
+            continue
+        files = list_rgb_frames(full)
+        if not files:
+            continue
+        out.append((entry, sample_uniform(files, NUM_SAMPLED_FRAMES)))
+    out.sort(key=lambda x: (
+        int(x[0].split("_")[-1]) if x[0].split("_")[-1].isdigit() else x[0]
+    ))
+    return out
+
+
+def find_frame(demo_id, frame_num):
+    demo_dir = os.path.join(DATA_DIR, demo_id)
+    s = f"{frame_num:06d}"
+    for ext in ("png", "jpg", "jpeg"):
+        p = os.path.join(demo_dir, "rgb", f"{s}.{ext}")
+        if os.path.exists(p):
+            return p
+    for f in list_rgb_frames(demo_dir):
+        if _frame_num(f) == frame_num:
+            return f
+    return None
+
+
+# ---------------------------------------------------------------------------
+# HTML template
+# ---------------------------------------------------------------------------
+
+HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Manual Clicks</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Segoe UI', sans-serif;
+  background: #1a1a2e; color: #e0e0e0;
+  display: flex; height: 100vh; overflow: hidden;
+}
+
+#demo-panel {
+  width: 190px; min-width: 150px; background: #16213e;
+  border-right: 1px solid #0f3460; display: flex; flex-direction: column;
+}
+#demo-panel h3 {
+  padding: 11px 12px; font-size: 12px; text-transform: uppercase;
+  letter-spacing: 1px; color: #a0aec0; border-bottom: 1px solid #0f3460;
+  flex-shrink: 0;
+}
+#demo-list { overflow-y: auto; flex: 1; }
+.demo-item {
+  padding: 9px 14px; cursor: pointer; font-size: 13px;
+  border-left: 3px solid transparent; transition: background 0.15s;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: flex; justify-content: space-between; align-items: center;
+}
+.demo-item:hover { background: #0f3460; }
+.demo-item.active { background: #0f3460; border-left-color: #e94560; color: #fff; font-weight: 600; }
+.demo-item .check { font-size: 11px; color: #68d391; opacity: 0.85; }
+
+#canvas-area {
+  flex: 1; background: #0d0d0d; overflow: hidden; position: relative;
+  display: flex; flex-direction: column;
+}
+#canvas-toolbar {
+  flex-shrink: 0; display: flex; align-items: center; gap: 8px;
+  padding: 5px 10px; background: #111122; border-bottom: 1px solid #0f3460;
+  font-size: 12px; color: #a0aec0; user-select: none;
+}
+#canvas-toolbar button {
+  padding: 2px 9px; border: 1px solid #2d3748; border-radius: 4px;
+  background: #1a1a2e; color: #a0aec0; cursor: pointer; font-size: 12px;
+}
+#canvas-toolbar button:hover { background: #0f3460; color: #fff; }
+.click-mode-btn.active-pos { background: #276749 !important; color: #fff !important; border-color: #38a169 !important; }
+.click-mode-btn.active-neg { background: #742a2a !important; color: #fff !important; border-color: #e94560 !important; }
+#zoom-label { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; }
+#frame-strip {
+  flex-shrink: 0; display: flex; gap: 6px; align-items: center;
+  padding: 6px 10px; background: #111122; border-bottom: 1px solid #0f3460;
+  overflow-x: auto;
+}
+#frame-strip .strip-label {
+  font-size: 11px; color: #a0aec0; text-transform: uppercase;
+  letter-spacing: 1px; margin-right: 4px;
+}
+.frame-thumb {
+  position: relative; cursor: pointer; border: 2px solid transparent;
+  border-radius: 4px; overflow: hidden; flex-shrink: 0; background: #0d0d0d;
+}
+.frame-thumb img { display: block; height: 64px; width: auto; max-width: 96px; object-fit: cover; }
+.frame-thumb .frame-no {
+  position: absolute; bottom: 0; left: 0; right: 0;
+  background: rgba(0,0,0,0.7); color: #e0e0e0;
+  font-size: 10px; text-align: center; padding: 1px 0;
+  font-variant-numeric: tabular-nums;
+}
+.frame-thumb.selected { border-color: #e94560; }
+.frame-thumb:hover { border-color: #63b3ed; }
+#canvas-viewport { flex: 1; overflow: hidden; position: relative; cursor: default; }
+#canvas-wrap { position: absolute; display: inline-block; transform-origin: 0 0; }
+#base-img { display: block; }
+#mask-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
+#overlay-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+#predict-spinner {
+  position: absolute; top: 8px; right: 8px; padding: 3px 9px;
+  background: rgba(0,0,0,0.6); color: #fff; border-radius: 12px;
+  font-size: 11px; display: none;
+}
+#hint-banner {
+  position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+  background: rgba(233,69,96,0.9); color: #fff; padding: 4px 14px;
+  border-radius: 20px; font-size: 12px; pointer-events: none; white-space: nowrap;
+}
+
+#right-panel {
+  width: 400px; min-width: 300px; background: #16213e;
+  border-left: 1px solid #0f3460; display: flex; flex-direction: column;
+}
+#right-panel > h3 {
+  padding: 11px 14px; font-size: 12px; text-transform: uppercase;
+  letter-spacing: 1px; color: #a0aec0; border-bottom: 1px solid #0f3460; flex-shrink: 0;
+}
+#obj-list { flex: 1; overflow-y: auto; padding: 10px; }
+
+.obj-card {
+  background: #0f3460; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;
+  border: 2px solid transparent; cursor: pointer; transition: border-color 0.15s;
+  border-left-width: 5px;
+}
+.obj-card.selected { border-color: #e94560; border-left-color: inherit; }
+.card-top {
+  display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px;
+}
+.obj-id { font-size: 12px; color: #a0aec0; font-weight: 600; }
+.del-btn {
+  background: none; border: none; color: #e94560; cursor: pointer;
+  font-size: 17px; line-height: 1; padding: 0 3px;
+}
+.del-btn:hover { color: #ff6b6b; }
+
+.label-select {
+  width: 100%; background: #1a1a2e; border: 1px solid #2d3748; border-radius: 5px;
+  color: #e0e0e0; font-size: 13px; padding: 5px 7px; outline: none; cursor: pointer;
+  margin-bottom: 4px; appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23a0aec0' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 8px center; padding-right: 26px;
+}
+.label-select:focus { border-color: #e94560; }
+.label-select option { background: #1a1a2e; }
+.label-custom {
+  width: 100%; background: #1a1a2e; border: 1px solid #e94560; border-radius: 5px;
+  color: #e0e0e0; font-size: 13px; padding: 5px 7px; outline: none; margin-bottom: 4px;
+  display: none;
+}
+.label-custom:focus { border-color: #63b3ed; }
+
+.points-list { margin-top: 6px; }
+.point-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 6px; background: #1a1a2e; border-radius: 5px; margin-bottom: 4px;
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.point-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+.point-dot.pos { background: #38a169; box-shadow: 0 0 0 1px #fff; }
+.point-dot.neg { background: #e94560; box-shadow: 0 0 0 1px #fff; }
+.point-coord { flex: 1; color: #a0aec0; }
+.point-row .del-btn { font-size: 14px; }
+
+.summary { font-size: 11px; color: #a0aec0; margin-top: 4px; }
+.summary .ok  { color: #68d391; }
+.summary .err { color: #fc8181; }
+
+#bottom-bar {
+  padding: 10px 12px; border-top: 1px solid #0f3460; display: flex; gap: 7px; flex-direction: column;
+  flex-shrink: 0;
+}
+button.action-btn {
+  width: 100%; padding: 9px; border: none; border-radius: 6px; font-size: 13px; cursor: pointer;
+  font-weight: 600; transition: opacity 0.15s;
+}
+button.action-btn:hover { opacity: 0.85; }
+#add-obj-btn { background: #0f3460; color: #63b3ed; border: 1px solid #63b3ed; }
+#save-btn { background: #38a169; color: #fff; }
+#save-btn:disabled { background: #2d3748; color: #718096; cursor: not-allowed; opacity: 1; }
+#quit-btn { background: #2d3748; color: #e2e8f0; border: 1px solid #4a5568; }
+#quit-btn:hover { background: #4a5568; }
+
+#status-msg {
+  font-size: 11px; padding: 6px 10px; border-radius: 5px; display: none; text-align: center;
+}
+#status-msg.ok  { background: #276749; color: #9ae6b4; }
+#status-msg.err { background: #742a2a; color: #feb2b2; }
+
+.modal-overlay {
+  display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+  align-items: center; justify-content: center; z-index: 200;
+}
+.modal-overlay.show { display: flex; }
+.modal-box {
+  background: #16213e; border: 1px solid #2d3748; border-radius: 12px;
+  padding: 26px; width: 380px; display: flex; flex-direction: column; gap: 14px;
+}
+.modal-box h4 { color: #e2e8f0; font-size: 16px; }
+.modal-box p  { color: #a0aec0; font-size: 13px; line-height: 1.5; }
+.modal-input, .modal-select {
+  background: #0d0d0d; border: 1px solid #2d3748; border-radius: 6px;
+  color: #e0e0e0; font-size: 14px; padding: 9px 11px; outline: none; width: 100%;
+}
+.modal-select { appearance: none; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23a0aec0' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center; padding-right: 28px;
+}
+.modal-select option { background: #1a1a2e; }
+.modal-btns { display: flex; gap: 8px; }
+.modal-btns button {
+  flex: 1; padding: 9px; border: none; border-radius: 7px; font-size: 13px;
+  font-weight: 600; cursor: pointer; transition: opacity 0.15s;
+}
+.modal-btns button:hover { opacity: 0.85; }
+.btn-confirm { background: #e94560; color: #fff; }
+.btn-cancel  { background: #2d3748; color: #a0aec0; }
+</style>
+</head>
+<body>
+
+<div id="demo-panel">
+  <h3>Demos</h3>
+  <div id="demo-list"></div>
+</div>
+
+<div id="canvas-area">
+  <div id="canvas-toolbar">
+    <button onclick="resetView()">Reset view</button>
+    <span id="zoom-label">100%</span>
+    <button onclick="adjustZoom(1.2)">+</button>
+    <button onclick="adjustZoom(0.83)">−</button>
+    <span style="margin-left:12px; color:#4a5568;">Click-mode:</span>
+    <button id="mode-pos-btn" class="click-mode-btn active-pos" onclick="setClickMode(1)">+ Positive</button>
+    <button id="mode-neg-btn" class="click-mode-btn" onclick="setClickMode(0)">− Negative</button>
+    <span style="margin-left:8px; color:#4a5568;">Shift-click flips · Alt+drag pans · Scroll zooms</span>
+  </div>
+  <div id="frame-strip">
+    <span class="strip-label">Frame</span>
+  </div>
+  <div id="canvas-viewport">
+    <div id="canvas-wrap">
+      <img id="base-img" src="" alt="" />
+      <img id="mask-overlay" alt="" />
+      <canvas id="overlay-canvas"></canvas>
+    </div>
+    <div id="hint-banner">Click an object on the right, then click in the image to add points</div>
+    <div id="predict-spinner">SAM running…</div>
+  </div>
+</div>
+
+<div id="right-panel">
+  <h3>Objects</h3>
+  <div id="obj-list"></div>
+  <div id="bottom-bar">
+    <button class="action-btn" id="add-obj-btn" onclick="openLabelDialog()">+ Add Object</button>
+    <button class="action-btn" id="save-btn" onclick="saveAll()">Save</button>
+    <button class="action-btn" id="quit-btn" onclick="openQuitDialog()">Save &amp; Quit</button>
+    <div id="status-msg"></div>
+  </div>
+</div>
+
+<div id="label-dialog-overlay" class="modal-overlay">
+  <div class="modal-box">
+    <h4>Add object</h4>
+    <select id="dlg-select" class="modal-select" onchange="onDlgSelectChange()">
+      <option value="" disabled selected>— select label —</option>
+    </select>
+    <input id="dlg-custom" class="modal-input" type="text"
+           placeholder="Type custom label…" style="display:none" />
+    <div class="modal-btns">
+      <button class="btn-cancel"  onclick="cancelLabelDialog()">Cancel</button>
+      <button class="btn-confirm" onclick="confirmLabelDialog()">Add</button>
+    </div>
+  </div>
+</div>
+
+<div id="quit-dialog-overlay" class="modal-overlay">
+  <div class="modal-box">
+    <h4>Save &amp; Quit</h4>
+    <p>Edits will be saved to <code id="quit-path"></code>.</p>
+    <p id="quit-warn" style="color:#fc8181; display:none;"></p>
+    <div class="modal-btns">
+      <button class="btn-cancel"  onclick="closeQuitDialog()">Cancel</button>
+      <button class="btn-confirm" id="quit-confirm-btn" onclick="confirmQuit()">Save &amp; Quit</button>
+    </div>
+    <div id="quit-status" style="font-size:12px; color:#a0aec0; display:none;"></div>
+  </div>
+</div>
+
+<script>
+const PALETTE = [
+  '#e94560','#63b3ed','#68d391','#f6e05e','#ed8936',
+  '#9f7aea','#f687b3','#4fd1c5','#fc8181','#76e4f7',
+  '#fbd38d','#b794f4','#81e6d9','#feb2b2','#90cdf4',
+];
+const HIT_RADIUS = 8;          // canvas-px hit radius for picking points
+
+// state[demoId] = { sampled_frames:[int], selected_frame:int, objects:[{id,label,points:[{x,y,label}]}] }
+let state         = {};
+let reverseMapping = {};
+let labelToId      = {};
+let knownLabels   = [];
+let outputPath    = "";
+
+let currentDemo    = null;
+let selectedObjIdx = null;
+let imgNaturalW = 0, imgNaturalH = 0;
+
+let zoom = 1, panX = 0, panY = 0;
+let panning = false; let panStartMouse = null, panStartXY = null;
+
+let clickMode = 1;             // 1 = positive, 0 = negative
+
+// dragging an existing point
+let dragPoint = null;          // { objIdx, ptIdx }
+
+fetch('/api/state').then(r => r.json()).then(data => {
+  state          = data.state;
+  reverseMapping = data.reverse_mapping || {};
+  labelToId      = data.label_to_id || {};
+  knownLabels    = Array.from(new Set(Object.values(reverseMapping)));
+  knownLabels.sort();
+  outputPath     = data.output_path || "";
+  document.getElementById('quit-path').textContent = outputPath;
+  renderDemoList(data.demo_ids);
+  if (data.demo_ids.length > 0) selectDemo(data.demo_ids[0]);
+});
+
+function renderDemoList(ids) {
+  document.getElementById('demo-list').innerHTML = ids.map(id => {
+    const has = demoIsValid(id);
+    return `<div class="demo-item" id="di-${CSS.escape(id)}" onclick="selectDemo('${escHtml(id)}')">
+              <span>${escHtml(id)}</span>
+              <span class="check">${has ? '✓' : ''}</span>
+            </div>`;
+  }).join('');
+}
+
+function demoIsValid(id) {
+  const d = state[id]; if (!d || !d.objects || d.objects.length === 0) return false;
+  return d.objects.every(o => objIsValid(o));
+}
+
+function objIsValid(o) {
+  if (!o.points) return false;
+  const pos = o.points.filter(p => p.label === 1).length;
+  return pos >= 1;
+}
+
+function refreshDemoCheck(id) {
+  const el = document.getElementById(`di-${CSS.escape(id)}`);
+  if (!el) return;
+  const check = el.querySelector('.check');
+  if (check) check.textContent = demoIsValid(id) ? '✓' : '';
+}
+
+function selectDemo(demoId) {
+  if (currentDemo) {
+    const prev = document.getElementById(`di-${CSS.escape(currentDemo)}`);
+    if (prev) prev.classList.remove('active');
+  }
+  currentDemo    = demoId;
+  selectedObjIdx = null;
+  const el = document.getElementById(`di-${CSS.escape(demoId)}`);
+  if (el) el.classList.add('active');
+  if (!state[demoId]) {
+    state[demoId] = { sampled_frames: [0], selected_frame: 0, objects: [] };
+  }
+  loadCurrentFrame();
+  renderFrameStrip();
+  renderObjList();
+}
+
+function loadCurrentFrame() {
+  const demo = state[currentDemo];
+  const img = document.getElementById('base-img');
+  img.onload = () => {
+    imgNaturalW = img.naturalWidth;
+    imgNaturalH = img.naturalHeight;
+    img.width  = imgNaturalW;
+    img.height = imgNaturalH;
+    canvas.width  = imgNaturalW;
+    canvas.height = imgNaturalH;
+    const m = document.getElementById('mask-overlay');
+    m.style.display = 'none';
+    m.width = imgNaturalW; m.height = imgNaturalH;
+    resetView();
+    schedulePredict();
+  };
+  img.src = `/api/image/${encodeURIComponent(currentDemo)}/${demo.selected_frame}?t=${Date.now()}`;
+}
+
+// ---- SAM2 interactive predict ----
+let predictTimer = null;
+let predictGen   = 0;     // request generation counter (drop stale responses)
+
+function schedulePredict() {
+  clearTimeout(predictTimer);
+  predictTimer = setTimeout(runPredict, 120);
+}
+
+function runPredict() {
+  const m = document.getElementById('mask-overlay');
+  const sp = document.getElementById('predict-spinner');
+  if (!currentDemo || selectedObjIdx === null) { m.style.display = 'none'; return; }
+  const demo = state[currentDemo];
+  const obj  = demo.objects[selectedObjIdx];
+  if (!obj || !obj.points || obj.points.length === 0) { m.style.display = 'none'; return; }
+  const points = obj.points.map(p => [p.x, p.y]);
+  const labels = obj.points.map(p => p.label);
+  const color  = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
+  const gen = ++predictGen;
+  sp.style.display = 'block';
+  fetch('/api/predict', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      demo_id: currentDemo,
+      frame:   demo.selected_frame,
+      points, labels, color,
+    }),
+  }).then(r => {
+    if (gen !== predictGen) throw new Error('stale');
+    if (!r.ok) return r.json().then(j => { throw new Error(j.error || r.statusText); });
+    return r.blob();
+  }).then(blob => {
+    if (gen !== predictGen) return;
+    const url = URL.createObjectURL(blob);
+    m.onload = () => URL.revokeObjectURL(url);
+    m.src = url;
+    m.style.display = 'block';
+    sp.style.display = 'none';
+  }).catch(err => {
+    if (gen === predictGen) sp.style.display = 'none';
+    if (err.message !== 'stale') console.warn('predict failed:', err.message);
+  });
+}
+
+function renderFrameStrip() {
+  const strip = document.getElementById('frame-strip');
+  if (!currentDemo || !state[currentDemo]) {
+    strip.innerHTML = '<span class="strip-label">Frame</span>'; return;
+  }
+  const demo = state[currentDemo];
+  let html = '<span class="strip-label">Frame</span>';
+  for (const fn of demo.sampled_frames) {
+    const sel = fn === demo.selected_frame ? ' selected' : '';
+    html += `<div class="frame-thumb${sel}" onclick="selectFrame(${fn})">
+               <img src="/api/image/${encodeURIComponent(currentDemo)}/${fn}" alt="" />
+               <div class="frame-no">${String(fn).padStart(6,'0')}</div>
+             </div>`;
+  }
+  strip.innerHTML = html;
+}
+
+function selectFrame(fn) {
+  if (!currentDemo) return;
+  const demo = state[currentDemo];
+  if (demo.selected_frame === fn) return;
+  if (demo.objects && demo.objects.length > 0) {
+    if (!confirm(`Switch to frame ${fn}? Existing objects/points for this demo will be cleared.`)) return;
+    demo.objects = [];
+    selectedObjIdx = null;
+  }
+  demo.selected_frame = fn;
+  loadCurrentFrame();
+  renderFrameStrip();
+  renderObjList();
+  refreshDemoCheck(currentDemo);
+}
+
+const viewport = document.getElementById('canvas-viewport');
+const canvas   = document.getElementById('overlay-canvas');
+const ctx      = canvas.getContext('2d');
+
+function updateTransform() {
+  const wrap = document.getElementById('canvas-wrap');
+  wrap.style.transform = `translate(${panX}px,${panY}px) scale(${zoom})`;
+  document.getElementById('zoom-label').textContent = `${Math.round(zoom * 100)}%`;
+}
+
+function resetView() {
+  if (!imgNaturalW) return;
+  const vr = viewport.getBoundingClientRect();
+  const fitZoom = Math.min(vr.width / imgNaturalW, vr.height / imgNaturalH, 1);
+  zoom = fitZoom;
+  panX = (vr.width  - imgNaturalW * zoom) / 2;
+  panY = (vr.height - imgNaturalH * zoom) / 2;
+  updateTransform(); renderCanvas();
+}
+
+function adjustZoom(factor) {
+  const vr = viewport.getBoundingClientRect();
+  const cx = vr.width / 2, cy = vr.height / 2;
+  const newZoom = Math.max(0.1, Math.min(10, zoom * factor));
+  panX = cx - (cx - panX) * (newZoom / zoom);
+  panY = cy - (cy - panY) * (newZoom / zoom);
+  zoom = newZoom; updateTransform(); renderCanvas();
+}
+
+function getCanvasPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  return [(e.clientX - rect.left) / zoom, (e.clientY - rect.top) / zoom];
+}
+
+function setClickMode(m) {
+  clickMode = m;
+  document.getElementById('mode-pos-btn').classList.toggle('active-pos', m === 1);
+  document.getElementById('mode-neg-btn').classList.toggle('active-neg', m === 0);
+}
+
+function renderCanvas() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!currentDemo || !state[currentDemo]) return;
+  const objs = state[currentDemo].objects;
+  objs.forEach((obj, oi) => {
+    const color = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
+    const isSelObj = oi === selectedObjIdx;
+    (obj.points || []).forEach((pt) => {
+      const r = isSelObj ? 9 : 7;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = pt.label === 1 ? '#38a169' : '#e94560';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isSelObj ? '#ffffff' : '#000000';
+      ctx.stroke();
+      // Object id badge above point
+      ctx.font = 'bold 14px Segoe UI, sans-serif';
+      const txt = String(obj.id);
+      const tw = ctx.measureText(txt).width;
+      ctx.fillStyle = color;
+      ctx.fillRect(pt.x - tw/2 - 4, pt.y - r - 18, tw + 8, 14);
+      ctx.fillStyle = '#000';
+      ctx.fillText(txt, pt.x - tw/2, pt.y - r - 6);
+    });
+  });
+}
+
+function pickPoint(cx, cy) {
+  if (!currentDemo) return null;
+  const objs = state[currentDemo].objects;
+  const r = Math.max(HIT_RADIUS, HIT_RADIUS / zoom);
+  for (let oi = objs.length - 1; oi >= 0; oi--) {
+    const pts = objs[oi].points || [];
+    for (let pi = pts.length - 1; pi >= 0; pi--) {
+      if (Math.hypot(pts[pi].x - cx, pts[pi].y - cy) <= r) return { objIdx: oi, ptIdx: pi };
+    }
+  }
+  return null;
+}
+
+viewport.addEventListener('wheel', e => {
+  e.preventDefault();
+  const factor  = e.deltaY > 0 ? 0.87 : 1.15;
+  const newZoom = Math.max(0.1, Math.min(10, zoom * factor));
+  const rect    = canvas.getBoundingClientRect();
+  const cx = (e.clientX - rect.left) / zoom;
+  const cy = (e.clientY - rect.top)  / zoom;
+  panX += cx * (zoom - newZoom);
+  panY += cy * (zoom - newZoom);
+  zoom = newZoom;
+  updateTransform(); renderCanvas();
+}, { passive: false });
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+canvas.addEventListener('mousedown', e => {
+  // Pan: middle button or Alt+left
+  if (e.button === 1 || (e.button === 0 && e.altKey)) {
+    panning = true;
+    panStartMouse = { x: e.clientX, y: e.clientY };
+    panStartXY = { x: panX, y: panY };
+    canvas.style.cursor = 'grabbing';
+    e.preventDefault(); return;
+  }
+  if (e.button !== 0 && e.button !== 2) return;
+
+  const [cx, cy] = getCanvasPos(e);
+  const hit = pickPoint(cx, cy);
+
+  // Right-click on a point deletes it
+  if (e.button === 2) {
+    if (hit) {
+      state[currentDemo].objects[hit.objIdx].points.splice(hit.ptIdx, 1);
+      renderCanvas(); renderObjList(); refreshDemoCheck(currentDemo);
+      if (hit.objIdx === selectedObjIdx) schedulePredict();
+    }
+    return;
+  }
+
+  // Left-click on existing point: start drag (and select that object)
+  if (hit) {
+    selectedObjIdx = hit.objIdx;
+    dragPoint = { ...hit };
+    renderObjList(); renderCanvas();
+    return;
+  }
+
+  // Need a selected object to add a click
+  if (selectedObjIdx === null || !state[currentDemo].objects[selectedObjIdx]) {
+    showStatus('Select an object on the right (or click "+ Add Object") before clicking', 'err');
+    return;
+  }
+  const lbl = e.shiftKey ? (1 - clickMode) : clickMode;
+  const obj = state[currentDemo].objects[selectedObjIdx];
+  obj.points = obj.points || [];
+  obj.points.push({ x: cx, y: cy, label: lbl });
+  renderCanvas(); renderObjList(); refreshDemoCheck(currentDemo);
+  schedulePredict();
+});
+
+canvas.addEventListener('mousemove', e => {
+  if (panning) {
+    panX = panStartXY.x + (e.clientX - panStartMouse.x);
+    panY = panStartXY.y + (e.clientY - panStartMouse.y);
+    updateTransform(); return;
+  }
+  const [cx, cy] = getCanvasPos(e);
+  if (dragPoint) {
+    const obj = state[currentDemo].objects[dragPoint.objIdx];
+    if (obj && obj.points[dragPoint.ptIdx]) {
+      obj.points[dragPoint.ptIdx].x = cx;
+      obj.points[dragPoint.ptIdx].y = cy;
+      renderCanvas();
+    }
+    return;
+  }
+  // cursor
+  if (pickPoint(cx, cy)) canvas.style.cursor = 'move';
+  else canvas.style.cursor = (selectedObjIdx === null) ? 'default' : 'crosshair';
+});
+
+canvas.addEventListener('mouseup', e => {
+  if (panning) { panning = false; canvas.style.cursor = 'default'; return; }
+  if (dragPoint) {
+    dragPoint = null;
+    renderObjList();
+    schedulePredict();
+  }
+});
+canvas.addEventListener('mouseleave', () => {
+  if (dragPoint) { dragPoint = null; renderObjList(); }
+});
+
+function renderObjList() {
+  const el = document.getElementById('obj-list');
+  if (!currentDemo || !state[currentDemo]) { el.innerHTML = ''; return; }
+  const objs = state[currentDemo].objects;
+  el.innerHTML = objs.map((obj, i) => {
+    const color = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
+    const isSel = i === selectedObjIdx;
+    const isOther = obj.label && !knownLabels.includes(obj.label);
+    const pts = obj.points || [];
+    const pos = pts.filter(p => p.label === 1).length;
+    const neg = pts.filter(p => p.label === 0).length;
+    const okPos = pos >= 1;
+    const summary = `<span class="${okPos?'ok':'err'}">${pos} pos</span> · <span>${neg} neg</span>`;
+    return `
+      <div class="obj-card${isSel?' selected':''}" id="oc-${i}" onclick="selectObj(${i})"
+           style="border-left-color:${color}">
+        <div class="card-top">
+          <span class="obj-id">ID ${obj.id}</span>
+          <button class="del-btn" onclick="deleteObj(event,${i})" title="Delete object">&#x2715;</button>
+        </div>
+        <select class="label-select" id="ls-${i}"
+                onchange="updateLabelSelect(${i},this.value)"
+                onclick="event.stopPropagation()">
+          <option value="" disabled ${!obj.label?'selected':''}>— select —</option>
+          ${buildLabelOptions(obj.label, isOther)}
+          <option value="__other__"${isOther?' selected':''}>Other…</option>
+        </select>
+        <input class="label-custom" id="lc-${i}" type="text"
+               style="${isOther?'display:block':'display:none'}"
+               value="${isOther ? escHtml(obj.label) : ''}"
+               placeholder="Custom label…"
+               oninput="updateLabelCustom(${i},this.value)"
+               onblur="finishCustomLabel(${i})"
+               onclick="event.stopPropagation()" />
+        <div class="points-list">
+          ${pts.map((p, pi) => `
+            <div class="point-row">
+              <span class="point-dot ${p.label===1?'pos':'neg'}"></span>
+              <span class="point-coord">${p.label===1?'+':'−'} (${p.x.toFixed(1)}, ${p.y.toFixed(1)})</span>
+              <button class="del-btn" onclick="deletePoint(event,${i},${pi})" title="Delete point">&#x2715;</button>
+            </div>`).join('')}
+        </div>
+        <div class="summary">${summary}</div>
+      </div>`;
+  }).join('');
+  refreshDemoCheck(currentDemo);
+}
+
+function buildLabelOptions(currentLabel, isOther) {
+  return knownLabels.map(l =>
+    `<option value="${escHtml(l)}"${(!isOther && l===currentLabel)?' selected':''}>${escHtml(l)}</option>`
+  ).join('');
+}
+
+function selectObj(i) {
+  selectedObjIdx = i;
+  renderObjList(); renderCanvas();
+  const card = document.getElementById(`oc-${i}`);
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  schedulePredict();
+}
+
+function deleteObj(event, i) {
+  event.stopPropagation();
+  state[currentDemo].objects.splice(i, 1);
+  if (selectedObjIdx === i) selectedObjIdx = null;
+  else if (selectedObjIdx !== null && selectedObjIdx > i) selectedObjIdx--;
+  renderObjList(); renderCanvas();
+  schedulePredict();
+}
+
+function deletePoint(event, oi, pi) {
+  event.stopPropagation();
+  state[currentDemo].objects[oi].points.splice(pi, 1);
+  renderObjList(); renderCanvas(); refreshDemoCheck(currentDemo);
+  if (oi === selectedObjIdx) schedulePredict();
+}
+
+function applyIdForLabel(box, label) {
+  if (labelToId[label] !== undefined) box.id = String(labelToId[label]);
+}
+
+function updateLabelSelect(i, val) {
+  const customEl = document.getElementById(`lc-${i}`);
+  if (val === '__other__') { if (customEl) { customEl.style.display = 'block'; customEl.focus(); } return; }
+  if (customEl) customEl.style.display = 'none';
+  const obj = state[currentDemo].objects[i];
+  obj.label = val; applyIdForLabel(obj, val);
+  renderObjList(); renderCanvas();
+}
+function updateLabelCustom(i, val) {
+  const obj = state[currentDemo].objects[i];
+  obj.label = val; applyIdForLabel(obj, val);
+  renderCanvas();
+}
+function finishCustomLabel(i) {
+  const v = state[currentDemo]?.objects[i]?.label;
+  if (v && !knownLabels.includes(v)) { knownLabels.push(v); knownLabels.sort(); }
+}
+
+function openLabelDialog() {
+  const sel = document.getElementById('dlg-select');
+  const cust = document.getElementById('dlg-custom');
+  sel.innerHTML =
+    `<option value="" disabled selected>— select label —</option>` +
+    knownLabels.map(l => `<option value="${escHtml(l)}">${escHtml(l)}</option>`).join('') +
+    `<option value="__other__">Other…</option>`;
+  cust.style.display = 'none'; cust.value = '';
+  document.getElementById('label-dialog-overlay').classList.add('show');
+  sel.focus();
+}
+function onDlgSelectChange() {
+  const sel  = document.getElementById('dlg-select');
+  const cust = document.getElementById('dlg-custom');
+  if (sel.value === '__other__') { cust.style.display = 'block'; cust.focus(); }
+  else cust.style.display = 'none';
+}
+document.getElementById('dlg-custom').addEventListener('keydown', e => {
+  if (e.key === 'Enter') confirmLabelDialog();
+  if (e.key === 'Escape') cancelLabelDialog();
+});
+function cancelLabelDialog() {
+  document.getElementById('label-dialog-overlay').classList.remove('show');
+}
+function confirmLabelDialog() {
+  const selEl  = document.getElementById('dlg-select');
+  const custEl = document.getElementById('dlg-custom');
+  let label = selEl.value === '__other__' ? custEl.value.trim() : selEl.value;
+  if (!label) label = '';
+  document.getElementById('label-dialog-overlay').classList.remove('show');
+
+  if (label && !knownLabels.includes(label)) { knownLabels.push(label); knownLabels.sort(); }
+
+  let newId;
+  if (label && labelToId[label] !== undefined) newId = String(labelToId[label]);
+  else {
+    const used = (state[currentDemo]?.objects || []).map(o => parseInt(o.id)).filter(n => !isNaN(n));
+    let n = 0; while (used.includes(n)) n++;
+    newId = String(n);
+  }
+  if (!state[currentDemo]) state[currentDemo] = { sampled_frames: [0], selected_frame: 0, objects: [] };
+  state[currentDemo].objects.push({ id: newId, label: label || newId, points: [] });
+  selectObj(state[currentDemo].objects.length - 1);
+  renderObjList(); renderCanvas();
+}
+
+function buildSavePayload() {
+  // Format per object: [[x, y, label], ...] where label is 1 (positive) or 0 (negative).
+  // Each object must have at least one positive point.
+  const out = {};
+  for (const [demoId, demo] of Object.entries(state)) {
+    if (!demo.objects || demo.objects.length === 0) continue;
+    const entry = { start_frame: demo.selected_frame };
+    let any = false;
+    for (const obj of demo.objects) {
+      const pts = obj.points || [];
+      if (!pts.some(p => p.label === 1)) continue;   // need >=1 positive
+      entry[obj.id] = pts.map(p => [p.x, p.y, p.label]);
+      any = true;
+    }
+    if (any) out[demoId] = entry;
+  }
+  return out;
+}
+
+function summarizeIncomplete() {
+  const issues = [];
+  for (const [demoId, demo] of Object.entries(state)) {
+    if (!demo.objects || demo.objects.length === 0) {
+      issues.push(`${demoId}: no objects`); continue;
+    }
+    for (const obj of demo.objects) {
+      if (!objIsValid(obj)) {
+        issues.push(`${demoId} obj ${obj.id}: 0 positive points`);
+      }
+    }
+  }
+  return issues;
+}
+
+function saveAll() {
+  const btn = document.getElementById('save-btn');
+  btn.disabled = true;
+  fetch('/api/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(buildSavePayload()),
+  }).then(r => r.json()).then(d => {
+    btn.disabled = false;
+    showStatus(d.ok ? `Saved → ${d.path}` : `Error: ${d.error}`, d.ok ? 'ok' : 'err');
+  }).catch(() => { btn.disabled = false; showStatus('Network error', 'err'); });
+}
+
+function openQuitDialog() {
+  document.getElementById('quit-status').style.display = 'none';
+  document.getElementById('quit-confirm-btn').disabled = false;
+  const issues = summarizeIncomplete();
+  const warn = document.getElementById('quit-warn');
+  if (issues.length) {
+    warn.style.display = 'block';
+    warn.textContent = 'Incomplete (will be skipped on save): ' + issues.join('; ');
+  } else {
+    warn.style.display = 'none';
+  }
+  document.getElementById('quit-dialog-overlay').classList.add('show');
+}
+function closeQuitDialog() {
+  document.getElementById('quit-dialog-overlay').classList.remove('show');
+}
+function confirmQuit() {
+  const btn = document.getElementById('quit-confirm-btn');
+  btn.disabled = true;
+  const statusEl = document.getElementById('quit-status');
+  statusEl.textContent = 'Saving…';
+  statusEl.style.display = 'block';
+  fetch('/api/quit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state: buildSavePayload() }),
+  }).then(r => r.json()).then(d => {
+    if (d.ok) {
+      statusEl.textContent = `Done! JSON → ${d.output_json}`;
+      statusEl.style.color = '#9ae6b4';
+    } else {
+      statusEl.textContent = `Error: ${d.error}`;
+      statusEl.style.color = '#feb2b2';
+      btn.disabled = false;
+    }
+  }).catch(() => {
+    statusEl.textContent = 'Network error';
+    statusEl.style.color = '#feb2b2';
+    btn.disabled = false;
+  });
+}
+
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g,'&amp;').replace(/"/g,'&quot;')
+    .replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function showStatus(msg, cls) {
+  const el = document.getElementById('status-msg');
+  el.textContent = msg; el.className = cls; el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 4500);
+}
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Flask app
+# ---------------------------------------------------------------------------
+app = Flask(__name__)
+CORS(app)
+
+DATA_DIR           = None
+OUTPUT_CLICKS_JSON = None
+MAPPING            = {}
+REVERSE_MAPPING    = {}
+
+_state_cache = None
+
+# SAM2 interactive predictor + image embedding cache
+PREDICTOR = None
+_predictor_lock = threading.Lock()
+_last_image_key = None  # (demo_id, frame_num)
+
+
+def _ensure_image_set(demo_id, frame_num):
+    """Load + embed image into the predictor if not already done."""
+    global _last_image_key
+    key = (demo_id, frame_num)
+    if _last_image_key == key:
+        return
+    path = find_frame(demo_id, frame_num)
+    if path is None:
+        raise FileNotFoundError(f"frame not found: {demo_id}/{frame_num}")
+    img = np.array(Image.open(path).convert("RGB"))
+    PREDICTOR.set_image(img)
+    _last_image_key = key
+
+
+def _parse_saved_clicks(val):
+    """Convert a saved object's value into [{x,y,label}, ...].
+
+    Supports: bbox [x1,y1,x2,y2] (legacy GSAM), 2-pt [[x,y],[x,y]] (both pos),
+    3-pt [[x,y]*3] (2 pos + 1 neg), and N-pt [[x,y,label], ...] (new)."""
+    pts = []
+    if isinstance(val, list) and len(val) == 4 and all(
+        isinstance(v, (int, float)) for v in val
+    ):
+        # bbox: drop a single positive at the centre as a hint
+        cx = (val[0] + val[2]) / 2
+        cy = (val[1] + val[3]) / 2
+        pts.append({"x": cx, "y": cy, "label": 1})
+        return pts
+    if not isinstance(val, list):
+        return pts
+    legacy_3 = (len(val) == 3 and all(isinstance(c, list) and len(c) == 2 for c in val))
+    for i, c in enumerate(val):
+        if not isinstance(c, list) or len(c) < 2:
+            continue
+        if len(c) >= 3:
+            label = int(c[2])
+        else:
+            label = 0 if (legacy_3 and i == 2) else 1
+        pts.append({"x": c[0], "y": c[1], "label": label})
+    return pts
+
+
+def build_initial_state():
+    state = {}
+    for demo_id, frames in discover_demos(DATA_DIR):
+        if not frames:
+            continue
+        state[demo_id] = {
+            "sampled_frames": frames,
+            "selected_frame": frames[0],
+            "objects": [],
+        }
+    # Overlay any existing saved clicks so restarts don't lose progress.
+    if OUTPUT_CLICKS_JSON and os.path.exists(OUTPUT_CLICKS_JSON):
+        try:
+            saved = json.load(open(OUTPUT_CLICKS_JSON))
+        except Exception as e:
+            print(f"[load] failed to read {OUTPUT_CLICKS_JSON}: {e}")
+            saved = {}
+        for demo_id, demo_data in saved.items():
+            if demo_id not in state or not isinstance(demo_data, dict):
+                continue
+            sf = demo_data.get("start_frame")
+            if isinstance(sf, int):
+                state[demo_id]["selected_frame"] = sf
+                if sf not in state[demo_id]["sampled_frames"]:
+                    state[demo_id]["sampled_frames"] = sorted(
+                        state[demo_id]["sampled_frames"] + [sf]
+                    )
+            for key, val in demo_data.items():
+                if key == "start_frame":
+                    continue
+                pts = _parse_saved_clicks(val)
+                if not pts:
+                    continue
+                label = REVERSE_MAPPING.get(str(key), str(key))
+                state[demo_id]["objects"].append({
+                    "id": str(key),
+                    "label": label,
+                    "points": pts,
+                })
+    return state
+
+
+def get_state():
+    global _state_cache
+    if _state_cache is None:
+        _state_cache = build_initial_state()
+    return _state_cache
+
+
+@app.route("/")
+def index():
+    return render_template_string(HTML)
+
+
+@app.route("/api/state")
+def api_state():
+    st = get_state()
+    demo_ids = sorted(st.keys(), key=lambda d: (
+        int(d.split("_")[-1]) if d.split("_")[-1].isdigit() else d
+    ))
+    return jsonify({
+        "state": st,
+        "demo_ids": demo_ids,
+        "reverse_mapping": REVERSE_MAPPING,
+        "label_to_id": MAPPING,
+        "output_path": OUTPUT_CLICKS_JSON,
+    })
+
+
+@app.route("/api/image/<demo_id>/<int:frame_num>")
+def api_image(demo_id, frame_num):
+    path = find_frame(demo_id, frame_num)
+    if path is None:
+        return "Image not found", 404
+    return send_file(path)
+
+
+def _write_output(data):
+    os.makedirs(os.path.dirname(os.path.abspath(OUTPUT_CLICKS_JSON)), exist_ok=True)
+    with open(OUTPUT_CLICKS_JSON, "w") as f:
+        json.dump(data, f, indent=4)
+
+
+@app.route("/api/save", methods=["POST"])
+def api_save():
+    data = request.get_json()
+    if data is None:
+        return jsonify({"ok": False, "error": "No JSON body"}), 400
+    try:
+        _write_output(data)
+        return jsonify({"ok": True, "path": OUTPUT_CLICKS_JSON})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+    """Run SAM2 image prediction on the given (demo, frame, points) and return
+    a transparent RGBA PNG with the mask tinted in the requested color."""
+    req = request.get_json() or {}
+    demo_id   = req.get("demo_id")
+    frame_num = int(req.get("frame", 0))
+    points    = req.get("points", [])           # [[x,y], ...]
+    labels    = req.get("labels", [])           # [1|0, ...]
+    color_hex = (req.get("color") or "#e94560").lstrip("#")
+    if not points or not labels or len(points) != len(labels):
+        return jsonify({"ok": False, "error": "need matching points/labels"}), 400
+    try:
+        with _predictor_lock:
+            _ensure_image_set(demo_id, frame_num)
+            masks, scores, _ = PREDICTOR.predict(
+                point_coords=np.array(points, dtype=np.float32),
+                point_labels=np.array(labels, dtype=np.int32),
+                multimask_output=False,
+            )
+        mask = masks[0].astype(bool)
+        h, w = mask.shape
+        r = int(color_hex[0:2], 16)
+        g = int(color_hex[2:4], 16)
+        b = int(color_hex[4:6], 16)
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[mask, 0] = r
+        rgba[mask, 1] = g
+        rgba[mask, 2] = b
+        rgba[mask, 3] = 130
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, format="PNG")
+        buf.seek(0)
+        return send_file(buf, mimetype="image/png")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/quit", methods=["POST"])
+def api_quit():
+    req = request.get_json() or {}
+    edited_state = req.get("state", {})
+    try:
+        _write_output(edited_state)
+        threading.Timer(0.5, lambda: os._exit(0)).start()
+        return jsonify({"ok": True, "output_json": OUTPUT_CLICKS_JSON})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+def main():
+    global DATA_DIR, OUTPUT_CLICKS_JSON, MAPPING, REVERSE_MAPPING, PREDICTOR
+
+    parser = argparse.ArgumentParser(description="Manual Clicks Web App")
+    parser.add_argument("--data_dir", required=True,
+                        help="Directory containing demo_N subdirectories with rgb/")
+    parser.add_argument("--output_clicks_json", default=None,
+                        help="Output start_clicks.json path "
+                             "(default: {data_dir}/start_clicks.json)")
+    parser.add_argument("--mapping_json", default=None,
+                        help="Optional mapping JSON {class_name: id_str}")
+    parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--sam2_ckpt", default="/data/sateesh/sam2/checkpoints/sam2.1_hiera_large.pt")
+    parser.add_argument("--sam2_cfg", default="configs/sam2.1/sam2.1_hiera_l.yaml")
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+
+    DATA_DIR           = args.data_dir
+    OUTPUT_CLICKS_JSON = args.output_clicks_json or os.path.join(DATA_DIR, "start_clicks.json")
+
+    if args.mapping_json and os.path.exists(args.mapping_json):
+        MAPPING         = json.load(open(args.mapping_json))
+        REVERSE_MAPPING = {str(v): k for k, v in MAPPING.items()}
+
+    print(f"Data dir    : {DATA_DIR}")
+    print(f"Output JSON : {OUTPUT_CLICKS_JSON}")
+    print(f"Mapping     : {args.mapping_json or '(none)'}")
+    print(f"Loading SAM2 ({args.sam2_cfg}) on {args.device} …")
+    sam2_model = build_sam2(args.sam2_cfg, args.sam2_ckpt, device=args.device)
+    PREDICTOR = SAM2ImagePredictor(sam2_model)
+    print(f"SAM2 ready.")
+    print(f"Browser     : http://localhost:{args.port}")
+
+    app.run(host="0.0.0.0", port=args.port, debug=False, threaded=False)
+
+
+if __name__ == "__main__":
+    main()

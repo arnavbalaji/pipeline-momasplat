@@ -27,7 +27,7 @@ MERGED_VIDEO="$OUTPUT_ROOT/merged.mp4"
 mkdir -p "$VIDEOS_DIR"
 
 # echo "Running generate_videos_parallel.py (workers=$WORKERS)..."
-python3 pipeline_scripts/data/generate_videos_parallel.py \
+python3 "$SCRIPT_DIR/data/generate_videos_parallel.py" \
    --input_dir "$INPUT_DIR" \
    --output_dir "$VIDEOS_DIR" \
    --workers "$WORKERS"
@@ -47,12 +47,12 @@ python3 "$SCRIPT_DIR/data/get_colmap_start_frames.py" \
     --videos_path "$VIDEOS_DIR"
 
 echo "Running merge_videos.py..."
-python3 pipeline_scripts/data/merge_videos.py \
+python3 "$SCRIPT_DIR/data/merge_videos.py" \
     --folders "$VIDEOS_DIR" \
     --output "$MERGED_VIDEO"
 
 echo "Running generate_images_from_video_segment_parallel.py (workers=$WORKERS)..."
-python3 pipeline_scripts/data/generate_images_from_video_segment_parallel.py \
+python3 "$SCRIPT_DIR/data/generate_images_from_video_segment_parallel.py" \
     --video_folder "$VIDEOS_DIR" \
     --output_folder "$OUTPUT_ROOT/il_frames_padded" \
     --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
@@ -62,4 +62,4 @@ python3 "$SCRIPT_DIR/data/generate_h5_files.py" --original_h5_path $INPUT_DIR \
  --output_h5_root_dir $OUTPUT_ROOT/original_il_data \
 --start_end_json $LOCAL_SE_FRAMES_JSON
 
-python3 "$SCRIPT_DIR/data/create_dataset.py" --data_path $OUTPUT_ROOT/original_il_data --save_path $OUTPUT_ROOT/processed_il_data
+python3 "$SCRIPT_DIR/data/create_dataset.py" --data_path $OUTPUT_ROOT/original_il_data --save_path $OUTPUT_ROOT/processed_il_data --vis_dir $OUTPUT_ROOT/processed_il_vis

@@ -15,7 +15,7 @@ parser.add_argument("--colmap_path", type=str, help="Path to COLMAP frames direc
 def validate_directories(root_dir, num_objects, global_start_end_json, out_dir, colmap_path):
     os.makedirs(out_dir, exist_ok=True)    
     global_start_end_json = json.load(open(global_start_end_json))
-    require_dir = ["scene_colmap/scene_masks", "il_frames_padded/merged_demos_combined"]
+    require_dir = [f"{colmap_path}/scene_masks", "il_frames_padded/merged_demos_combined"]
     for i in range(num_objects):
         require_dir.append(f"il_frames_padded/merged_demos_{i}")
     for d in require_dir:
@@ -45,10 +45,10 @@ def validate_directories(root_dir, num_objects, global_start_end_json, out_dir, 
         gif_frames = []
         for f in files:
 
-            scene_mask_path = os.path.join(root_dir, "scene_colmap/scene_masks", f)
+            scene_mask_path = os.path.join(root_dir, colmap_path, "scene_masks", f)
             scene_mask_rgb = cv2.imread(scene_mask_path)
             combined_mask = scene_mask_rgb.copy()
-            original_rgb = os.path.join(root_dir, "scene_colmap", "frames", f)
+            original_rgb = os.path.join(root_dir, colmap_path, "frames", f)
             #original_rgb_image = cv2.imread(original_rgb)
             combined_mask = os.path.join(root_dir, "il_frames_padded", f"merged_demos_combined", "masks_combined", f)
             combined_mask_rgb = os.path.join(root_dir, "il_frames_padded", f"merged_demos_combined", "masked_rgb_combined", f)

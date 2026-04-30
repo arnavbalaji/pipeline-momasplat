@@ -18,10 +18,12 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 ## Key Scripts
 
 ### Segmentation
-**`run_segmentation.py`** - Generate object/scene masks using GSAM + SAM2
+**`run_segmentation.py`** / **`run_segmentation_parallel.py`** - Generate object/scene masks using GSAM + SAM2
 - **Input**: `il_frames_padded/`, `merged.mp4`, `global_start_end_frames.json`
 - **Output**: Masks in `il_frames_padded/demo_*/masks_{obj_id}/`, scene masks in `{colmap_dir}/scene_masks/`
-- **Usage**: `python run_segmentation.py --config config_scene.yaml`
+- **Stages** (gated independently via `params.skip`): `gsam` → `sam2` → `postprocessing` (02a/02b/02c per-object + 03a–03d combined). Merging within postprocessing now uses `merge_demos_parallel.py`, which symlinks files by default (`--link-mode {symlink,hardlink,copy}`).
+- **External repos**: `gsam_repo`, `gsam_script`, `sam2_repo` configurable via `env`; defaults preserved.
+- **Usage**: `python run_segmentation_parallel.py --config configs/segmentation_<scene>.yaml`
 
 **`run_segmentation_parallel_diff.py`** - Re-run segmentation only for demos whose `start_clicks.json` changed
 - **Input**: `--config` (same schema as `segmentation_conf.yaml`; `class_name`/`class_names_json` not needed — GSAM is skipped), `--old_clicks` and `--new_clicks` JSON paths
@@ -296,6 +298,38 @@ params:
   object_indices: [0, 1]
 ```
 
+### Segmentation config (`run_segmentation*.py`)
+
+```yaml
+env:
+  cuda_devices: "1,2,3,4,5"     # NO spaces (parsed as comma-separated)
+  gsam_env: "gsam2"
+  sam2_env: "sam2"
+  gsam_repo:   "/data/sateesh/gsam2/Grounded-SAM-2"   # external repo (optional, has default)
+  gsam_script: "grounded_sam2_gd1.5_demo.py"          # relative to gsam_repo (optional, has default)
+  sam2_repo:   "/data/sateesh/sam2"                   # external repo (optional, has default)
+
+params:
+  skip: ""                  # tokens: gsam, sam2, postprocessing (comma/space separated)
+  use_box_prompt: false
+  center_crop_colmap: false
+  overwrite_gsam: false
+  overwrite_sam2: false
+
+data:
+  input_dir: "/data/scene_name"
+  class_name: "object"
+  num_objects: 1
+  colmap_dir_name: "scene_colmap"
+```
+
+**Skip tokens:**
+- `gsam` — skip Grounded-SAM extraction (requires `start_clicks.json` to already exist).
+- `sam2` — skip SAM2 video segmentation (requires `demo_*/masks_*` to already exist).
+- `postprocessing` — skip 02a/02b/02c per-object steps + 03a–03d combined steps.
+
+**External repos** (`gsam_repo`, `gsam_script`, `sam2_repo`): if unset, defaults to the values shown above.
+
 ---
 
 ## Data Conventions
@@ -433,6 +467,7 @@ End-to-end pipeline that generates videos, extracts IL frames, merges videos, ex
 - **Input**: Directory of raw `demo_*.h5` files
 - **Output**: `output_root/` with `videos/`, `il_frames_start_end/`, `il_frames_padded/`, `original_il_data/`, `processed_il_data/`, `processed_il_vis/`, `start_end_frames.json`, `global_start_end_frames.json`, `merged.mp4`
 - **Resume**: Each sub-step has skip logic for already-processed demos (except `create_dataset.py` which overwrites)
+- **Path handling**: All sub-script invocations resolve from `$SCRIPT_DIR` (derived from `$0`), so the shell script can be invoked from any cwd.
 - **Usage**:
   ```bash
   conda activate wg

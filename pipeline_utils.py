@@ -54,6 +54,10 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    # Ensure conda is in PATH for subprocess calls
+    conda_bin = "/data/sateesh/miniconda3/condabin"
+    if conda_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{conda_bin}:{env.get('PATH', '')}"
     if extra_env_vars:
         env.update(extra_env_vars)
 
