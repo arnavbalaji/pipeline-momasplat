@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from natsort import natsorted
 import numpy as np
 import cv2
+import tqdm
 
 
 # ---------------------------------------------------------------------------
@@ -235,11 +237,65 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
     return _apply_median_size_filter(best_registered, mask_dir, center_crop=center_crop)
 
 
-def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop):
+def _read_mask_meta(name, mask_dir, center_crop):
+    """Worker: read mask at half-res, return (name, bbox_full_res, pixel_count_full_res).
+
+    cv2.IMREAD_REDUCED_GRAYSCALE_2 decodes at 1/2 resolution. Bbox coords and
+    pixel counts are scaled back to full-res before threshold gates run.
+    Returns (name, None, 0) on read/empty failure.
+    """
+    path = os.path.join(mask_dir, name)
+    mask = cv2.imread(path, cv2.IMREAD_REDUCED_GRAYSCALE_2)
+    if mask is None:
+        return (name, None, 0)
+    if center_crop:
+        mask = apply_center_crop(mask)
+    bbox = _mask_bbox(mask)
+    if bbox is None:
+        return (name, None, 0)
+    x, y, w, h = bbox
+    bbox_full = (x * 2, y * 2, w * 2, h * 2)
+    pixel_count_full = int((mask != 0).sum()) * 4
+    return (name, bbox_full, pixel_count_full)
+
+
+def _prefetch_mask_meta(candidates, mask_dir, center_crop, workers):
+    """Parallel half-res mask read; returns dict name -> (bbox, pixel_count)."""
+    meta = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(_read_mask_meta, n, mask_dir, center_crop) for n in candidates]
+        with tqdm.tqdm(total=len(candidates), desc="prefetch_masks", unit="img") as bar:
+            for fut in futures:
+                name, bbox, pix = fut.result()
+                meta[name] = (bbox, pix)
+                bar.update(1)
+    return meta
+
+
+def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop, workers=16):
     """Apply IoU/bbox/pixel stationary-frame filtering to candidates.
+
+    Mask metadata (bbox + pixel count) is prefetched in parallel at half-res
+    via cv2.IMREAD_REDUCED_GRAYSCALE_2. RGB images are loaded lazily — only
+    when a frame is being kept or when an IoU>=0.9 pixel-error tie-break needs
+    to compare against the previous kept RGB. The decision pass remains
+    sequential (IoU depends on the previously kept frame).
 
     Returns (names, bboxes) of kept frames.
     """
+    meta = _prefetch_mask_meta(candidates, mask_dir, center_crop, workers)
+
+    def _load_rgb(name):
+        rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
+        if rgb_path is None:
+            return None
+        rgb = cv2.imread(rgb_path)
+        if rgb is None:
+            return None
+        if center_crop:
+            rgb = apply_center_crop(rgb)
+        return rgb
+
     names, bboxes = [], []
     prev_bbox = None
     prev_rgb = None
@@ -258,28 +314,12 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
 
     total = len(candidates)
     for i, name in enumerate(candidates):
-        if i % 100 == 0:
+        if i % 500 == 0:
             print(f"[filter_frames] Processing frame {i}/{total} ({100*i//total if total else 0}%)...")
 
-        mask = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
-        rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
-        if mask is None or rgb_path is None:
-            if mask is None:
-                skip_mask_none += 1
-            if rgb_path is None:
-                skip_rgb_path_none += 1
-            continue
-        rgb = cv2.imread(rgb_path)
-        if rgb is None:
-            skip_rgb_read_none += 1
-            continue
-
-        if center_crop:
-            mask = apply_center_crop(mask)
-            rgb = apply_center_crop(rgb)
-
-        bbox = _mask_bbox(mask)
+        bbox, pix = meta.get(name, (None, 0))
         if bbox is None:
+            # _read_mask_meta lumps mask-read fail and empty-bbox together; treat as bbox_none.
             skip_bbox_none += 1
             continue
         x, y, w, h = bbox
@@ -295,21 +335,29 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
             if last_kept_name is not None:
                 print(f"[filter_frames] SKIP {name}: w={w}, h={h} (w<100 or h<150) | last kept={last_kept_name}")
             continue
-        if int((mask != 0).sum()) < 10000:
+        if pix < 10000:
             skip_mask_pixels += 1
             if last_kept_name is not None:
-                print(f"[filter_frames] SKIP {name}: mask_pixels={int((mask != 0).sum())} < 10000 | last kept={last_kept_name}")
+                print(f"[filter_frames] SKIP {name}: mask_pixels={pix} < 10000 | last kept={last_kept_name}")
             continue
 
         if prev_bbox is not None:
             iou = calculate_iou(prev_bbox, bbox)
             if iou < size_threshold or i - prev_index >= maximum_gap:
+                rgb = _load_rgb(name)
+                if rgb is None:
+                    skip_rgb_path_none += 1
+                    continue
                 print(f"[filter_frames] KEEP {name}: iou={iou:.3f} (< {size_threshold}) or gap={i - prev_index} (>= {maximum_gap}) | prev kept={last_kept_name}")
                 names.append(name)
                 bboxes.append(bbox)
                 prev_index, prev_bbox, prev_rgb = i, bbox, rgb
                 last_kept_name = name
             elif iou >= 0.9 and prev_rgb is not None:
+                rgb = _load_rgb(name)
+                if rgb is None:
+                    skip_rgb_path_none += 1
+                    continue
                 pix_err = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox)
                 if pix_err > 0.16:
                     print(f"[filter_frames] Keeping due to RGB change: {name} (iou={iou:.3f}, pix_err={pix_err:.3f})")
@@ -326,6 +374,10 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
                 if skip_iou_stationary <= 20 or skip_iou_stationary % 200 == 0:
                     print(f"[filter_frames] SKIP {name}: iou={iou:.3f} >= {size_threshold}, no RGB check (iou < 0.9) | last kept={last_kept_name}")
         else:
+            rgb = _load_rgb(name)
+            if rgb is None:
+                skip_rgb_path_none += 1
+                continue
             print(f"[filter_frames] KEEP {name}: first frame")
             names.append(name)
             bboxes.append(bbox)
@@ -354,7 +406,7 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                               return_bboxes=False, center_crop=False,
                               nav_intervals=None, man_intervals=None,
                               nav_demos=None, scene_colmap_model=None,
-                              skip_median_filter=False):
+                              skip_median_filter=False, workers=16):
     """Filter frames for object reconstruction.
 
     When nav_intervals/man_intervals are provided (metadata path):
@@ -392,7 +444,8 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
         else:
             nav_names, nav_bboxes = _collect_nav_frames(nav_cands, mask_dir, masks_rgb_dir, center_crop)
         man_names, man_bboxes = _filter_man_frames(man_cands, mask_dir, masks_rgb_dir,
-                                                    size_threshold, maximum_gap, center_crop)
+                                                    size_threshold, maximum_gap, center_crop,
+                                                    workers=workers)
 
         print(f"[filter_frames] Nav kept: {len(nav_names)}, Man kept after filtering: {len(man_names)}")
 
@@ -403,7 +456,8 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
         filtered_bboxes = [x[1] for x in combined]
     else:
         names, filtered_bboxes = _filter_man_frames(
-            all_candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop
+            all_candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop,
+            workers=workers,
         )
 
     return (names, filtered_bboxes) if return_bboxes else names
@@ -458,6 +512,8 @@ def parse_args():
                              "nav frames are selected by scene registration + mask-size threshold.")
     parser.add_argument("--skip-median-filter", action="store_true", default=False,
                         help="Skip median bbox size filtering for nav frames.")
+    parser.add_argument("--workers", type=int, default=16,
+                        help="Thread-pool workers for parallel mask prefetch. Default: 16")
     return parser.parse_args()
 
 
@@ -508,6 +564,7 @@ def main():
         nav_demos=args.nav_demos,
         scene_colmap_model=args.scene_colmap_model,
         skip_median_filter=args.skip_median_filter,
+        workers=args.workers,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 

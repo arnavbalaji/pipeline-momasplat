@@ -54,7 +54,7 @@ from sam2.sam2_image_predictor import SAM2ImagePredictor
 # Frame discovery
 # ---------------------------------------------------------------------------
 
-NUM_SAMPLED_FRAMES = 5
+NUM_SAMPLED_FRAMES = 10
 
 
 def _frame_num(path):

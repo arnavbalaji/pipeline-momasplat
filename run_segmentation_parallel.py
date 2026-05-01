@@ -81,6 +81,10 @@ def main():
     skip           = cfg['params'].get('skip', "")
     overwrite_gsam = cfg['params'].get('overwrite_gsam', False)
     overwrite_sam2 = cfg['params'].get('overwrite_sam2', False)
+    click_source   = cfg['params'].get('click_source', 'gsam')
+    manual_clicks_port = cfg['params'].get('manual_clicks_port', 7860)
+    if click_source not in ('gsam', 'manual'):
+        raise ValueError(f"params.click_source must be 'gsam' or 'manual', got: {click_source!r}")
 
     env_cfg  = cfg['env']
     data_cfg = cfg['data']
@@ -208,7 +212,26 @@ def main():
             f"Run without skipping GSAM first to generate it."
         )
     elif not overwrite_gsam and _gsam_clicks_complete(start_clicks_json, expected_demos):
-        log_skip(gsam_log, f"GSAM auto-skipped: {start_clicks_json} has all {len(expected_demos)} demos.")
+        log_skip(gsam_log, f"clicks auto-skipped: {start_clicks_json} has all {len(expected_demos)} demos.")
+    elif click_source == 'manual':
+        print("\n" + "="*70)
+        print(f"Launching manual_clicks_app on port {manual_clicks_port}.")
+        print(f"  data_dir: {gsam_data_dir}")
+        print(f"  output:   {start_clicks_json}")
+        print(f"Open http://localhost:{manual_clicks_port} in a browser, annotate")
+        print("each demo, then click 'Save & Quit' to continue the pipeline.")
+        print("="*70 + "\n")
+        run_step(
+            "manual_clicks_app",
+            f"python3 {PIPELINE_DIR}/manual_clicks_app.py "
+            f"--data_dir {gsam_data_dir} "
+            f"--output_clicks_json {start_clicks_json} "
+            f"--port {manual_clicks_port}",
+            log_file=gsam_log,
+            env_name=env_cfg['sam2_env'],
+            work_dir=PIPELINE_DIR,
+            cuda_visible=env_cfg['cuda_devices'],
+        )
     else:
         if num_objects  == 1:
             gsam_cmd = (
@@ -249,6 +272,8 @@ def main():
     if 'gsam' in skip:
         print("\nGSAM skipped — verification gate also skipped "
               "(start_clicks.json assumed pre-validated).\n")
+    elif click_source == 'manual':
+        print("\nManual clicks captured via web app — verification gate skipped.\n")
     else:
         print("\n" + "="*70)
         print("GSAM extraction complete.")
@@ -361,6 +386,7 @@ def main():
             f"--root_dir {gsam_data_dir} "
             f"--mask-dir masks_combined "
             f"--output-dir masked_rgb_combined "
+            f"{'--overwrite ' if overwrite_sam2 else ''}"
             f"--workers 16",
             log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
             env_name=env_cfg['sam2_env'],
@@ -376,6 +402,7 @@ def main():
             f"--start_end_frame_json {global_frames_json} "
             f"--masks_dir masks_combined "
             f"--masked_rgb_dir masked_rgb_combined "
+            f"{'--overwrite ' if overwrite_sam2 else ''}"
             f"--workers 16",
             log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
             env_name=env_cfg['sam2_env'],
@@ -384,18 +411,22 @@ def main():
         )
 
         # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
-        run_step(
-            "invert_masks",
-            f"python3 {PIPELINE_DIR}/data/invert_masks_parallel.py "
-            f"--masks_dir {merged_demos_combined}/masks_combined "
-            f"--out_dir {colmap_out_path}/scene_masks "
-            f"--global_start_end_json {global_frames_json} "
-            f"--workers 16",
-            log_file=os.path.join(log_dir, "03c_invert_masks.log"),
-            env_name=env_cfg['sam2_env'],
-            work_dir=SAM2_WORK_DIR,
-            cuda_visible=env_cfg['cuda_devices'],
-        )
+        invert_masks_log = os.path.join(log_dir, "03c_invert_masks.log")
+        if 'invert_masks' in skip:
+            log_skip(invert_masks_log, "invert_masks skipped via skip='invert_masks'.")
+        else:
+            run_step(
+                "invert_masks",
+                f"python3 {PIPELINE_DIR}/data/invert_masks_parallel.py "
+                f"--masks_dir {merged_demos_combined}/masks_combined "
+                f"--out_dir {colmap_out_path}/scene_masks "
+                f"--global_start_end_json {global_frames_json} "
+                f"--workers 16",
+                log_file=invert_masks_log,
+                env_name=env_cfg['sam2_env'],
+                work_dir=SAM2_WORK_DIR,
+                cuda_visible=env_cfg['cuda_devices'],
+            )
 
         # Sanity check visualisation
         run_step(
