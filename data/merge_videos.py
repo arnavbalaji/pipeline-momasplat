@@ -64,3 +64,27 @@ if __name__ == "__main__":
     args = arg_parser.parse_args()
 
     merge_videos(args.folders, args.output)
+
+    # Wandb: log scalars about the merged video (path/size/duration). Skip the
+    # actual upload — too large per design decision.
+    try:
+        from processing_utils import wandb_logging
+        wandb_logging.resume_run(os.path.dirname(os.path.abspath(args.output)))
+        if wandb_logging.get_run() is not None and os.path.exists(args.output):
+            size_mb = os.path.getsize(args.output) / 1e6
+            payload = {"step4_merge/path": args.output,
+                       "step4_merge/size_mb": round(size_mb, 1)}
+            try:
+                import cv2
+                cap = cv2.VideoCapture(args.output)
+                if cap.isOpened():
+                    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+                    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    payload["step4_merge/frames"] = n
+                    payload["step4_merge/duration_s"] = round(n / fps, 2) if fps else 0
+                cap.release()
+            except Exception:
+                pass
+            wandb_logging.log_metrics(payload)
+    except Exception as e:
+        print(f"[wandb] merge_videos logging skipped: {e}")

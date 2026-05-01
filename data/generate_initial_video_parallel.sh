@@ -16,7 +16,58 @@ WORKERS=${3:-$(nproc)}
 
 # Normalize paths
 INPUT_DIR=$(realpath "$INPUT_DIR")
-OUTPUT_ROOT=$(realpath "$OUTPUT_ROOT")
+OUTPUT_ROOT=$(mkdir -p "$OUTPUT_ROOT" && realpath "$OUTPUT_ROOT")
+
+# EFS staging: when input or output lives under /mnt/efs, run the pipeline against
+# a local NVMe scratch dir for speed and rsync the output back on exit. The
+# input is always read-only; the output bind-mount is one-way local→EFS.
+ORIG_INPUT_DIR="$INPUT_DIR"
+ORIG_OUTPUT_ROOT="$OUTPUT_ROOT"
+SYNC_OUTPUT_BACK=0
+
+if [[ "$INPUT_DIR" == /mnt/efs/* || "$OUTPUT_ROOT" == /mnt/efs/* ]]; then
+    STAGE_BASE="${PIPELINE_LOCAL_SCRATCH:-/home/ec2-user/pipeline_scratch}"
+    STAGE_DIR="$STAGE_BASE/$(basename "$ORIG_INPUT_DIR")"
+    mkdir -p "$STAGE_DIR"
+    echo "[stage] EFS path detected; using local scratch $STAGE_DIR"
+
+    if [[ "$INPUT_DIR" == /mnt/efs/* ]]; then
+        echo "[stage] Syncing input $INPUT_DIR -> $STAGE_DIR/input/"
+        mkdir -p "$STAGE_DIR/input"
+        rsync -a --info=progress2 "$INPUT_DIR/" "$STAGE_DIR/input/"
+        INPUT_DIR="$STAGE_DIR/input"
+    fi
+
+    if [[ "$OUTPUT_ROOT" == /mnt/efs/* ]]; then
+        OUTPUT_ROOT="$STAGE_DIR/output"
+        mkdir -p "$OUTPUT_ROOT"
+        SYNC_OUTPUT_BACK=1
+        echo "[stage] Output staged at $OUTPUT_ROOT; will rsync back to $ORIG_OUTPUT_ROOT on exit"
+        # Pre-seed the local output with whatever already exists on EFS so
+        # per-step skip logic works on re-runs.
+        if [ -n "$(ls -A "$ORIG_OUTPUT_ROOT" 2>/dev/null)" ]; then
+            echo "[stage] Pre-seeding $OUTPUT_ROOT/ from $ORIG_OUTPUT_ROOT/"
+            rsync -a "$ORIG_OUTPUT_ROOT/" "$OUTPUT_ROOT/"
+        fi
+    fi
+
+    # Sync back on exit (success or failure) when output was staged, so partial
+    # results are preserved for resume / inspection. Set PIPELINE_DEFER_RSYNC=1
+    # to skip — useful when chaining preprocess+segment and you want a single
+    # rsync after both stages finish (run `rsync -a "$OUTPUT_ROOT/" "$ORIG_OUTPUT_ROOT/"` manually).
+    trap '
+        if [ "$SYNC_OUTPUT_BACK" = "1" ] && [ "${PIPELINE_DEFER_RSYNC:-0}" != "1" ]; then
+            echo "[stage] Syncing $OUTPUT_ROOT/ -> $ORIG_OUTPUT_ROOT/"
+            mkdir -p "$ORIG_OUTPUT_ROOT"
+            rsync -a "$OUTPUT_ROOT/" "$ORIG_OUTPUT_ROOT/"
+        elif [ "$SYNC_OUTPUT_BACK" = "1" ]; then
+            echo "[stage] PIPELINE_DEFER_RSYNC=1 set; skipping rsync. Local stage at $OUTPUT_ROOT/"
+        fi
+    ' EXIT
+fi
+
+# Surface original (pre-staging) paths so wandb_init.py can record them
+export ORIG_INPUT_DIR ORIG_OUTPUT_ROOT
 
 # Output subdirs/files
 VIDEOS_DIR="$OUTPUT_ROOT/videos"
@@ -26,17 +77,38 @@ MERGED_VIDEO="$OUTPUT_ROOT/merged.mp4"
 
 mkdir -p "$VIDEOS_DIR"
 
-# echo "Running generate_videos_parallel.py (workers=$WORKERS)..."
-python3 "$SCRIPT_DIR/data/generate_videos_parallel.py" \
-   --input_dir "$INPUT_DIR" \
-   --output_dir "$VIDEOS_DIR" \
-   --workers "$WORKERS"
+# Auto-load wandb API key from EFS secrets dir if not already set in env or
+# ~/.netrc. Avoids hard-coding the key in the repo / shell history. Override
+# the path via WANDB_API_KEY_FILE.
+if [ -z "$WANDB_API_KEY" ] && [ ! -f "$HOME/.netrc" ]; then
+    WANDB_API_KEY_FILE="${WANDB_API_KEY_FILE:-/mnt/efs/.secrets/wandb_api_key}"
+    if [ -r "$WANDB_API_KEY_FILE" ]; then
+        export WANDB_API_KEY=$(tr -d '[:space:]' < "$WANDB_API_KEY_FILE")
+        echo "[wandb] Loaded API key from $WANDB_API_KEY_FILE"
+    fi
+fi
+
+echo "Initializing wandb run..."
+python3 -m processing_utils.wandb_init "$INPUT_DIR" "$OUTPUT_ROOT" preprocess
+set -a
+# shellcheck disable=SC1091
+source "$OUTPUT_ROOT/.wandb_env"
+set +a
+
+PIPELINE_T0=$(date +%s)
 
 echo "Running get_IL_frames_parallel.py (workers=$WORKERS)..."
 python3 "$SCRIPT_DIR/data/get_IL_frames_parallel.py" \
    --h5_path "$INPUT_DIR" \
    --output_json "$LOCAL_SE_FRAMES_JSON" \
    --out_images_path "$OUTPUT_ROOT/il_frames_start_end" \
+   --workers "$WORKERS"
+
+echo "Running preprocess_demos_parallel.py (workers=$WORKERS)..."
+python3 "$SCRIPT_DIR/data/preprocess_demos_parallel.py" \
+   --input_dir "$INPUT_DIR" \
+   --output_root "$OUTPUT_ROOT" \
+   --start_end_json "$LOCAL_SE_FRAMES_JSON" \
    --workers "$WORKERS"
 
 echo "Running get_colmap_start_frames.py..."
@@ -51,15 +123,15 @@ python3 "$SCRIPT_DIR/data/merge_videos.py" \
     --folders "$VIDEOS_DIR" \
     --output "$MERGED_VIDEO"
 
-echo "Running generate_images_from_video_segment_parallel.py (workers=$WORKERS)..."
-python3 "$SCRIPT_DIR/data/generate_images_from_video_segment_parallel.py" \
-    --video_folder "$VIDEOS_DIR" \
-    --output_folder "$OUTPUT_ROOT/il_frames_padded" \
-    --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
-    --workers "$WORKERS"
+python3 "$SCRIPT_DIR/create_dataset.py" --data_path "$OUTPUT_ROOT/original_il_data" --save_path "$OUTPUT_ROOT/processed_il_data" --vis_dir "$OUTPUT_ROOT/processed_il_vis" --convert_to_rgb
 
-python3 "$SCRIPT_DIR/data/generate_h5_files.py" --original_h5_path $INPUT_DIR \
- --output_h5_root_dir $OUTPUT_ROOT/original_il_data \
---start_end_json $LOCAL_SE_FRAMES_JSON
-
-python3 "$SCRIPT_DIR/data/create_dataset.py" --data_path $OUTPUT_ROOT/original_il_data --save_path $OUTPUT_ROOT/processed_il_data --vis_dir $OUTPUT_ROOT/processed_il_vis
+# Single timing metric for the entire preprocessing stage (covers all 5 sub-steps).
+# Per-step timings used to clutter the wandb panel and made the high-level
+# "how long did preprocessing take" answer hard to spot.
+PREPROCESSING_ELAPSED=$(( $(date +%s) - PIPELINE_T0 ))
+python3 -c "
+from processing_utils import wandb_logging
+wandb_logging.resume_run('$OUTPUT_ROOT')
+wandb_logging.log_step_timing('preprocessing_total', $PREPROCESSING_ELAPSED)
+wandb_logging.finish()
+"

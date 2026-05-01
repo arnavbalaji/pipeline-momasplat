@@ -1431,7 +1431,7 @@ def main():
     parser.add_argument("--mapping_json", default=None,
                         help="Optional mapping JSON {class_name: id_str}")
     parser.add_argument("--port", type=int, default=7860)
-    parser.add_argument("--sam2_ckpt", default="/data/sateesh/sam2/checkpoints/sam2.1_hiera_large.pt")
+    parser.add_argument("--sam2_ckpt", default="/home/ec2-user/sam2-momasplat/checkpoints/sam2.1_hiera_large.pt")
     parser.add_argument("--sam2_cfg", default="configs/sam2.1/sam2.1_hiera_l.yaml")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()

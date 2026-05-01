@@ -121,8 +121,16 @@ def preprocess(data, convert_to_rgb=False):
     return d
 
 def preprocess_demo(data_path, demo, convert_to_rgb=False):
-    """Worker function: load and preprocess a single demo file."""
+    """Worker function: load and preprocess a single demo file.
+
+    Returns (demo, None) for demos missing manipulation observations
+    (e.g. nav-only demos that have only tiago_head_image). The consumer
+    filters Nones out before writing the grouped dataset.
+    """
     with h5py.File(os.path.join(data_path, demo), 'r') as f:
+        if 'head_joints' not in f['obs'] and 'head_joints' not in f.attrs:
+            print(f"[skip] {demo}: no head_joints (likely a nav demo); excluded from IL dataset")
+            return demo, None
         d = preprocess(f, convert_to_rgb=convert_to_rgb)
     return demo, d
 
@@ -136,15 +144,24 @@ if __name__=='__main__':
     parser.add_argument("--render", action="store_true", help="pass flag to render environment while data generation")
     parser.add_argument("--save_path", type=str, help="path to save directory")
     parser.add_argument("--group_size", type=int, default=100, help="no. of trajectories in each file")
-    parser.add_argument("--viz", action="store_true", help="save a 5-frame collage per demo to {save_path}/visualizations/")
+    parser.add_argument("--viz", action="store_true", help="save a 5-frame collage per demo (default dest: {save_path}/visualizations/)")
+    parser.add_argument("--vis_dir", type=str, default=None, help="explicit directory for collages; implies --viz")
     parser.add_argument("--viz_n", type=int, default=5, help="number of random frames per demo collage")
     parser.add_argument("--convert_to_rgb", action="store_true", help="convert color images from BGR to RGB during preprocessing")
     args = parser.parse_args()
 
+    if args.vis_dir is not None:
+        args.viz = True
+
     os.makedirs(args.save_path, exist_ok=True)
     if args.viz:
-        viz_dir = os.path.join(args.save_path, 'visualizations')
+        viz_dir = args.vis_dir if args.vis_dir is not None else os.path.join(args.save_path, 'visualizations')
         os.makedirs(viz_dir, exist_ok=True)
+
+    # Wandb: rejoin pipeline run (output_root is parent of save_path)
+    from processing_utils import wandb_logging
+    wandb_logging.resume_run(os.path.dirname(os.path.abspath(args.save_path)))
+    _wandb_collages = []  # populated inside the demo loop when args.viz is on
 
     demos = sorted(os.listdir(args.data_path), key=get_demo_id)
     #demos = [d for d in demos if "slice" in d]  # filter only slice task
@@ -180,7 +197,8 @@ if __name__=='__main__':
                 results[demo_name] = d
                 print(f"Preprocessed {demo_name}")
 
-        # write results sequentially to h5
+        # write results sequentially to h5 (skip demos returned as None,
+        # e.g. nav-only demos missing manipulation observations)
         with h5py.File(data_path, 'w') as data:
             grp = data.create_group('data')
 
@@ -188,6 +206,8 @@ if __name__=='__main__':
             total_num_demos = 0
             for demo in group_demos:
                 d = results[demo]
+                if d is None:
+                    continue
                 ep_grp = grp.create_group(f"{demo.split('.h5')[0]}")
                 print(f"Writing {demo}")
                 total_num_demos += 1
@@ -228,6 +248,7 @@ if __name__=='__main__':
                         collage = np.concatenate(rows, axis=0)
                         out_path = os.path.join(viz_dir, f"{demo.split('.h5')[0]}_idx_{'_'.join(map(str, idxs))}.png")
                         cv2.imwrite(out_path, collage)
+                        _wandb_collages.append((demo.split('.h5')[0], out_path))
 
                 if args.render:
                     for j, (img, depth) in enumerate(zip(d['obs']['tiago_head_image'], d['obs']['tiago_head_depth'])):
@@ -241,3 +262,9 @@ if __name__=='__main__':
             grp.attrs["num_demos"] = total_num_demos
             grp.attrs["total"] = total_num_samples
             grp.attrs['env_args'] = json.dumps(dict(env_name='tiago_moma', env_kwargs={}, type=1), indent=4)
+
+    # Wandb: upload each per-demo collage produced during the loop.
+    if wandb_logging.get_run() is not None and _wandb_collages:
+        for demo, png_path in _wandb_collages:
+            if os.path.exists(png_path):
+                wandb_logging.log_image(f"step_dataset_preview/{demo}", png_path)

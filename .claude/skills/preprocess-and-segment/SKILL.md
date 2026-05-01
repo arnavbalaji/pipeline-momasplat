@@ -13,7 +13,60 @@ Run the full data preparation pipeline: generate videos, extract IL frames, crea
 - Conda env `wg` (preprocessing + run_segmentation driver)
 - Conda env `gsam2` (only if using the GSAM auto path; also has Flask for the bbox editor tool)
 - Conda env `sam2` (SAM2 video propagation; also where `manual_clicks_app.py` runs because it needs the SAM2 image predictor)
+- `pip install wandb` in `wg`, `gsam2`, `sam2` (for the wandb integration; pipeline still runs without it)
 - Free GPU(s) available
+
+## EFS staging
+
+When `<input_dir>` or `<output_dir>` is under `/mnt/efs/...`, the shell driver auto-stages to `${PIPELINE_LOCAL_SCRATCH:-/home/ec2-user/pipeline_scratch}/<input_basename>/` (local NVMe) and rsyncs the output back to the original EFS path on exit (success or failure, so partial results are preserved). Behavior:
+
+- Input on EFS → one-way `rsync -a` to local; pipeline reads local copy.
+- Output on EFS → pipeline writes locally; on EXIT, `rsync -a local→EFS` (no `--delete`, EFS files are never removed).
+- Output already exists on EFS → pre-seeded into local before processing so per-step skip logic works on re-runs.
+- Neither on EFS → no staging.
+
+Wandb run config records both `input_dir`/`output_dir` (the actual paths used) and `original_input_dir`/`original_output_dir` (the EFS paths) when staging happens.
+
+**Cleanup:** the staging dir is left in place after a run so you can re-invoke without re-copying. Delete `${PIPELINE_LOCAL_SCRATCH}/<dataset>/` manually when you're done with the dataset.
+
+## Wandb auth
+
+The pipeline picks up wandb credentials from the first source that resolves, in order:
+
+1. `WANDB_API_KEY` env var (set in your shell or by an EC2 launch script)
+2. `~/.netrc` populated by `wandb login` (run interactively once per host)
+3. **EFS secret file at `/mnt/efs/.secrets/wandb_api_key`** (single line, mode 600). The shell driver reads this and exports `WANDB_API_KEY` for you.
+
+Override the file path via `WANDB_API_KEY_FILE=/path/to/file`. Set `WANDB_DISABLED=true` or `WANDB_MODE=offline` to opt out entirely.
+
+To stash the key on EFS for the first time (do this once per cluster, not per repo clone):
+
+```bash
+mkdir -p /mnt/efs/.secrets && chmod 700 /mnt/efs/.secrets
+printf '%s\n' '<paste-key-here>' > /mnt/efs/.secrets/wandb_api_key
+chmod 600 /mnt/efs/.secrets/wandb_api_key
+```
+
+**Never commit the key into this repo.** It survives in git history forever, even after a removal commit.
+
+## Wandb integration
+
+Each pipeline pass creates one wandb run; per-step media (sampled MP4 previews, start/end PNGs, segmentation overlays, sanity-check GIFs) and timing scalars are logged so every stage is reviewable in one place. Local files are still written.
+
+- Project = basename of `<input_dir>`; run name = `YYYY-MM-DD_HHMM`.
+- The preprocessing shell calls `python -m processing_utils.wandb_init <input_dir> <output_root>` at the top, which writes `<output_root>/.wandb_env`. Subsequent scripts in any conda env `source` that file (or read env vars) and rejoin the same run via `wandb_logging.resume_run()`.
+- Opt out: `export WANDB_DISABLED=true` (no-op everywhere) or `export WANDB_MODE=offline` (captured locally under `./wandb/offline-run-*` for later `wandb sync`).
+
+Logged keys per pass:
+- `step2_il_frames/{demo}/{start,end}`, `step2_il_frames_table`
+- `step_padded_rgb/{demo}` — 12-frame MP4
+- `step4_merge/*` — merged-video scalars (file itself not uploaded)
+- `step_dataset_preview/{demo}` — 224×224 collage PNG
+- `step_gsam_clicks_table`
+- `step_sam2_masks_combined/{demo}`, `step_masked_rgb_{i}/{demo}`, `step_masked_rgb_combined/{demo}`
+- `step_sanity/{demo}` — sam2_sanity_check `demo.gif` (3-panel collage: scene_mask | combined_mask | masked_rgb_combined; covers the scene-mask channel by itself)
+- `timing/preprocessing_total_{seconds,minutes}` — whole preprocessing stage as one number (per-step preprocessing timings were dropped — they cluttered the panel)
+- `timing/<seg_step>_{seconds,minutes}` — per-step durations within segmentation (kept; segmentation has multiple substantial sub-steps)
 
 ## Quick Reference
 
@@ -77,6 +130,11 @@ Before starting, prompt the user for:
 ```bash
 ls <input_dir>/demo_*.h5 | wc -l
 nvidia-smi --query-gpu=index,memory.free --format=csv,noheader
+
+# Capture all GPU IDs for the segmentation YAML — SAM2 parallelises one demo
+# per GPU, so use the full list rather than picking a single index.
+ALL_GPUS=$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd,)
+echo "cuda_devices: \"$ALL_GPUS\""
 ```
 
 ### 2. Run preprocessing in tmux
@@ -95,14 +153,12 @@ tmux send-keys -t preprocess_<name> 'source ~/.bashrc && conda activate wg && cd
 /loop 5m tmux capture-pane -t preprocess_<name> -p -S -30
 ```
 
-The 7 sub-steps run sequentially with per-demo skip logic:
-1. `generate_videos_parallel.py` — h5 → mp4
-2. `get_IL_frames_parallel.py` — IL start/end frames
+The 5 sub-steps run sequentially with per-demo skip logic:
+1. `get_IL_frames_parallel.py` — IL start/end frames (writes `start_end_frames.json`)
+2. `preprocess_demos_parallel.py` — fused per-demo pass: reads each h5 once and writes the mp4, padded RGB frames (`il_frames_padded/<demo>/rgb`), and sliced h5 (`original_il_data/<demo>.h5`)
 3. `get_colmap_start_frames.py` — global frame indices
-4. `merge_videos.py` — concat per-demo videos
-5. `generate_images_from_video_segment_parallel.py` — padded RGB frames
-6. `generate_h5_files.py` — slice per-demo h5
-7. `create_dataset.py` — resize to 224×224, BGR→RGB, group h5
+4. `merge_videos.py` — concat per-demo videos into `merged.mp4`
+5. `create_dataset.py` — resize to 224×224, BGR→RGB, group h5
 
 ### 4. Verify preprocessing outputs
 
@@ -156,6 +212,10 @@ base_config: "/data/sateesh/3D-moma/pipeline_scripts/configs/segmentation_conf.y
 
 env:
   cuda_devices: "<gpu_ids_comma_sep>"   # used by GSAM; SAM2 parallel uses gpu_ids list
+  # Default: use ALL GPUs available on the host. Compute the list with:
+  #   nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd,
+  # e.g. "0,1,2,3" on a 4×GPU box. SAM2 propagation parallelises one demo per
+  # GPU, so this is the biggest single speedup for a multi-demo run.
 
 data:
   input_dir: "<output_dir>"

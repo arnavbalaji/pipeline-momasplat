@@ -307,7 +307,7 @@ env:
   sam2_env: "sam2"
   gsam_repo:   "/data/sateesh/gsam2/Grounded-SAM-2"   # external repo (optional, has default)
   gsam_script: "grounded_sam2_gd1.5_demo.py"          # relative to gsam_repo (optional, has default)
-  sam2_repo:   "/data/sateesh/sam2"                   # external repo (optional, has default)
+  sam2_repo:   "/home/ec2-user/sam2-momasplat"        # external repo (optional, has default)
 
 params:
   skip: ""                  # tokens: gsam, sam2, postprocessing (comma/space separated)

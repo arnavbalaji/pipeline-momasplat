@@ -13,23 +13,23 @@ parser.add_argument("--out_dir", type=str, help="Output directory for validation
 parser.add_argument("--colmap_path", type=str, help="Path to COLMAP frames directory.")
 
 def validate_directories(root_dir, num_objects, global_start_end_json, out_dir, colmap_path):
-    os.makedirs(out_dir, exist_ok=True)    
+    os.makedirs(out_dir, exist_ok=True)
     global_start_end_json = json.load(open(global_start_end_json))
-    require_dir = [f"{colmap_path}/scene_masks", "il_frames_padded/merged_demos_combined"]
+    # The root_dir's basename (e.g. "il_frames_padded" or "il_frames_padded_thin")
+    # is the dir name to look under for merged_demos_*. Earlier this was
+    # hardcoded as "il_frames_padded" which broke the iteration path.
+    frames_dir_name = os.path.basename(os.path.normpath(root_dir))
+    require_dir = [f"{colmap_path}/scene_masks", f"{frames_dir_name}/merged_demos_combined"]
     for i in range(num_objects):
-        require_dir.append(f"il_frames_padded/merged_demos_{i}")
+        require_dir.append(f"{frames_dir_name}/merged_demos_{i}")
     for d in require_dir:
-        #if "colmap" in d:
         full_path = os.path.join(os.path.dirname(root_dir), d)
-        # else:
-        #     full_path = os.path.join(root_dir, d)
         if not os.path.exists(full_path):
             raise FileNotFoundError(f"Required directory not found: {full_path}")
-    
+
     num_demos = len(global_start_end_json.keys())
-    demos = list(global_start_end_json.keys())         # for f in files:
-    #import pdb; pdb.set_trace()
-    root_dir = os.path.dirname(root_dir)
+    demos = list(global_start_end_json.keys())
+    parent = os.path.dirname(root_dir)
     prev_end = 0
     for demo in demos:
 
@@ -39,21 +39,16 @@ def validate_directories(root_dir, num_objects, global_start_end_json, out_dir, 
         start_frame = prev_end
         end_frame = start_end[3]  # last element = first frame of next demo (exclusive)
         prev_end = end_frame
-        all_files = sorted([f for f in os.listdir(os.path.join(root_dir, "il_frames_padded", "merged_demos_combined", "masks_combined"))
+        all_files = sorted([f for f in os.listdir(os.path.join(parent, frames_dir_name, "merged_demos_combined", "masks_combined"))
                             if start_frame <= int(os.path.splitext(f)[0]) < end_frame])
         files = all_files[::5]
         gif_frames = []
         for f in files:
 
-            scene_mask_path = os.path.join(root_dir, colmap_path, "scene_masks", f)
+            scene_mask_path = os.path.join(parent, colmap_path, "scene_masks", f)
             scene_mask_rgb = cv2.imread(scene_mask_path)
-            combined_mask = scene_mask_rgb.copy()
-            original_rgb = os.path.join(root_dir, colmap_path, "frames", f)
-            #original_rgb_image = cv2.imread(original_rgb)
-            combined_mask = os.path.join(root_dir, "il_frames_padded", f"merged_demos_combined", "masks_combined", f)
-            combined_mask_rgb = os.path.join(root_dir, "il_frames_padded", f"merged_demos_combined", "masked_rgb_combined", f)
-
-            #wrote a collage
+            combined_mask = os.path.join(parent, frames_dir_name, "merged_demos_combined", "masks_combined", f)
+            combined_mask_rgb = os.path.join(parent, frames_dir_name, "merged_demos_combined", "masked_rgb_combined", f)
 
             collage = cv2.hconcat([scene_mask_rgb, cv2.imread(combined_mask), cv2.imread(combined_mask_rgb)])
             h, w = collage.shape[:2]
@@ -67,8 +62,8 @@ def validate_directories(root_dir, num_objects, global_start_end_json, out_dir, 
         for obj_id in range(num_objects):
 
             out_dir_obj = os.path.join(out_dir_demo, f"merged_demos_{obj_id}")
-            num_mask_images = len(os.listdir(os.path.join(root_dir, "il_frames_padded", f"merged_demos_{obj_id}/masks_{obj_id}")))
-            num_rgb_images = len(os.listdir(os.path.join(root_dir, "il_frames_padded", f"merged_demos_{obj_id}/masked_rgb_{obj_id}")))
+            num_mask_images = len(os.listdir(os.path.join(parent, frames_dir_name, f"merged_demos_{obj_id}/masks_{obj_id}")))
+            num_rgb_images = len(os.listdir(os.path.join(parent, frames_dir_name, f"merged_demos_{obj_id}/masked_rgb_{obj_id}")))
             assert num_mask_images == num_rgb_images, f"Mismatch in number of mask and rgb images for object {obj_id} in demo {demo}. {num_mask_images} masks vs {num_rgb_images} rgb images."
             
             #assert len(os.listdir(os.path.join(root_dir, f"merged_demos_{obj_id}/masks_{obj_id}"))) == len(os.listdir(os.path.join(root_dir, f"merged_demos_combined/masks_combined"))), \

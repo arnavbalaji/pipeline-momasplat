@@ -83,11 +83,31 @@ def sample_uniform(files, n):
     return [_frame_num(files[i]) for i in idxs]
 
 
+def _load_skip_demos():
+    """Read repo-root skip_demos.json (populated by user post-segmentation
+    inspection). Returns a set of demo names to hide from the click app."""
+    skip_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "skip_demos.json")
+    if not os.path.exists(skip_path):
+        return set()
+    try:
+        with open(skip_path) as f:
+            return set(json.load(f).get("skip", []))
+    except Exception as e:
+        print(f"[skip_demos] failed to read {skip_path}: {e}")
+        return set()
+
+
 def discover_demos(data_dir):
+    skip = _load_skip_demos()
+    if skip:
+        print(f"[skip_demos] hiding from click app: {sorted(skip)}")
     out = []
     for entry in sorted(os.listdir(data_dir)):
         full = os.path.join(data_dir, entry)
         if not os.path.isdir(full) or not entry.startswith("demo_"):
+            continue
+        if entry in skip:
             continue
         files = list_rgb_frames(full)
         if not files:
@@ -890,6 +910,7 @@ function buildSavePayload() {
   // Format per object: [[x, y, label], ...] where label is 1 (positive) or 0 (negative).
   // Each object must have at least one positive point.
   const out = {};
+  const labelMap = {};
   for (const [demoId, demo] of Object.entries(state)) {
     if (!demo.objects || demo.objects.length === 0) continue;
     const entry = { start_frame: demo.selected_frame };
@@ -899,8 +920,17 @@ function buildSavePayload() {
       if (!pts.some(p => p.label === 1)) continue;   // need >=1 positive
       entry[obj.id] = pts.map(p => [p.x, p.y, p.label]);
       any = true;
+      // Capture the user's text label so the server can persist a sidecar
+      // {label: id} for the next launch (so the dropdown is pre-populated).
+      const id = parseInt(obj.id);
+      if (obj.label && !Number.isNaN(id) && labelMap[obj.label] === undefined) {
+        labelMap[obj.label] = id;
+      }
     }
     if (any) out[demoId] = entry;
+  }
+  if (Object.keys(labelMap).length > 0) {
+    out.__label_mapping__ = labelMap;
   }
   return out;
 }
@@ -1135,13 +1165,30 @@ def _write_output(data):
         json.dump(data, f, indent=4)
 
 
+def _write_label_mapping(mapping):
+    """Persist a {label: id} dict next to start_clicks.json so the next launch
+    of this app pre-populates the dropdown without needing --mapping_json."""
+    if not mapping:
+        return
+    path = os.path.join(os.path.dirname(os.path.abspath(OUTPUT_CLICKS_JSON)),
+                        "label_mapping.json")
+    with open(path, "w") as f:
+        json.dump(mapping, f, indent=2)
+
+
 @app.route("/api/save", methods=["POST"])
 def api_save():
     data = request.get_json()
     if data is None:
         return jsonify({"ok": False, "error": "No JSON body"}), 400
     try:
+        # The browser embeds a sidecar label-mapping under a sentinel key. Pop
+        # it out before writing start_clicks.json so the on-disk schema stays
+        # what downstream consumers expect.
+        label_mapping = data.pop("__label_mapping__", None) if isinstance(data, dict) else None
         _write_output(data)
+        if label_mapping:
+            _write_label_mapping(label_mapping)
         return jsonify({"ok": True, "path": OUTPUT_CLICKS_JSON})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -1210,7 +1257,7 @@ def main():
     parser.add_argument("--mapping_json", default=None,
                         help="Optional mapping JSON {class_name: id_str}")
     parser.add_argument("--port", type=int, default=7860)
-    parser.add_argument("--sam2_ckpt", default="/data/sateesh/sam2/checkpoints/sam2.1_hiera_large.pt")
+    parser.add_argument("--sam2_ckpt", default="/home/ec2-user/sam2-momasplat/checkpoints/sam2.1_hiera_large.pt")
     parser.add_argument("--sam2_cfg", default="configs/sam2.1/sam2.1_hiera_l.yaml")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
@@ -1218,9 +1265,19 @@ def main():
     DATA_DIR           = args.data_dir
     OUTPUT_CLICKS_JSON = args.output_clicks_json or os.path.join(DATA_DIR, "start_clicks.json")
 
+    # Mapping resolution order: --mapping_json arg > sidecar label_mapping.json
+    # next to start_clicks.json (auto-persisted on save) > empty.
+    sidecar_mapping = os.path.join(os.path.dirname(os.path.abspath(OUTPUT_CLICKS_JSON)), "label_mapping.json")
     if args.mapping_json and os.path.exists(args.mapping_json):
         MAPPING         = json.load(open(args.mapping_json))
         REVERSE_MAPPING = {str(v): k for k, v in MAPPING.items()}
+    elif os.path.exists(sidecar_mapping):
+        try:
+            MAPPING         = json.load(open(sidecar_mapping))
+            REVERSE_MAPPING = {str(v): k for k, v in MAPPING.items()}
+            print(f"Mapping     : {sidecar_mapping} (auto-loaded sidecar)")
+        except Exception as e:
+            print(f"[mapping] failed to read {sidecar_mapping}: {e}")
 
     print(f"Data dir    : {DATA_DIR}")
     print(f"Output JSON : {OUTPUT_CLICKS_JSON}")
@@ -1231,7 +1288,7 @@ def main():
     print(f"SAM2 ready.")
     print(f"Browser     : http://localhost:{args.port}")
 
-    app.run(host="0.0.0.0", port=args.port, debug=False, threaded=False)
+    app.run(host="0.0.0.0", port=args.port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":

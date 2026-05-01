@@ -1,18 +1,61 @@
 import json
+import threading
 import time
 import yaml
 import os
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pipeline_utils import load_config, run_command, log_skip, get_video_longside
+from processing_utils import wandb_logging
 
 PIPELINE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Defaults preserved for back-compat with configs that don't set these env keys.
 DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
 DEFAULT_GSAM_SCRIPT = "grounded_sam2_gd1.5_demo.py"
-DEFAULT_SAM2_REPO   = "/data/sateesh/sam2"
+DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
+
+SKIP_DEMOS_JSON = os.path.join(PIPELINE_DIR, "skip_demos.json")
+
+
+def _load_skip_set():
+    """Read skip_demos.json from the repo root (populated post-manual-clicks
+    when the user identifies bad demos). Returns a set of demo names to skip
+    in segmentation. Empty set when the file is missing.
+    """
+    if not os.path.exists(SKIP_DEMOS_JSON):
+        return set()
+    try:
+        with open(SKIP_DEMOS_JSON) as f:
+            return set(json.load(f).get("skip", []))
+    except Exception as e:
+        print(f"[skip_demos] failed to read {SKIP_DEMOS_JSON}: {e}")
+        return set()
+
+
+def _filter_clicks_by_skip(start_clicks_json, skip_set):
+    """Drop skipped demos from start_clicks.json so SAM2 (and later steps)
+    won't process them. Backs up the unfiltered original to *.unfiltered.json.
+    Returns (count_removed, removed_names).
+    """
+    if not skip_set or not os.path.exists(start_clicks_json):
+        return 0, []
+    with open(start_clicks_json) as f:
+        clicks = json.load(f)
+    removed = sorted(d for d in skip_set if d in clicks)
+    if not removed:
+        return 0, []
+    backup = start_clicks_json + ".unfiltered.json"
+    if not os.path.exists(backup):
+        with open(backup, "w") as f:
+            json.dump(clicks, f, indent=2)
+    for d in removed:
+        clicks.pop(d, None)
+    with open(start_clicks_json, "w") as f:
+        json.dump(clicks, f, indent=2)
+    return len(removed), removed
 
 
 def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
@@ -141,9 +184,71 @@ def main():
     with open(os.path.join(log_dir, "run_config.yaml"), "w") as f:
         yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
 
+    # Rejoin the wandb run created by the preprocessing driver (no-op if absent)
+    seg_run = wandb_logging.resume_run(input_dir)
+    if seg_run is not None:
+        seg_run.config.update({
+            "segmentation_click_source": click_source,
+            "segmentation_num_objects": num_objects,
+            "segmentation_class_name": class_name,
+        }, allow_val_change=True)
+
     # Timing summary state
     step_records = []
+    summary_lock = threading.Lock()
     summary_path = os.path.join(log_dir, "summary.txt")
+
+    # ---- Wandb logging helpers (segmentation stage) -------------------------
+    def _wandb_log_demo_videos(prefix, mask_subdir, max_frames=12, fps=4):
+        """For each demo under gsam_data_dir, sample frames from <demo>/<subdir>/
+        and log as a short MP4 to wandb at key f"{prefix}/{demo}".
+        """
+        if wandb_logging.get_run() is None:
+            return
+        if not os.path.isdir(gsam_data_dir):
+            return
+        for d in sorted(os.listdir(gsam_data_dir)):
+            demo_dir = os.path.join(gsam_data_dir, d)
+            if not (d.startswith('demo_') and os.path.isdir(demo_dir)):
+                continue
+            sub = os.path.join(demo_dir, mask_subdir)
+            if not os.path.isdir(sub):
+                continue
+            frames = sorted(
+                os.path.join(sub, f) for f in os.listdir(sub) if f.endswith('.png')
+            )
+            if frames:
+                wandb_logging.log_video_preview(
+                    f"{prefix}/{d}", frames, fps=fps, max_frames=max_frames
+                )
+
+    def _wandb_log_clicks_table(clicks_path):
+        if wandb_logging.get_run() is None or not os.path.exists(clicks_path):
+            return
+        with open(clicks_path) as f:
+            clicks = json.load(f)
+        rows = []
+        for demo in sorted(clicks.keys()):
+            entry = clicks[demo]
+            sf = entry.get('start_frame') if isinstance(entry, dict) else None
+            obj_keys = sorted(k for k in (entry.keys() if isinstance(entry, dict) else []) if k != 'start_frame')
+            for obj_id in obj_keys:
+                pts = entry[obj_id]
+                rows.append([demo, obj_id, sf, str(pts)])
+        wandb_logging.log_table("step_gsam_clicks_table", rows,
+                                columns=["demo", "obj_id", "start_frame", "points_or_bbox"])
+
+    def _wandb_log_sanity_gifs(sanity_root):
+        if wandb_logging.get_run() is None or not os.path.isdir(sanity_root):
+            return
+        wandb = wandb_logging._try_import_wandb()
+        if wandb is None:
+            return
+        for d in sorted(os.listdir(sanity_root)):
+            gif = os.path.join(sanity_root, d, "demo.gif")
+            if os.path.exists(gif):
+                wandb_logging.get_run().log({f"step_sanity/{d}": wandb.Video(gif, format="gif")})
+
 
     def run_step(step_name, cmd, log_file, **kwargs):
         """Wrapper around run_command that records timing and writes summary.txt."""
@@ -156,14 +261,15 @@ def main():
             raise
         finally:
             elapsed = time.time() - t0
-            step_records.append({
-                "step": step_name,
-                "cmd": cmd,
-                "log": log_file,
-                "duration": elapsed,
-                "status": status,
-            })
-            _write_summary(summary_path, step_records)
+            with summary_lock:
+                step_records.append({
+                    "step": step_name,
+                    "cmd": cmd,
+                    "log": log_file,
+                    "duration": elapsed,
+                    "status": status,
+                })
+                _write_summary(summary_path, step_records)
 
     # -------------------------------------------------------------------------
     # Task -1: Crop IL Frames (only when center_crop_colmap is set)
@@ -187,12 +293,18 @@ def main():
     # Task 0: GSAM Extraction
     #   Produces: {gsam_data_dir}/start_clicks.json
     # -------------------------------------------------------------------------
-    # Discover expected demo names from gsam_data_dir
+    # Discover expected demo names from gsam_data_dir, honoring skip_demos.json
+    # so the click-completeness gate doesn't try to re-launch manual_clicks_app
+    # for demos the user has already flagged as bad.
+    skip_set_for_expected = _load_skip_set()
     expected_demos = set()
     if os.path.isdir(gsam_data_dir):
         for d in os.listdir(gsam_data_dir):
-            if d.startswith('demo_') and os.path.isdir(os.path.join(gsam_data_dir, d)):
-                expected_demos.add(d)
+            if not d.startswith('demo_') or not os.path.isdir(os.path.join(gsam_data_dir, d)):
+                continue
+            if d in skip_set_for_expected:
+                continue
+            expected_demos.add(d)
 
     def _gsam_clicks_complete(clicks_path, expected):
         """Return True if start_clicks.json has entries for all expected demos."""
@@ -213,6 +325,7 @@ def main():
         )
     elif not overwrite_gsam and _gsam_clicks_complete(start_clicks_json, expected_demos):
         log_skip(gsam_log, f"clicks auto-skipped: {start_clicks_json} has all {len(expected_demos)} demos.")
+        _wandb_log_clicks_table(start_clicks_json)
     elif click_source == 'manual':
         print("\n" + "="*70)
         print(f"Launching manual_clicks_app on port {manual_clicks_port}.")
@@ -248,6 +361,7 @@ def main():
                 work_dir=GSAM_WORK_DIR,
                 cuda_visible=env_cfg['cuda_devices'],
             )
+            _wandb_log_clicks_table(start_clicks_json)
         else:
             gsam_cmd = (
                 f"python3 {GSAM_SCRIPT} "
@@ -264,6 +378,7 @@ def main():
                 work_dir=GSAM_WORK_DIR,
                 cuda_visible=env_cfg['cuda_devices'],
             )
+            _wandb_log_clicks_table(start_clicks_json)
 
     # -------------------------------------------------------------------------
     # Verification gate: pause after GSAM and wait for user confirmation.
@@ -291,6 +406,20 @@ def main():
             else:
                 print("Please enter 'yes' or 'no'.")
         print("Verification confirmed. Continuing with SAM2 segmentation...\n")
+
+    # -------------------------------------------------------------------------
+    # skip_demos.json filter: drop user-flagged bad demos from start_clicks.json
+    # so SAM2 (and downstream steps) won't process them. Populated by the user
+    # post-manual-clicks based on what they saw in the click app.
+    # -------------------------------------------------------------------------
+    skip_set = _load_skip_set()
+    if skip_set:
+        n_removed, removed = _filter_clicks_by_skip(start_clicks_json, skip_set)
+        if n_removed:
+            print(f"[skip_demos] Removed {n_removed} demo(s) from start_clicks.json: {removed}")
+            print(f"            Backup at {start_clicks_json}.unfiltered.json")
+        else:
+            print(f"[skip_demos] {SKIP_DEMOS_JSON} present but no entries matched start_clicks.json")
 
     # -------------------------------------------------------------------------
     # Task 1: SAM2 Video Segmentation (parallel across GPUs)
@@ -323,6 +452,8 @@ def main():
             work_dir=SAM2_WORK_DIR,
             cuda_visible=cuda_visible_str,
         )
+        # Log per-demo combined-mask preview MP4s (12 frames @ 4 fps)
+        _wandb_log_demo_videos("step_sam2_masks_combined", "masks_combined")
 
     # -------------------------------------------------------------------------
     # Task 2: Postprocessing (per-object 02a/02b/02c + combined 03a/03b/03c/03d)
@@ -332,8 +463,9 @@ def main():
         log_skip(os.path.join(log_dir, "02_postprocessing.log"),
                  "Postprocessing skipped via skip='postprocessing'.")
     else:
-        # --- Per-object: generate masked RGB, merge demos, pack RGBA ---
-        for i in range(num_objects):
+        merged_demos_combined = os.path.join(gsam_data_dir, "merged_demos_combined")
+
+        def per_object_wave(i):
             merged_demos_dir = os.path.join(gsam_data_dir, f"merged_demos_{i}")
 
             run_step(
@@ -348,6 +480,7 @@ def main():
                 work_dir=SAM2_WORK_DIR,
                 cuda_visible=env_cfg['cuda_devices'],
             )
+            _wandb_log_demo_videos(f"step_masked_rgb_{i}", f"masked_rgb_{i}")
 
             run_step(
                 f"merge_demos_{i}",
@@ -377,38 +510,47 @@ def main():
                 cuda_visible=env_cfg['cuda_devices'],
             )
 
-        # --- Combined: generate masked RGB and merge demos ---
-        merged_demos_combined = os.path.join(gsam_data_dir, "merged_demos_combined")
+        def combined_wave():
+            run_step(
+                "generate_masked_rgb_combined",
+                f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
+                f"--root_dir {gsam_data_dir} "
+                f"--mask-dir masks_combined "
+                f"--output-dir masked_rgb_combined "
+                f"{'--overwrite ' if overwrite_sam2 else ''}"
+                f"--workers 16",
+                log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
+                env_name=env_cfg['sam2_env'],
+                work_dir=SAM2_WORK_DIR,
+                cuda_visible=env_cfg['cuda_devices'],
+            )
+            _wandb_log_demo_videos("step_masked_rgb_combined", "masked_rgb_combined")
 
-        run_step(
-            "generate_masked_rgb_combined",
-            f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
-            f"--root_dir {gsam_data_dir} "
-            f"--mask-dir masks_combined "
-            f"--output-dir masked_rgb_combined "
-            f"{'--overwrite ' if overwrite_sam2 else ''}"
-            f"--workers 16",
-            log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
-            env_name=env_cfg['sam2_env'],
-            work_dir=SAM2_WORK_DIR,
-            cuda_visible=env_cfg['cuda_devices'],
-        )
+            run_step(
+                "merge_demos_combined",
+                f"python3 merge_demos_parallel.py "
+                f"--root_dir {gsam_data_dir} "
+                f"--output_dir {merged_demos_combined} "
+                f"--start_end_frame_json {global_frames_json} "
+                f"--masks_dir masks_combined "
+                f"--masked_rgb_dir masked_rgb_combined "
+                f"{'--overwrite ' if overwrite_sam2 else ''}"
+                f"--workers 16",
+                log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
+                env_name=env_cfg['sam2_env'],
+                work_dir=SAM2_WORK_DIR,
+                cuda_visible=env_cfg['cuda_devices'],
+            )
 
-        run_step(
-            "merge_demos_combined",
-            f"python3 merge_demos_parallel.py "
-            f"--root_dir {gsam_data_dir} "
-            f"--output_dir {merged_demos_combined} "
-            f"--start_end_frame_json {global_frames_json} "
-            f"--masks_dir masks_combined "
-            f"--masked_rgb_dir masked_rgb_combined "
-            f"{'--overwrite ' if overwrite_sam2 else ''}"
-            f"--workers 16",
-            log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
-            env_name=env_cfg['sam2_env'],
-            work_dir=SAM2_WORK_DIR,
-            cuda_visible=env_cfg['cuda_devices'],
-        )
+        # Per-object waves and the combined wave touch disjoint directories, so
+        # run them concurrently. Cap parallelism so we don't blow up CPU when each
+        # underlying script already uses --workers 16.
+        post_parallel = cfg['params'].get('postprocess_parallel', min(num_objects + 1, 4))
+        with ThreadPoolExecutor(max_workers=post_parallel) as ex:
+            futures = [ex.submit(per_object_wave, i) for i in range(num_objects)]
+            futures.append(ex.submit(combined_wave))
+            for fut in futures:
+                fut.result()
 
         # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
         invert_masks_log = os.path.join(log_dir, "03c_invert_masks.log")
@@ -442,7 +584,18 @@ def main():
             work_dir=SAM2_WORK_DIR,
             cuda_visible=env_cfg['cuda_devices'],
         )
+        _wandb_log_sanity_gifs(os.path.join(input_dir, "sam2_sanity_check"))
+
+    # Log total segmentation wall time (sum of all sub-steps); per-step
+    # timings used to clutter the panel and made the high-level "how long
+    # did segmentation take" answer hard to spot.
+    if wandb_logging.get_run() is not None and step_records:
+        total = sum(r['duration'] for r in step_records)
+        wandb_logging.log_step_timing("segmentation_total", total)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        wandb_logging.finish()
