@@ -51,23 +51,41 @@ if [[ "$INPUT_DIR" == /mnt/efs/* || "$OUTPUT_ROOT" == /mnt/efs/* ]]; then
         fi
     fi
 
-    # Sync back on exit (success or failure) when output was staged, so partial
-    # results are preserved for resume / inspection. Set PIPELINE_DEFER_RSYNC=1
-    # to skip — useful when chaining preprocess+segment and you want a single
-    # rsync after both stages finish (run `rsync -a "$OUTPUT_ROOT/" "$ORIG_OUTPUT_ROOT/"` manually).
+    # Default behavior: DEFER the rsync. The output stays on local NVMe so
+    # downstream stages (segmentation, gsplat) can keep reading from there
+    # without paying EFS latency twice. To opt back into auto-rsync at script
+    # exit, set PIPELINE_DEFER_RSYNC=0. To trigger a manual sync at any point:
+    #   bash data/sync_to_efs.sh <output_root>
     trap '
-        if [ "$SYNC_OUTPUT_BACK" = "1" ] && [ "${PIPELINE_DEFER_RSYNC:-0}" != "1" ]; then
+        if [ "$SYNC_OUTPUT_BACK" = "1" ] && [ "${PIPELINE_DEFER_RSYNC:-1}" = "0" ]; then
             echo "[stage] Syncing $OUTPUT_ROOT/ -> $ORIG_OUTPUT_ROOT/"
             mkdir -p "$ORIG_OUTPUT_ROOT"
             rsync -a "$OUTPUT_ROOT/" "$ORIG_OUTPUT_ROOT/"
         elif [ "$SYNC_OUTPUT_BACK" = "1" ]; then
-            echo "[stage] PIPELINE_DEFER_RSYNC=1 set; skipping rsync. Local stage at $OUTPUT_ROOT/"
+            echo "[stage] auto-rsync deferred (default). Local stage at $OUTPUT_ROOT/"
+            echo "        run `bash data/sync_to_efs.sh $OUTPUT_ROOT` to push to $ORIG_OUTPUT_ROOT/"
         fi
     ' EXIT
 fi
 
 # Surface original (pre-staging) paths so wandb_init.py can record them
 export ORIG_INPUT_DIR ORIG_OUTPUT_ROOT
+
+# Copy dataset-level sidecar JSONs (metadata.json, data_params.json, skip_demos.json)
+# from the source dataset dir into the *_processed output dir, so downstream
+# stages can read them without reaching back to the input. Source is always
+# ORIG_INPUT_DIR (the canonical location, even when input is staged locally).
+for SIDECAR in metadata.json data_params.json skip_demos.json; do
+    if [ -f "$ORIG_INPUT_DIR/$SIDECAR" ]; then
+        cp -f "$ORIG_INPUT_DIR/$SIDECAR" "$OUTPUT_ROOT/$SIDECAR"
+        # Also mirror to the EFS destination so it lands there even when output is staged locally
+        if [ "$ORIG_OUTPUT_ROOT" != "$OUTPUT_ROOT" ]; then
+            mkdir -p "$ORIG_OUTPUT_ROOT"
+            cp -f "$ORIG_INPUT_DIR/$SIDECAR" "$ORIG_OUTPUT_ROOT/$SIDECAR"
+        fi
+        echo "[sidecar] copied $SIDECAR -> $OUTPUT_ROOT/"
+    fi
+done
 
 # Output subdirs/files
 VIDEOS_DIR="$OUTPUT_ROOT/videos"

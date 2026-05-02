@@ -86,6 +86,22 @@ def is_frame_in_intervals(name, intervals):
     return any(start <= idx <= end for start, end in intervals)
 
 
+def _load_metadata_normalized(path):
+    """Load metadata.json in either format and return {"nav": [...], "man": [...]}.
+
+    Rich format (organize_input_data): {"sources": [...], "demos": {"demo_X": {"task_type": "nav"|"man", ...}}}
+    Flat format (merge_preprocessed_folders): {"nav": [...], "man": [...]}
+    """
+    md = json.load(open(path))
+    if isinstance(md.get("demos"), dict):
+        nav, man = [], []
+        for demo, entry in md["demos"].items():
+            tt = entry.get("task_type") if isinstance(entry, dict) else None
+            (nav if tt == "nav" else man).append(demo)
+        return {"nav": nav, "man": man}
+    return md
+
+
 def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, man_demos=None):
     """Return (nav_intervals, man_intervals) as lists of (start, end) tuples.
 
@@ -93,7 +109,7 @@ def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, 
     man_intervals: manipulation phase (man_start, man_end) for every man demo in metadata.
                    If man_demos is provided, only those demos are included.
     """
-    metadata = json.load(open(metadata_json_path))
+    metadata = _load_metadata_normalized(metadata_json_path)
     start_end = json.load(open(start_end_json_path))
 
     demo_keys = sorted(start_end.keys(), key=lambda k: int(k.split("_")[1]))
@@ -272,29 +288,55 @@ def _prefetch_mask_meta(candidates, mask_dir, center_crop, workers):
     return meta
 
 
+def _read_rgb_for_cache(name, masks_rgb_dir, center_crop):
+    """Worker: read masked_rgb at full res for the pix_err tie-break cache."""
+    rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
+    if rgb_path is None:
+        return (name, None)
+    rgb = cv2.imread(rgb_path)
+    if rgb is None:
+        return (name, None)
+    if center_crop:
+        rgb = apply_center_crop(rgb)
+    return (name, rgb)
+
+
+def _prefetch_rgbs(candidates, masks_rgb_dir, center_crop, workers):
+    """Parallel RGB read for the iou>=0.9 tie-break path.
+
+    Returns dict name -> BGR uint8 array (or None on read failure).
+    Memory: ~6 MB per full-res 1920x1080 RGB; budget accordingly. For this
+    pipeline (~6500 frames) it's ~38 GB — fits in our host's 745 GB RAM.
+    """
+    rgbs = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(_read_rgb_for_cache, n, masks_rgb_dir, center_crop) for n in candidates]
+        with tqdm.tqdm(total=len(candidates), desc="prefetch_rgbs", unit="img") as bar:
+            for fut in futures:
+                name, rgb = fut.result()
+                rgbs[name] = rgb
+                bar.update(1)
+    return rgbs
+
+
 def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop, workers=16):
     """Apply IoU/bbox/pixel stationary-frame filtering to candidates.
 
     Mask metadata (bbox + pixel count) is prefetched in parallel at half-res
-    via cv2.IMREAD_REDUCED_GRAYSCALE_2. RGB images are loaded lazily — only
-    when a frame is being kept or when an IoU>=0.9 pixel-error tie-break needs
-    to compare against the previous kept RGB. The decision pass remains
-    sequential (IoU depends on the previously kept frame).
+    via cv2.IMREAD_REDUCED_GRAYSCALE_2. RGB images are also prefetched in parallel
+    (full-res cache) so the iou>=0.9 pix_err tie-break is an in-memory lookup
+    instead of a per-frame disk read. The decision pass remains sequential
+    (IoU depends on the previously kept frame).
 
     Returns (names, bboxes) of kept frames.
     """
     meta = _prefetch_mask_meta(candidates, mask_dir, center_crop, workers)
+    # Prefetch RGBs too: tie-break paths fire often on stationary scenes, and
+    # a sequential per-frame imread of 1920x1080 PNG dominates wall time.
+    rgb_cache = _prefetch_rgbs(candidates, masks_rgb_dir, center_crop, workers)
 
     def _load_rgb(name):
-        rgb_path = _resolve_rgb_path(masks_rgb_dir, name)
-        if rgb_path is None:
-            return None
-        rgb = cv2.imread(rgb_path)
-        if rgb is None:
-            return None
-        if center_crop:
-            rgb = apply_center_crop(rgb)
-        return rgb
+        return rgb_cache.get(name)
 
     names, bboxes = [], []
     prev_bbox = None
@@ -442,7 +484,14 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                 nav_cands, mask_dir, scene_colmap_model, nav_demos, nav_intervals,
                 center_crop=center_crop, skip_median_filter=skip_median_filter)
         else:
-            nav_names, nav_bboxes = _collect_nav_frames(nav_cands, mask_dir, masks_rgb_dir, center_crop)
+            # No scene_colmap available: apply the same IoU/stationary/bbox filter that man frames
+            # get, instead of keeping every nav frame. Avoids dumping hundreds of redundant nav
+            # frames into VGGT when nav-quality validation against scene_colmap isn't possible.
+            print(f"[filter_frames] scene_colmap missing — applying man-style IoU filter to "
+                  f"{len(nav_cands)} nav candidate(s).")
+            nav_names, nav_bboxes = _filter_man_frames(nav_cands, mask_dir, masks_rgb_dir,
+                                                       size_threshold, maximum_gap, center_crop,
+                                                       workers=workers)
         man_names, man_bboxes = _filter_man_frames(man_cands, mask_dir, masks_rgb_dir,
                                                     size_threshold, maximum_gap, center_crop,
                                                     workers=workers)
@@ -512,8 +561,11 @@ def parse_args():
                              "nav frames are selected by scene registration + mask-size threshold.")
     parser.add_argument("--skip-median-filter", action="store_true", default=False,
                         help="Skip median bbox size filtering for nav frames.")
-    parser.add_argument("--workers", type=int, default=16,
-                        help="Thread-pool workers for parallel mask prefetch. Default: 16")
+    parser.add_argument("--always-keep", nargs="+", default=None,
+                        help="Frame filenames (e.g. '001171.png') that must survive every filter step. "
+                             "Used to preserve reference frames through IoU/median/interval filtering.")
+    parser.add_argument("--workers", type=int, default=48,
+                        help="Thread-pool workers for parallel mask prefetch. Default: 48 (host has 96 cores; leave headroom for parallel runs).")
     return parser.parse_args()
 
 
@@ -568,6 +620,22 @@ def main():
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 
+    if args.always_keep:
+        all_present = set(os.listdir(mask_dir))
+        kept_set = set(filtered_masks)
+        added = []
+        for name in args.always_keep:
+            if name not in all_present:
+                print(f"[filter_frames] WARN: --always-keep frame {name} not in mask_dir; cannot add.")
+                continue
+            if name in kept_set:
+                continue
+            filtered_masks.append(name)
+            filtered_bboxes.append(None)  # bbox unknown; downstream code tolerates None
+            added.append(name)
+        if added:
+            print(f"[filter_frames] --always-keep added {len(added)} frame(s) back: {added}")
+
     if args.drop_last_k > 0:
         batch_out = f"{out_dir}_no_last_{args.drop_last_k}"
     else:
@@ -579,6 +647,8 @@ def main():
         os.makedirs(f"{batch_out}/bboxes", exist_ok=True)
 
     print(f"[filter_frames] Copying {len(filtered_masks)} images to {batch_out}/images ...")
+    n_copied = 0
+    n_missing = 0
     for i, img_name in enumerate(filtered_masks):
         if i % 200 == 0:
             print(f"[filter_frames]   Copying {i}/{len(filtered_masks)}...")
@@ -589,7 +659,19 @@ def main():
             index = str(int(index[:-4])).zfill(4) + ".png"
             src_path = os.path.join(masks_rgb_dir, index)
 
-        shutil.copy(src_path, os.path.join(f"{batch_out}/images", img_name))
+        # Tolerate missing source (e.g. when frames are deleted between iteration and copy):
+        # log & skip rather than crashing the whole copy step.
+        if not os.path.exists(src_path):
+            n_missing += 1
+            print(f"[filter_frames] WARN: src missing for {img_name} (tried {index}); skipping copy.")
+            continue
+        try:
+            shutil.copy(src_path, os.path.join(f"{batch_out}/images", img_name))
+            n_copied += 1
+        except FileNotFoundError as e:
+            n_missing += 1
+            print(f"[filter_frames] WARN: copy failed for {img_name}: {e}")
+            continue
 
         rgb = cv2.imread(src_path)
         if rgb is not None:
@@ -599,10 +681,13 @@ def main():
         if args.save_bboxes:
             mask_img = cv2.imread(os.path.join(mask_dir, img_name))
             x, y, w, h = filtered_bboxes[i]
+            if x is None or y is None:
+                continue  # always-keep entries have no bbox
             boxed = mask_img.copy()
             cv2.rectangle(boxed, (x, y), (x + w, y + h), (0, 255, 0), 2)
             cv2.imwrite(os.path.join(f"{batch_out}/bboxes", img_name), boxed)
 
+    print(f"[filter_frames] Copy summary: copied={n_copied}, missing/skipped={n_missing}")
     print(f"[filter_frames] Done. Output written to {batch_out}")
 
 

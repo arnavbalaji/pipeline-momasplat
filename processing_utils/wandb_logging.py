@@ -59,11 +59,18 @@ def _write_env_file(output_root: str | Path, run_id: str, project: str) -> Path:
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / WANDB_ENV_FILENAME
-    path.write_text(
-        f"WANDB_RUN_ID={run_id}\n"
-        f"WANDB_PROJECT={project}\n"
-        f"WANDB_RESUME=allow\n"
-    )
+    lines = [
+        f"WANDB_RUN_ID={run_id}",
+        f"WANDB_PROJECT={project}",
+        f"WANDB_RESUME=allow",
+    ]
+    # Persist EFS staging paths so any process that reads .wandb_env knows
+    # where to rsync its outputs back to (downstream of preprocessing).
+    for k in ("ORIG_INPUT_DIR", "ORIG_OUTPUT_ROOT"):
+        v = os.environ.get(k)
+        if v:
+            lines.append(f"{k}={v}")
+    path.write_text("\n".join(lines) + "\n")
     return path
 
 

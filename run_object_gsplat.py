@@ -4,6 +4,7 @@ import os
 import shutil
 import argparse
 import sys
+import time
 import torch
 import wandb
 
@@ -46,7 +47,13 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
 
-    CONDA = "/data/sateesh/miniconda3/bin/conda"
+    # Locate conda. Common host layouts checked in order; first existing wins.
+    CONDA = next((c for c in [
+        "/home/ec2-user/miniconda3/bin/conda",
+        "/data/sateesh/miniconda3/bin/conda",
+        os.path.expanduser("~/miniconda3/bin/conda"),
+        os.path.expanduser("~/anaconda3/bin/conda"),
+    ] if os.path.exists(c)), "conda")
     env_prefix = (" ".join(f"{k}={v}" for k, v in extra_env.items()) + " ") if extra_env else ""
     if cuda_visible == "-1":
         full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 {CONDA} run --no-capture-output -n {env_name} {cmd}"
@@ -141,19 +148,27 @@ def main():
     log_dir = os.path.join(obj_model_root_base, "pipeline_logs")
     os.makedirs(log_dir, exist_ok=True)
 
-    # --- Task: Filter ---bh
-    #import pdb; pdb.set_trace()
     filter_cmd = (
         f"python3 object_registration_utils/filter_frames.py "
         f"--input-dir {obj_images_dir} "
         f"--output-dir {obj_model_root_base} --object-index {m['object_index']} "
         f"--iou-threshold {m['iou_threshold']} "
-        f"--scene_colmap_model {scene_colmap_dir} "
     )
+    # Pass scene_colmap_model only when the path exists. Without it, filter falls back to
+    # `_collect_nav_frames` (no scene-pose validation) — fine when sim3 will run later or be skipped.
+    if os.path.exists(scene_colmap_dir):
+        filter_cmd += f"--scene_colmap_model {scene_colmap_dir} "
+    else:
+        print(f"[run_object_gsplat] scene_colmap not found at {scene_colmap_dir} — "
+              f"filter will skip scene-pose validation of nav frames.")
     if m.get('center_crop', False):
         filter_cmd += " --center-crop"
     if m.get('skip_median_filter', False):
         filter_cmd += " --skip-median-filter"
+    if m.get('reference_frame_idx'):
+        filter_cmd += f" --always-keep {m['reference_frame_idx']}"
+    if m.get('maximum_gap') is not None:
+        filter_cmd += f" --maximum-gap {m['maximum_gap']}"
     if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
         nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
         filter_cmd += f" --nav_demos {nav_demos_str}"
@@ -270,7 +285,12 @@ def main():
             if 'metadata_json' in p:
                 import json as _json, tempfile
                 _raw = _json.load(open(f"{root}/{p['metadata_json']}"))
-                _demo_names = [n for names in _raw.values() for n in names] if isinstance(_raw, dict) else list(_raw)
+                if isinstance(_raw.get("demos"), dict):
+                    _demo_names = list(_raw["demos"].keys())          # rich format
+                elif isinstance(_raw, dict):
+                    _demo_names = [n for names in _raw.values() for n in names]  # flat {"nav": [...], "man": [...]}
+                else:
+                    _demo_names = list(_raw)
                 if 'nav_demo' in m:
                     _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
                     _demo_names = list(dict.fromkeys(_demo_names + _nav))  # union, preserving order

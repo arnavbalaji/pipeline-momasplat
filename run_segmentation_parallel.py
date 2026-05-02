@@ -1,4 +1,6 @@
+import atexit
 import json
+import subprocess
 import threading
 import time
 import yaml
@@ -20,6 +22,57 @@ DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
 SKIP_DEMOS_JSON = os.path.join(PIPELINE_DIR, "skip_demos.json")
 
 
+def _read_stage_env(input_dir):
+    """Hydrate ORIG_INPUT_DIR / ORIG_OUTPUT_ROOT from <input_dir>/.wandb_env if
+    those env vars aren't already set. The preprocessing shell driver writes
+    them there so segmentation knows where to rsync outputs back to.
+    """
+    if os.environ.get("ORIG_OUTPUT_ROOT"):
+        return
+    env_path = os.path.join(input_dir, ".wandb_env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        for line in open(env_path):
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+    except Exception as e:
+        print(f"[stage] failed to read {env_path}: {e}")
+
+
+def _register_efs_rsync_on_exit(input_dir):
+    """Mirror local stage to ORIG_OUTPUT_ROOT (EFS) on exit, mirroring the
+    EXIT-trap pattern in generate_initial_video_parallel.sh.
+
+    Default behavior is DEFERRED — segmentation outputs stay on local NVMe so
+    downstream stages keep reading from there. Set PIPELINE_DEFER_RSYNC=0 to
+    opt back into auto-rsync at script exit. To trigger a manual sync at any
+    point: `bash data/sync_to_efs.sh <input_dir>`.
+    """
+    orig = os.environ.get("ORIG_OUTPUT_ROOT")
+    if not orig:
+        return
+    src = os.path.abspath(input_dir).rstrip("/") + "/"
+    dst = orig.rstrip("/") + "/"
+    if os.path.realpath(src.rstrip("/")) == os.path.realpath(dst.rstrip("/")):
+        return  # input dir IS the orig — nothing to sync
+
+    def _do_sync():
+        if os.environ.get("PIPELINE_DEFER_RSYNC", "1") != "0":
+            print(f"[stage] auto-rsync deferred (default). Local stage at {src}")
+            print(f"        run `bash data/sync_to_efs.sh {input_dir}` to push to {dst}")
+            return
+        print(f"[stage] Syncing {src} -> {dst}")
+        try:
+            subprocess.run(["rsync", "-a", src, dst], check=False)
+        except Exception as e:
+            print(f"[stage] rsync failed: {e}")
+
+    atexit.register(_do_sync)
+
+
 def _load_skip_set():
     """Read skip_demos.json from the repo root (populated post-manual-clicks
     when the user identifies bad demos). Returns a set of demo names to skip
@@ -33,6 +86,36 @@ def _load_skip_set():
     except Exception as e:
         print(f"[skip_demos] failed to read {SKIP_DEMOS_JSON}: {e}")
         return set()
+
+
+def _hide_skipped_demo_dirs(gsam_data_dir, skip_set):
+    """Move `<gsam_data_dir>/<demo>` for each demo in skip_set into
+    `<gsam_data_dir>/_skipped/<demo>` before merge_demos / postprocess runs,
+    so the SAM2-side scripts (which iterate `demo_*` blindly) don't pick up
+    demos the user has flagged as bad. Returns the list of (src, dst) pairs
+    we moved so a later restore can undo it.
+
+    SAM2 propagation outputs (masks_*, masked_rgb_*) for these demos still
+    sit on disk — they just don't get aggregated into merged_demos_*.
+    """
+    if not skip_set:
+        return []
+    skipped_root = os.path.join(gsam_data_dir, "_skipped")
+    moves = []
+    for demo in sorted(skip_set):
+        src = os.path.join(gsam_data_dir, demo)
+        if os.path.isdir(src):
+            os.makedirs(skipped_root, exist_ok=True)
+            dst = os.path.join(skipped_root, demo)
+            os.rename(src, dst)
+            moves.append((src, dst))
+    return moves
+
+
+def _restore_hidden_dirs(moves):
+    for src, dst in moves:
+        if os.path.isdir(dst) and not os.path.exists(src):
+            os.rename(dst, src)
 
 
 def _filter_clicks_by_skip(start_clicks_json, skip_set):
@@ -138,6 +221,12 @@ def main():
     SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
 
     input_dir          = os.path.abspath(data_cfg['input_dir'])
+
+    # Pick up EFS staging info written by the preprocessing shell + register an
+    # exit-time rsync so segmentation outputs flow back to /mnt/efs without a
+    # separate manual step.
+    _read_stage_env(input_dir)
+    _register_efs_rsync_on_exit(input_dir)
     class_name         = data_cfg['class_name']
     num_objects        = data_cfg.get('num_objects', 1)
     colmap_dir_name    = data_cfg.get('colmap_dir_name', 'scene_colmap')
@@ -420,6 +509,13 @@ def main():
             print(f"            Backup at {start_clicks_json}.unfiltered.json")
         else:
             print(f"[skip_demos] {SKIP_DEMOS_JSON} present but no entries matched start_clicks.json")
+        # Hide demo dirs from merge_demos / postprocess scripts that iterate
+        # `demo_*` blindly (they don't read skip_demos.json themselves).
+        # Restored on script exit.
+        hidden_moves = _hide_skipped_demo_dirs(gsam_data_dir, skip_set)
+        if hidden_moves:
+            print(f"[skip_demos] Moved {len(hidden_moves)} demo dir(s) to {gsam_data_dir}/_skipped/ for postprocess")
+            atexit.register(_restore_hidden_dirs, hidden_moves)
 
     # -------------------------------------------------------------------------
     # Task 1: SAM2 Video Segmentation (parallel across GPUs)

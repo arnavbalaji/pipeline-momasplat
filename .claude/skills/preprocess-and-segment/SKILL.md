@@ -18,16 +18,49 @@ Run the full data preparation pipeline: generate videos, extract IL frames, crea
 
 ## EFS staging
 
-When `<input_dir>` or `<output_dir>` is under `/mnt/efs/...`, the shell driver auto-stages to `${PIPELINE_LOCAL_SCRATCH:-/home/ec2-user/pipeline_scratch}/<input_basename>/` (local NVMe) and rsyncs the output back to the original EFS path on exit (success or failure, so partial results are preserved). Behavior:
+When `<input_dir>` or `<output_dir>` is under `/mnt/efs/...`, the shell driver auto-stages to `${PIPELINE_LOCAL_SCRATCH:-/home/ec2-user/pipeline_scratch}/<input_basename>/` (local NVMe). Behavior:
 
 - Input on EFS → one-way `rsync -a` to local; pipeline reads local copy.
-- Output on EFS → pipeline writes locally; on EXIT, `rsync -a local→EFS` (no `--delete`, EFS files are never removed).
+- Output on EFS → pipeline writes locally; **rsync back to EFS is deferred by default** (see below).
 - Output already exists on EFS → pre-seeded into local before processing so per-step skip logic works on re-runs.
 - Neither on EFS → no staging.
+
+The shell driver exports `ORIG_INPUT_DIR` / `ORIG_OUTPUT_ROOT` and persists them in `<output_root>/.wandb_env`. The segmentation script (`run_segmentation_parallel.py`) reads those vars on startup so it knows where the EFS counterpart lives.
+
+### Rsync policy (defer-by-default)
+
+The auto-rsync at script exit is **deferred by default**, because:
+- Output sync of a 100-demo run can take 60-90 min; you'd pay it twice if both preprocessing and segmentation auto-rsynced.
+- Downstream stages (segmentation, gsplat) read straight from `pipeline_scratch/`, so the EFS copy isn't needed for chaining.
+
+Two ways to push to EFS:
+
+```bash
+# Option A: explicit one-shot sync (recommended)
+bash data/sync_to_efs.sh /home/ec2-user/pipeline_scratch/<dataset>/output
+
+# Option B: opt back into per-script auto-rsync (legacy behavior)
+PIPELINE_DEFER_RSYNC=0 bash data/generate_initial_video_parallel.sh ...
+PIPELINE_DEFER_RSYNC=0 python run_segmentation_parallel.py ...
+```
+
+`sync_to_efs.sh` reads `ORIG_OUTPUT_ROOT` from `<dir>/.wandb_env` so you don't pass the destination explicitly.
 
 Wandb run config records both `input_dir`/`output_dir` (the actual paths used) and `original_input_dir`/`original_output_dir` (the EFS paths) when staging happens.
 
 **Cleanup:** the staging dir is left in place after a run so you can re-invoke without re-copying. Delete `${PIPELINE_LOCAL_SCRATCH}/<dataset>/` manually when you're done with the dataset.
+
+### Dataset sidecars
+
+The shell driver auto-copies these JSON files from the source dataset dir (`<input_dir>`) into the `*_processed` output dir, so downstream stages don't need to reach back to the input:
+
+| File | Purpose |
+|---|---|
+| `metadata.json` | per-demo viewpoint, source_demo, task_type (man/nav) |
+| `data_params.json` | per-dataset params (e.g. `reference_index`) |
+| `skip_demos.json` | demos to exclude from segmentation (also lives at repo root for project-wide override) |
+
+The copy fires after staging is set up, so both local stage and EFS destination get the sidecar.
 
 ## Wandb auth
 
@@ -173,7 +206,7 @@ cat <output_dir>/start_end_frames.json | python -m json.tool | head
 
 Skip ahead to step 6 with no manual step — the segmentation pipeline will run GSAM internally and emit `start_clicks.json`.
 
-If you want to **review or correct** GSAM bboxes before SAM2 runs, launch the editor *between* GSAM and SAM2 (use `skip: sam2` for the first run, run [bbox_editor_app.py](../../../data/sateesh/3D-moma/pipeline_scripts/bbox_editor_app.py), then re-run with `skip: gsam`):
+If you want to **review or correct** GSAM bboxes before SAM2 runs, launch the editor *between* GSAM and SAM2 (use `skip: sam2` for the first run, run [bbox_editor_app.py](../../../bbox_editor_app.py), then re-run with `skip: gsam`):
 
 ```bash
 conda run -n gsam2 python pipeline_scripts/bbox_editor_app.py \
@@ -183,7 +216,7 @@ conda run -n gsam2 python pipeline_scripts/bbox_editor_app.py \
 
 ### 5b. (Manual path) Interactive clicks via SAM2 preview
 
-Launch [manual_clicks_app.py](../../../data/sateesh/3D-moma/pipeline_scripts/manual_clicks_app.py) — embeds the SAM2 image predictor so each click immediately shows a preview mask:
+Launch [manual_clicks_app.py](../../../manual_clicks_app.py) — embeds the SAM2 image predictor so each click immediately shows a preview mask:
 
 ```bash
 GPU=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader \
@@ -291,6 +324,26 @@ ls <output_dir>/sam2_sanity_check/    # demo_*/demo.gif collages
 - **GSAM path**: auto-skip if `start_clicks.json` exists; force redo with `overwrite_gsam: true` or by deleting the file.
 - **Manual path**: `manual_clicks_app.py` reloads existing `start_clicks.json` on startup so re-launching is safe; supports legacy 2-/3-point and bbox formats.
 - **SAM2**: parallel driver checks per-demo mask completeness (`sam2_outputs_exist`); set `overwrite_sam2: true` to force redo.
+
+## skip_demos.json (post-segmentation triage)
+
+`skip_demos.json` at the **repo root** lists demos to exclude from segmentation. Typical workflow:
+
+1. Run preprocessing (inclusive — all demos).
+2. Run segmentation; inspect `sam2_sanity_check/demo_*/demo.gif` and `step_sanity/{demo}` in wandb.
+3. Add bad demos to `skip_demos.json`.
+4. Re-run segmentation (with `overwrite_sam2: true` if you want to regenerate the merged outputs).
+
+What honors the skip list:
+- `manual_clicks_app.py` — hides skipped demos from the click UI.
+- `run_segmentation_parallel.py`:
+  - `expected_demos` (the click-completeness gate) excludes them.
+  - `start_clicks.json` is filtered before SAM2 runs; original is backed up to `*.unfiltered.json`.
+  - Skipped demo dirs are **moved aside** to `<gsam_data_dir>/_skipped/<demo>/` before merge_demos / postprocess so the SAM2-side scripts (which iterate `demo_*` blindly) don't see them. Restored on script exit.
+
+What does **not** honor it (yet):
+- Preprocessing — by design; all demos get preprocessed.
+- The SAM2 propagation step itself if you re-run after adding to skip_demos.json **without** `overwrite_sam2: true` — its `sam2_outputs_exist` check sees prior outputs and skips, so the masks for skipped demos sit on disk but aren't aggregated downstream.
 
 ## Output Structure
 
