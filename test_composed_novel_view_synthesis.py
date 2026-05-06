@@ -13,7 +13,7 @@ The offset translates the camera laterally (left/right + up/down).
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
-      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
+      /data/sateesh/miniconda3/bin/conda run -n gsplat_wg \\
       python test_composed_novel_view_synthesis.py \\
         --config configs/config_composed_nvs_example.yaml
 
