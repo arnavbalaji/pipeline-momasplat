@@ -103,7 +103,7 @@ def get_camera_centers(reconstruction: pycolmap.Reconstruction):
     centers = np.stack(centers, axis=0)
     return centers, names
 
-def get_camera_centers_and_rotations(reconstruction: pycolmap.Reconstruction, max_index: int = 140, min_index = 100):
+def get_camera_centers_and_rotations(reconstruction: pycolmap.Reconstruction, max_index: int = 999999, min_index: int = 0):
     """
     Return:
       - centers: (M, 3) camera centers in world frame
@@ -274,6 +274,9 @@ def make_figure(
     extra_cam_centers=None,
     extra_cam_rots_cw=None,
     extra_cam_names=None,
+    n_poses=None,
+    scene_label="Scene",
+    cone_color="rgba(255, 200, 50, 0.95)",
 ):
     """
     Build a Plotly figure with:
@@ -306,7 +309,7 @@ def make_figure(
             y=points_xyz[:, 1],
             z=points_xyz[:, 2],
             mode="markers",
-            name="Scene Points (COLMAP)",
+            name=f"{scene_label} Points (COLMAP)",
             marker=dict(
                 size=1.5,
                 opacity=0.8,
@@ -429,12 +432,35 @@ def make_figure(
                 cam_names_scene = [
                     name for name in cam_names_scene if name in extra_cam_names
                 ]
+                # Optional: subsample to n_poses evenly-spaced cams (and matching extras).
+                if n_poses is not None and n_poses > 0 and len(cam_names_scene) > n_poses:
+                    pick_idx = np.linspace(0, len(cam_names_scene) - 1, n_poses).round().astype(int)
+                    cam_centers_scene = [cam_centers_scene[i] for i in pick_idx]
+                    cam_rots_scene_cw = [cam_rots_scene_cw[i] for i in pick_idx]
+                    kept_names = [cam_names_scene[i] for i in pick_idx]
+                    cam_names_scene = kept_names
+                    # Also restrict extras to the same matched names so the two sides line up.
+                    if extra_cam_centers is not None:
+                        keep_set = set(kept_names)
+                        ec, er, en = [], [], []
+                        for c, r, n in zip(extra_cam_centers,
+                                           extra_cam_rots_cw if extra_cam_rots_cw is not None else [None]*len(extra_cam_centers),
+                                           extra_cam_names):
+                            if n in keep_set:
+                                ec.append(c); en.append(n)
+                                if extra_cam_rots_cw is not None: er.append(r)
+                        extra_cam_centers = np.asarray(ec)
+                        extra_cam_rots_cw = np.asarray(er) if extra_cam_rots_cw is not None else None
+                        extra_cam_names = en
             else:
-                import random
-                indices = random.sample(
-                    range(cam_centers_scene.shape[0]),
-                    min(100, cam_centers_scene.shape[0]),
-                )
+                # No extras matched: use n_poses (if set) for evenly-spaced
+                # subsample, else cap at 100 random.
+                n_total = cam_centers_scene.shape[0]
+                if n_poses is not None and n_poses > 0 and n_total > n_poses:
+                    indices = np.linspace(0, n_total - 1, n_poses).round().astype(int).tolist()
+                else:
+                    import random
+                    indices = random.sample(range(n_total), min(100, n_total))
                 cam_centers_scene = cam_centers_scene[indices]
                 cam_rots_scene_cw = cam_rots_scene_cw[indices]
                 cam_names_scene = [cam_names_scene[i] for i in indices]
@@ -444,8 +470,8 @@ def make_figure(
             add_frustums(
                 cam_centers_scene,
                 cam_rots_scene_cw,
-                "black",
-                "Scene Camera Frustums",
+                cone_color,
+                f"{scene_label} Camera Frustums",
             )
 
         cam_values = np.arange(cam_centers_scene.shape[0])  # color by index
@@ -455,7 +481,7 @@ def make_figure(
             y=cam_centers_scene[:, 1],
             z=cam_centers_scene[:, 2],
             mode="markers+text",
-            name="Scene Cameras",
+            name=f"{scene_label} Cameras",
             marker=dict(
                 size=6,
                 opacity=1.0,
@@ -580,15 +606,100 @@ def main():
     parser.add_argument(
         "--max_index",
         type=int,
-        default=1000,
-        help="Maximum number of scene cameras to plot (for large scenes).",
+        default=999999,
+        help="Upper-bound on parsed image-index for scene cams (default: no cap).",
+    )
+    parser.add_argument(
+        "--min_index",
+        type=int,
+        default=0,
+        help="Lower-bound on parsed image-index for scene cams (default: 0).",
+    )
+    parser.add_argument(
+        "--n_poses",
+        type=int,
+        default=None,
+        help="If set, subsample matched scene/extra cameras to this many evenly-spaced.",
+    )
+    parser.add_argument(
+        "--no_scene_pcd",
+        action="store_true",
+        help="Hide the scene point cloud (still draws scene cameras).",
+    )
+    parser.add_argument(
+        "--scene_label",
+        default="Scene",
+        help="Legend prefix for the primary --model_path traces (default: 'Scene'). "
+             "Use e.g. 'Object (VGGT)' when plotting an object sparse model.",
+    )
+    parser.add_argument(
+        "--cone_color",
+        default="rgba(255, 200, 50, 0.95)",
+        help="Color of camera frustum cones (default: bright amber for visibility).",
+    )
+    parser.add_argument(
+        "--outlier_filter",
+        action="store_true",
+        help="Drop statistical outliers from the primary point cloud "
+             "(per-point mean distance to k-NN > mean + std_ratio*std).",
+    )
+    parser.add_argument(
+        "--outlier_k",
+        type=int,
+        default=20,
+        help="K nearest neighbors used by the outlier filter (default: 20).",
+    )
+    parser.add_argument(
+        "--outlier_std_ratio",
+        type=float,
+        default=2.0,
+        help="Std-multiplier threshold for the outlier filter (default: 2.0).",
+    )
+    parser.add_argument(
+        "--outlier_percentile",
+        type=float,
+        default=None,
+        help="Alternative outlier filter: drop points whose distance from the "
+             "centroid exceeds this percentile (e.g. 99 keeps tightest 99%%). "
+             "More robust than --outlier_filter against extreme far points "
+             "(VGGT 'at infinity' clusters).",
     )
     args = parser.parse_args()
 
     rec = load_reconstruction(args.model_path)
 
     points_xyz, points_rgb = get_points_array(rec)
-    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec, args.max_index)
+    if args.no_scene_pcd:
+        points_xyz = np.zeros((0, 3), dtype=float)
+        points_rgb = np.zeros((0, 3), dtype=np.uint8)
+    elif args.outlier_percentile is not None and points_xyz.shape[0] > 10:
+        # Centroid-distance percentile clip — robust against VGGT "at infinity"
+        # outlier clusters that survive k-NN filtering.
+        centroid = points_xyz.mean(axis=0)
+        d = np.linalg.norm(points_xyz - centroid, axis=1)
+        thresh = np.percentile(d, args.outlier_percentile)
+        keep = d <= thresh
+        n_in, n_out = int(keep.sum()), int((~keep).sum())
+        print(f"[outlier_percentile] dropped {n_out}/{n_in + n_out} points "
+              f"(p={args.outlier_percentile}, thresh_dist={thresh:.4f})")
+        points_xyz = points_xyz[keep]
+        points_rgb = points_rgb[keep]
+    elif args.outlier_filter and points_xyz.shape[0] > args.outlier_k + 1:
+        # Statistical outlier removal: per-point mean distance to k-NN.
+        from scipy.spatial import cKDTree
+        tree = cKDTree(points_xyz)
+        # k+1 because the first neighbor is the point itself.
+        dists, _ = tree.query(points_xyz, k=args.outlier_k + 1)
+        mean_d = dists[:, 1:].mean(axis=1)  # drop self-distance (=0)
+        thresh = mean_d.mean() + args.outlier_std_ratio * mean_d.std()
+        keep = mean_d <= thresh
+        n_in, n_out = int(keep.sum()), int((~keep).sum())
+        print(f"[outlier_filter] dropped {n_out}/{n_in + n_out} points "
+              f"(k={args.outlier_k}, std_ratio={args.outlier_std_ratio}, "
+              f"thresh={thresh:.4f})")
+        points_xyz = points_xyz[keep]
+        points_rgb = points_rgb[keep]
+    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec, args.max_index, args.min_index)
 
 
     extra_xyz, extra_rgb = load_extra_pcd(args.extra_pcd) if args.extra_pcd else (None, None)
@@ -616,11 +727,51 @@ def main():
         extra_cam_centers=extra_cam_centers,
         extra_cam_rots_cw=extra_cam_rots_cw,
         extra_cam_names=extra_cam_names,
+        n_poses=args.n_poses,
+        scene_label=args.scene_label,
+        cone_color=args.cone_color,
     )
 
-    # Write interactive HTML (standalone)
-    fig.write_html(args.output, include_plotlyjs="cdn", full_html=True)
+    # Write interactive HTML (standalone). Inline plotly.js so wandb's iframe
+    # sandbox can render the embedded view (CDN script tags are typically
+    # blocked by wandb's CSP).
+    fig.write_html(args.output, include_plotlyjs="inline", full_html=True)
     print(f"Wrote visualization to: {args.output}")
+
+    # If invoked from run_object_gsplat (or any other resumed wandb session),
+    # log the HTML + the aligned object PLY into the parent wandb run.
+    if os.environ.get("WANDB_RUN_ID"):
+        try:
+            import wandb
+            if wandb.run is None:
+                wandb.init(
+                    project=os.environ.get("WANDB_PROJECT", "3dmoma_pipeline"),
+                    id=os.environ["WANDB_RUN_ID"],
+                    resume="allow",
+                )
+            payload = {}
+            # wandb.Object3D doesn't accept .ply directly. We already loaded the
+            # PLY into (extra_xyz, extra_rgb) above; pass that as an N×6 numpy
+            # array (xyz + rgb) which Object3D accepts as a point cloud.
+            if extra_xyz is not None and extra_xyz.size > 0:
+                try:
+                    if extra_rgb is not None and extra_rgb.size > 0:
+                        arr = np.concatenate([extra_xyz, extra_rgb.astype(np.float32)], axis=1).astype(np.float32)
+                    else:
+                        arr = extra_xyz.astype(np.float32)
+                    payload["sim3/object_pcd_aligned"] = wandb.Object3D(arr)
+                except Exception as e:
+                    print(f"[plot_sparse_model] wandb.Object3D failed for object PCD: {e}")
+            try:
+                with open(args.output) as f:
+                    payload["sim3/alignment_viz"] = wandb.Html(f.read())
+            except Exception as e:
+                print(f"[plot_sparse_model] wandb.Html failed for {args.output}: {e}")
+            if payload:
+                wandb.log(payload)
+                print(f"[plot_sparse_model] Logged {list(payload)} to wandb run {os.environ['WANDB_RUN_ID']}.")
+        except Exception as e:
+            print(f"[plot_sparse_model] wandb logging skipped ({e}).")
 
 
 if __name__ == "__main__":

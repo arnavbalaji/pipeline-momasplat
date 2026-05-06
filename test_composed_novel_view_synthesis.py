@@ -24,7 +24,7 @@ Usage:
 """
 
 import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import json
 import os
@@ -223,11 +223,17 @@ def process_demo_reconstruction(demo_name, frame_start, frame_end,
                                 scene_method,
                                 runner, cfg, K, obj_h, obj_w,
                                 recon_out, scene_out, object_out,
-                                sample_rate, fps, save_frames, wandb_run, log_wandb):
+                                sample_rate, fps, save_frames, wandb_run, log_wandb,
+                                scene_pose_by_name=None):
     """Render composed frames at real demo poses (sampled every sample_rate frames).
 
     scene_cam_by_name: dict mapping frame basename (e.g. '000123.png') to COLMAP camera objects.
+    scene_pose_by_name: optional dict frame_name -> 4x4 c2w from interpolated scene_poses npz;
+        used as a fallback for frames not in scene_cam_by_name (typically man-phase frames
+        that the scene COLMAP step never registered).
     """
+    # Template camera for intrinsics/image_size/model when we render via interpolated pose.
+    template_scene_cam = next(iter(scene_cam_by_name.values())) if scene_cam_by_name else None
     frames_pil = []
     scene_pil  = []
     object_pil = []
@@ -236,10 +242,18 @@ def process_demo_reconstruction(demo_name, frame_start, frame_end,
         frame_name = f"{frame_idx:06d}.png"
         scene_cam  = scene_cam_by_name.get(frame_name)
         obj_matches = np.where(object_image_names == frame_name)[0]
-        if scene_cam is None or len(obj_matches) == 0:
+        if len(obj_matches) == 0:
             continue
-        T_WC = np.eye(4)
-        T_WC[:3, :] = scene_cam.poses  # 3x4 c2w from COLMAP
+        if scene_cam is not None:
+            T_WC = np.eye(4)
+            T_WC[:3, :] = scene_cam.poses  # 3x4 c2w from COLMAP
+        elif scene_pose_by_name and frame_name in scene_pose_by_name and template_scene_cam is not None:
+            T_WC = scene_pose_by_name[frame_name]
+            if T_WC.shape == (3, 4):
+                T_WC = np.vstack([T_WC, [0., 0., 0., 1.]])
+            scene_cam = template_scene_cam  # template provides intrinsics/image_size/model
+        else:
+            continue
         T_OC = object_c2w[obj_matches[0]].astype(np.float64)
         T_WO = compute_T_WO(T_WC, T_OC)
         merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
@@ -318,6 +332,18 @@ def main():
         for p, cam in zip(scene_dataset["image_paths"], scene_dataset["cameras"])
     }
     print(f"[INFO] Loaded {len(scene_cam_by_name)} scene cameras from COLMAP.", flush=True)
+
+    # Optionally augment with interpolated scene poses (covers man-phase frames
+    # that scene COLMAP didn't register). Builds synthetic Camera objects
+    # using the first COLMAP cam as a template for intrinsics/image_size/model;
+    # the per-frame pose is taken from the npz.
+    scene_pose_by_name = {}
+    scene_poses_path = cfg.get("scene_poses")
+    if scene_poses_path and os.path.exists(scene_poses_path):
+        spd = np.load(scene_poses_path, allow_pickle=True)
+        for n, p in zip(spd["image_names"], spd["camtoworld"]):
+            scene_pose_by_name[str(n)] = np.asarray(p, dtype=np.float64)
+        print(f"[INFO] Loaded {len(scene_pose_by_name)} interpolated scene poses from {scene_poses_path}.", flush=True)
 
     # Build sorted frame-number array for nearest-neighbor lookup
     _colmap_frame_nums = sorted(
@@ -408,6 +434,7 @@ def main():
                     recon_out, scene_out, object_out,
                     cfg["recon_sample_rate"],
                     cfg["fps"], cfg["save_frames"], wandb_run, cfg["log_wandb"],
+                    scene_pose_by_name=scene_pose_by_name,
                 )
 
             if not do_nvs and not cfg["reconstruction"]:

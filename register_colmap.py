@@ -40,9 +40,9 @@ import sys
 from pathlib import Path
 
 
-COLMAP_BIN = "/data/sateesh/miniconda3/envs/colmap-env/bin/colmap"
-COLMAP_LIB = "/data/sateesh/miniconda3/envs/colmap-env/lib"
-VOCAB_TREE_DEFAULT = "/data/sateesh/3D-moma/epic-fields-code/vocab_bins/vocab_tree_flickr100K_words32K.bin"
+COLMAP_BIN = "/home/ec2-user/miniconda3/envs/colmap-env/bin/colmap"
+COLMAP_LIB = "/home/ec2-user/miniconda3/envs/colmap-env/lib"
+VOCAB_TREE_DEFAULT = "/home/ec2-user/epic-fields-code/vocab_bins/vocab_tree_flickr100K_words32K.bin"
 
 # Scripts for post-processing
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -189,22 +189,25 @@ def register(existing_model: Path, viewpoints: list[tuple[str, Path, Path, int]]
         f"--image_list_path {combined_homo} "
         f"--ImageReader.single_camera 1 "
         f"--ImageReader.existing_camera_id 1 "
-        f"--SiftExtraction.use_gpu 1 "
-        f"--SiftExtraction.gpu_index 0",
+        f"--FeatureExtraction.use_gpu 1 "
+        f"--FeatureExtraction.gpu_index 0",
         desc="COLMAP feature_extractor",
         env=env,
     )
 
-    # --- Step 4: Vocab tree matching ---
+    # --- Step 4: Exhaustive matching ---
+    # The default vocab_tree_matcher path requires a faiss-format vocab tree
+    # (COLMAP switched flann->faiss in May 2025); the on-disk vocab tree is
+    # legacy flann. Exhaustive matching avoids the dependency entirely; for
+    # a few hundred new frames it's also fast enough to be competitive.
     print(f"\n{'='*60}")
-    print(f"Step 4: Vocab tree matching")
+    print(f"Step 4: Exhaustive matching")
     _run(
-        f"{COLMAP_BIN} vocab_tree_matcher "
+        f"{COLMAP_BIN} exhaustive_matcher "
         f"--database_path {out_db} "
-        f"--SiftMatching.use_gpu 1 "
-        f"--SiftMatching.gpu_index 0 "
-        f"--VocabTreeMatching.vocab_tree_path {vocab_tree}",
-        desc="COLMAP vocab_tree_matcher",
+        f"--FeatureMatching.use_gpu 1 "
+        f"--FeatureMatching.gpu_index 0",
+        desc="COLMAP exhaustive_matcher",
         env=env,
     )
 

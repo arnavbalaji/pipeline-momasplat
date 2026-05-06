@@ -19,7 +19,10 @@ DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
 DEFAULT_GSAM_SCRIPT = "grounded_sam2_gd1.5_demo.py"
 DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
 
-SKIP_DEMOS_JSON = os.path.join(PIPELINE_DIR, "skip_demos.json")
+def _skip_demos_path(input_dir):
+    """Per-dataset skip_demos.json lives in the processed dataset dir
+    (the `input_dir` of the segmentation config). No repo-root override."""
+    return os.path.join(os.path.abspath(input_dir), "skip_demos.json")
 
 
 def _read_stage_env(input_dir):
@@ -73,18 +76,20 @@ def _register_efs_rsync_on_exit(input_dir):
     atexit.register(_do_sync)
 
 
-def _load_skip_set():
-    """Read skip_demos.json from the repo root (populated post-manual-clicks
-    when the user identifies bad demos). Returns a set of demo names to skip
-    in segmentation. Empty set when the file is missing.
+def _load_skip_set(input_dir):
+    """Read per-dataset skip_demos.json from the processed dataset dir
+    (populated post-manual-clicks when the user identifies bad demos).
+    Returns a set of demo names to skip in segmentation. Empty set when
+    the file is missing.
     """
-    if not os.path.exists(SKIP_DEMOS_JSON):
+    path = _skip_demos_path(input_dir)
+    if not os.path.exists(path):
         return set()
     try:
-        with open(SKIP_DEMOS_JSON) as f:
+        with open(path) as f:
             return set(json.load(f).get("skip", []))
     except Exception as e:
-        print(f"[skip_demos] failed to read {SKIP_DEMOS_JSON}: {e}")
+        print(f"[skip_demos] failed to read {path}: {e}")
         return set()
 
 
@@ -139,6 +144,37 @@ def _filter_clicks_by_skip(start_clicks_json, skip_set):
     with open(start_clicks_json, "w") as f:
         json.dump(clicks, f, indent=2)
     return len(removed), removed
+
+
+def _post_collapse_complete(gsam_data_dir, num_components, num_labels):
+    """All demos have masks_components/<i>/ (i ∈ 0..C-1) AND masks_<j>/
+    (j ∈ 0..N-1) populated to match rgb count. This is the steady state
+    after a successful SAM2 + collapse_components run."""
+    gsam_path = Path(gsam_data_dir)
+    if not gsam_path.exists():
+        return False
+    saw_demo = False
+    for d in sorted(gsam_path.iterdir()):
+        if not (d.is_dir() and d.name.startswith("demo_")):
+            continue
+        rgb_dir = d / "rgb"
+        if not rgb_dir.is_dir():
+            continue
+        rgb_count = len(list(rgb_dir.iterdir()))
+        if rgb_count == 0:
+            continue
+        saw_demo = True
+        comp_root = d / "masks_components"
+        for i in range(num_components):
+            if not (comp_root / str(i)).is_dir():
+                return False
+        for j in range(num_labels):
+            mask_dir = d / f"masks_{j}"
+            if not mask_dir.is_dir():
+                return False
+            if len(list(mask_dir.iterdir())) != rgb_count:
+                return False
+    return saw_demo
 
 
 def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
@@ -227,12 +263,39 @@ def main():
     # separate manual step.
     _read_stage_env(input_dir)
     _register_efs_rsync_on_exit(input_dir)
-    class_name         = data_cfg['class_name']
-    num_objects        = data_cfg.get('num_objects', 1)
+    # Object declaration: optional `data.objects` lets the user list final
+    # labels and (per label) one or more component sub-masks. Hybrid labels
+    # (>1 component) get OR-merged after SAM2 propagation by the collapse
+    # step below. When present, this overrides the legacy
+    # `class_name`/`num_objects`/`class_names_json` fields for everything
+    # downstream of SAM2; SAM2 still sees the flat component count.
+    objects_decl = data_cfg.get('objects', None)
+    if objects_decl:
+        if not isinstance(objects_decl, list) or not objects_decl:
+            raise ValueError("data.objects must be a non-empty list")
+        for j, obj in enumerate(objects_decl):
+            if not isinstance(obj, dict) or 'name' not in obj or 'components' not in obj:
+                raise ValueError(
+                    f"data.objects[{j}] must be {{name, components}}; got: {obj!r}"
+                )
+            if not isinstance(obj['components'], list) or len(obj['components']) == 0:
+                raise ValueError(
+                    f"data.objects[{j}].components must be a non-empty list"
+                )
+        num_components = sum(len(o['components']) for o in objects_decl)
+        num_labels     = len(objects_decl)
+        # Postprocessing iterates final labels, so num_objects = num_labels.
+        num_objects    = num_labels
+        class_name     = data_cfg.get('class_name') or objects_decl[0]['name']
+    else:
+        class_name      = data_cfg['class_name']
+        num_objects     = data_cfg.get('num_objects', 1)
+        num_components  = num_objects  # legacy: 1 component per label
+        num_labels      = num_objects
     colmap_dir_name    = data_cfg.get('colmap_dir_name', 'scene_colmap')
 
     # Config validation
-    if 'class_names_json' in data_cfg and num_objects == 1:
+    if not objects_decl and 'class_names_json' in data_cfg and num_objects == 1:
         raise ValueError(
             "Config error: 'class_names_json' is set but 'num_objects' is 1. "
             "Set 'num_objects' to the actual number of objects when using class_names_json."
@@ -261,9 +324,21 @@ def main():
     gsam_output_dir    = os.path.join(input_dir, "gsam_outputs")
     global_frames_json = os.path.join(input_dir, "global_start_end_frames.json")
     start_clicks_json  = os.path.join(gsam_data_dir, "start_clicks.json")
+    objects_json_path  = os.path.join(gsam_data_dir, "objects.json")
     seg_suffix = "_cropped" if center_crop_colmap else ""
     log_dir    = os.path.join(input_dir, "scene_logs", f"segmentation{seg_suffix}")
     os.makedirs(log_dir, exist_ok=True)
+
+    # Persist objects.json next to start_clicks.json so manual_clicks_app
+    # (and any future re-launch) can pick it up without re-parsing the YAML.
+    if objects_decl:
+        os.makedirs(gsam_data_dir, exist_ok=True)
+        with open(objects_json_path, "w") as f:
+            json.dump(objects_decl, f, indent=2)
+        # Mirror final-label name → label idx for downstream tooling.
+        label_mapping = {o['name']: j for j, o in enumerate(objects_decl)}
+        with open(os.path.join(gsam_data_dir, "label_mapping.json"), "w") as f:
+            json.dump(label_mapping, f, indent=2)
 
     # Remove previous log files to avoid confusion
     for f in Path(log_dir).glob("*.log"):
@@ -385,7 +460,7 @@ def main():
     # Discover expected demo names from gsam_data_dir, honoring skip_demos.json
     # so the click-completeness gate doesn't try to re-launch manual_clicks_app
     # for demos the user has already flagged as bad.
-    skip_set_for_expected = _load_skip_set()
+    skip_set_for_expected = _load_skip_set(input_dir)
     expected_demos = set()
     if os.path.isdir(gsam_data_dir):
         for d in os.listdir(gsam_data_dir):
@@ -423,12 +498,17 @@ def main():
         print(f"Open http://localhost:{manual_clicks_port} in a browser, annotate")
         print("each demo, then click 'Save & Quit' to continue the pipeline.")
         print("="*70 + "\n")
-        run_step(
-            "manual_clicks_app",
+        manual_cmd = (
             f"python3 {PIPELINE_DIR}/manual_clicks_app.py "
             f"--data_dir {gsam_data_dir} "
             f"--output_clicks_json {start_clicks_json} "
-            f"--port {manual_clicks_port}",
+            f"--port {manual_clicks_port}"
+        )
+        if objects_decl:
+            manual_cmd += f" --objects_json {objects_json_path}"
+        run_step(
+            "manual_clicks_app",
+            manual_cmd,
             log_file=gsam_log,
             env_name=env_cfg['sam2_env'],
             work_dir=PIPELINE_DIR,
@@ -501,14 +581,14 @@ def main():
     # so SAM2 (and downstream steps) won't process them. Populated by the user
     # post-manual-clicks based on what they saw in the click app.
     # -------------------------------------------------------------------------
-    skip_set = _load_skip_set()
+    skip_set = _load_skip_set(input_dir)
     if skip_set:
         n_removed, removed = _filter_clicks_by_skip(start_clicks_json, skip_set)
         if n_removed:
             print(f"[skip_demos] Removed {n_removed} demo(s) from start_clicks.json: {removed}")
             print(f"            Backup at {start_clicks_json}.unfiltered.json")
         else:
-            print(f"[skip_demos] {SKIP_DEMOS_JSON} present but no entries matched start_clicks.json")
+            print(f"[skip_demos] {_skip_demos_path(input_dir)} present but no entries matched start_clicks.json")
         # Hide demo dirs from merge_demos / postprocess scripts that iterate
         # `demo_*` blindly (they don't read skip_demos.json themselves).
         # Restored on script exit.
@@ -523,19 +603,33 @@ def main():
     #   Produces: {gsam_data_dir}/demo_*/masks_* directories
     # -------------------------------------------------------------------------
     sam2_log = os.path.join(log_dir, "01_sam2_video.log")
+    # In objects-mode, SAM2 sees the flat component count; the steady-state
+    # check is "components are all moved aside AND label masks are built"
+    # (post-collapse). Pre-collapse — components still at masks_<i>/ — also
+    # counts as "SAM2 done; collapse pending." Either way, the collapse step
+    # below is idempotent and is always invoked when objects_decl is set.
+    cuda_visible_str = ','.join(str(g) for g in gpu_ids)
+    sc_data = json.load(open(start_clicks_json)) if os.path.exists(start_clicks_json) else None
+    if objects_decl:
+        sam2_can_skip = (
+            _post_collapse_complete(gsam_data_dir, num_components, num_labels)
+            or sam2_outputs_exist(gsam_data_dir, num_components, sc_data)
+        )
+    else:
+        sam2_can_skip = sam2_outputs_exist(gsam_data_dir, num_objects, sc_data)
+
     if 'sam2' in skip:
         pass
-    elif not overwrite_sam2 and sam2_outputs_exist(gsam_data_dir, num_objects, json.load(open(start_clicks_json)) if os.path.exists(start_clicks_json) else None):
+    elif not overwrite_sam2 and sam2_can_skip:
         log_skip(sam2_log, f"SAM2 auto-skipped: outputs already exist in {gsam_data_dir}.")
     else:
         gpu_ids_str = ' '.join(str(g) for g in gpu_ids)
-        cuda_visible_str = ','.join(str(g) for g in gpu_ids)
 
         sam2_video_cmd = (
             f"python3 notebooks/run_sam_video_parallel.py "
             f"--root_dir {gsam_data_dir} "
             f"--clicks_json {start_clicks_json} "
-            f"--num_objects {num_objects} "
+            f"--num_objects {num_components} "
             + ("--use_box_prompt " if use_box_prompt else "")
             + f"{'--overwrite ' if overwrite_sam2 else ''}"
             + f"--gpu_ids {gpu_ids_str}"
@@ -548,7 +642,33 @@ def main():
             work_dir=SAM2_WORK_DIR,
             cuda_visible=cuda_visible_str,
         )
-        # Log per-demo combined-mask preview MP4s (12 frames @ 4 fps)
+
+    # Collapse component masks → label masks. After this, masks_<j>/ holds
+    # the OR-union of label j's component masks, and masks_components/<i>/
+    # retains the raw per-component output. Downstream postprocessing then
+    # operates on masks_<j>/ exactly as in the legacy single-component path.
+    # The script is idempotent, so it's safe to run whenever SAM2 wasn't
+    # skipped via skip='sam2'.
+    if objects_decl and 'sam2' not in skip:
+        collapse_cmd = (
+            f"python3 {PIPELINE_DIR}/segmentation_utils/merge_components_parallel.py "
+            f"--root_dir {gsam_data_dir} "
+            f"--objects_json {objects_json_path} "
+            f"--workers 16"
+        )
+        if overwrite_sam2:
+            collapse_cmd += " --force"
+        run_step(
+            "collapse_components",
+            collapse_cmd,
+            log_file=os.path.join(log_dir, "01b_collapse_components.log"),
+            env_name=env_cfg['sam2_env'],
+            work_dir=PIPELINE_DIR,
+            cuda_visible=cuda_visible_str,
+        )
+
+    # Log per-demo combined-mask preview MP4s (12 frames @ 4 fps)
+    if 'sam2' not in skip:
         _wandb_log_demo_videos("step_sam2_masks_combined", "masks_combined")
 
     # -------------------------------------------------------------------------
@@ -648,15 +768,42 @@ def main():
             for fut in futures:
                 fut.result()
 
-        # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
+        # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians).
+        # `data.scene_keep_objects` (list of parent names) lets the user keep
+        # specific objects visible in the scene reconstruction — those parents'
+        # masks are excluded from the union before inversion.
         invert_masks_log = os.path.join(log_dir, "03c_invert_masks.log")
         if 'invert_masks' in skip:
             log_skip(invert_masks_log, "invert_masks skipped via skip='invert_masks'.")
         else:
+            keep_set = set(data_cfg.get('scene_keep_objects', []) or [])
+            if keep_set:
+                parent_names = ([o['name'] for o in objects_decl] if objects_decl
+                                else [class_name])
+                unknown = keep_set - set(parent_names)
+                if unknown:
+                    raise ValueError(
+                        f"data.scene_keep_objects references unknown parents: {sorted(unknown)}. "
+                        f"Known parents: {parent_names}"
+                    )
+                invert_dirs = [
+                    f"{gsam_data_dir}/merged_demos_{j}/masks_{j}"
+                    for j, name in enumerate(parent_names) if name not in keep_set
+                ]
+                if not invert_dirs:
+                    raise ValueError(
+                        "data.scene_keep_objects keeps every parent — nothing left "
+                        "to carve out of the scene mask."
+                    )
+                masks_arg = "--masks_dirs " + " ".join(invert_dirs)
+                print(f"[invert_masks] keeping {sorted(keep_set)} in scene; "
+                      f"inverting union of {invert_dirs}")
+            else:
+                masks_arg = f"--masks_dir {merged_demos_combined}/masks_combined"
             run_step(
                 "invert_masks",
                 f"python3 {PIPELINE_DIR}/data/invert_masks_parallel.py "
-                f"--masks_dir {merged_demos_combined}/masks_combined "
+                f"{masks_arg} "
                 f"--out_dir {colmap_out_path}/scene_masks "
                 f"--global_start_end_json {global_frames_json} "
                 f"--workers 16",

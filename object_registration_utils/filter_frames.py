@@ -113,12 +113,17 @@ def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, 
     start_end = json.load(open(start_end_json_path))
 
     demo_keys = sorted(start_end.keys(), key=lambda k: int(k.split("_")[1]))
+    nav_only_set = set(metadata.get('nav', []))
     prev_end = 0
     nav_ranges = {}
     for k in demo_keys:
         end = int(start_end[k][-1])
-        nav_end = int(start_end[k][2])
-        nav_ranges[k] = (prev_end, nav_end)
+        if k in nav_only_set:
+            # Fully-nav demo: use the full demo span, not the pre-man prefix.
+            nav_ranges[k] = (prev_end, end)
+        else:
+            nav_end = int(start_end[k][2])
+            nav_ranges[k] = (prev_end, nav_end)
         prev_end = end
 
     nav_intervals = [nav_ranges[d] for d in nav_demos if d in nav_ranges]
@@ -192,7 +197,7 @@ def _apply_median_size_filter(candidates, mask_dir, center_crop=False):
     return [n for n, b in kept], [b for n, b in kept]
 
 
-def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demos, nav_intervals, center_crop=False, skip_median_filter=False):
+def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demos, nav_intervals, center_crop=False, skip_median_filter=False, nav_stride=1):
     """Select nav frames using scene COLMAP registration + mask-size threshold.
 
     Single demo: intersect nav_cands with registered scene images, then keep
@@ -202,6 +207,9 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
     the highest median bbox area (h*w), then apply single-demo filtering.
 
     All bbox computations are done on the (optionally center-cropped) mask.
+
+    nav_stride > 1: subsample the kept nav frames to every nav_stride-th frame
+    (uniform stride along the natural-sorted order). Default 1 = keep all.
     """
     import pycolmap
     recon = pycolmap.Reconstruction(colmap_model_path)
@@ -217,8 +225,10 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
         print(f"[filter_frames] Single nav demo: {len(registered)}/{len(demo_cands)} frames registered in scene.")
         if skip_median_filter:
             print("[filter_frames] Skipping median size filter (--skip-median-filter).")
-            return _collect_nav_frames(registered, mask_dir, None, center_crop)
-        return _apply_median_size_filter(registered, mask_dir, center_crop=center_crop)
+            names, bboxes = _collect_nav_frames(registered, mask_dir, None, center_crop)
+        else:
+            names, bboxes = _apply_median_size_filter(registered, mask_dir, center_crop=center_crop)
+        return _apply_nav_stride(names, bboxes, nav_stride)
 
     # Multiple demos: select best by registration count (>50) and median bbox area
     best_registered, best_area = None, -1.0
@@ -244,13 +254,31 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
 
     if best_registered is None:
         print("[filter_frames] Warning: no nav demo had >50 registered frames; keeping all valid nav frames.")
-        return _collect_nav_frames(nav_cands, mask_dir, None, False)
+        names, bboxes = _collect_nav_frames(nav_cands, mask_dir, None, False)
+        return _apply_nav_stride(names, bboxes, nav_stride)
 
     print(f"[filter_frames] Best nav demo: {len(best_registered)} registered frames, median area={best_area:.0f}")
     if skip_median_filter:
         print("[filter_frames] Skipping median size filter (--skip-median-filter).")
-        return _collect_nav_frames(best_registered, mask_dir, None, center_crop)
-    return _apply_median_size_filter(best_registered, mask_dir, center_crop=center_crop)
+        names, bboxes = _collect_nav_frames(best_registered, mask_dir, None, center_crop)
+    else:
+        names, bboxes = _apply_median_size_filter(best_registered, mask_dir, center_crop=center_crop)
+    return _apply_nav_stride(names, bboxes, nav_stride)
+
+
+def _apply_nav_stride(names, bboxes, stride):
+    """Subsample nav (names, bboxes) to every `stride`-th entry in natural-sorted order."""
+    if stride is None or stride <= 1 or not names:
+        return names, bboxes
+    paired = sorted(zip(names, bboxes), key=lambda nb: int(nb[0].split(".")[0]))
+    paired = paired[::stride]
+    if paired:
+        names_out = [n for n, _ in paired]
+        bboxes_out = [b for _, b in paired]
+    else:
+        names_out, bboxes_out = [], []
+    print(f"[filter_frames] Nav stride={stride}: kept {len(names_out)} of the originally selected nav frames.")
+    return names_out, bboxes_out
 
 
 def _read_mask_meta(name, mask_dir, center_crop):
@@ -352,6 +380,7 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
     skip_size_w_or_h = 0
     skip_mask_pixels = 0
     skip_iou_stationary = 0
+    skip_large_jump = 0
     last_kept_name = None
 
     total = len(candidates)
@@ -385,22 +414,24 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
 
         if prev_bbox is not None:
             iou = calculate_iou(prev_bbox, bbox)
+            rgb = _load_rgb(name)
+            if rgb is None:
+                skip_rgb_path_none += 1
+                continue
+            pix_err = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox)
+
+            if pix_err >= 0.25:
+                skip_large_jump += 1
+                print(f"[filter_frames] SKIP {name}: pix_err={pix_err:.3f} >= 0.25 (large jump) | last kept={last_kept_name}")
+                continue
+
             if iou < size_threshold or i - prev_index >= maximum_gap:
-                rgb = _load_rgb(name)
-                if rgb is None:
-                    skip_rgb_path_none += 1
-                    continue
                 print(f"[filter_frames] KEEP {name}: iou={iou:.3f} (< {size_threshold}) or gap={i - prev_index} (>= {maximum_gap}) | prev kept={last_kept_name}")
                 names.append(name)
                 bboxes.append(bbox)
                 prev_index, prev_bbox, prev_rgb = i, bbox, rgb
                 last_kept_name = name
-            elif iou >= 0.9 and prev_rgb is not None:
-                rgb = _load_rgb(name)
-                if rgb is None:
-                    skip_rgb_path_none += 1
-                    continue
-                pix_err = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox)
+            elif iou >= 0.9:
                 if pix_err > 0.16:
                     print(f"[filter_frames] Keeping due to RGB change: {name} (iou={iou:.3f}, pix_err={pix_err:.3f})")
                     names.append(name)
@@ -435,7 +466,8 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
     print(f"[filter_frames]   size_w_or_h:     {skip_size_w_or_h}")
     print(f"[filter_frames]   mask_pixels:     {skip_mask_pixels}")
     print(f"[filter_frames]   iou_stationary:  {skip_iou_stationary}")
-    print(f"[filter_frames]   TOTAL skipped:   {skip_mask_none + skip_rgb_path_none + skip_rgb_read_none + skip_bbox_none + skip_size_small_wh + skip_size_w_or_h + skip_mask_pixels + skip_iou_stationary}")
+    print(f"[filter_frames]   large_jump:      {skip_large_jump}")
+    print(f"[filter_frames]   TOTAL skipped:   {skip_mask_none + skip_rgb_path_none + skip_rgb_read_none + skip_bbox_none + skip_size_small_wh + skip_size_w_or_h + skip_mask_pixels + skip_iou_stationary + skip_large_jump}")
     print(f"[filter_frames]   TOTAL kept:      {len(names)}")
 
     return names, bboxes
@@ -448,7 +480,8 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                               return_bboxes=False, center_crop=False,
                               nav_intervals=None, man_intervals=None,
                               nav_demos=None, scene_colmap_model=None,
-                              skip_median_filter=False, workers=16):
+                              skip_median_filter=False, workers=16,
+                              nav_stride=3, vggt_max_frames=400):
     """Filter frames for object reconstruction.
 
     When nav_intervals/man_intervals are provided (metadata path):
@@ -480,9 +513,11 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
             print(f"[filter_frames] Last 10 uncovered:  {uncovered[-10:]}")
 
         if scene_colmap_model is not None and nav_demos is not None and nav_intervals is not None:
+            print(f"[filter_frames] nav_stride: {nav_stride} (every Nth nav frame after best-demo selection; 1 = keep all)")
             nav_names, nav_bboxes = _filter_nav_frames_by_scene(
                 nav_cands, mask_dir, scene_colmap_model, nav_demos, nav_intervals,
-                center_crop=center_crop, skip_median_filter=skip_median_filter)
+                center_crop=center_crop, skip_median_filter=skip_median_filter,
+                nav_stride=nav_stride)
         else:
             # No scene_colmap available: apply the same IoU/stationary/bbox filter that man frames
             # get, instead of keeping every nav frame. Avoids dumping hundreds of redundant nav
@@ -497,6 +532,22 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                                                     workers=workers)
 
         print(f"[filter_frames] Nav kept: {len(nav_names)}, Man kept after filtering: {len(man_names)}")
+
+        # Cap man-frame count so total stays within VGGT's max budget
+        # (ref-frame splice + VGGT's own [:400] truncation can clip the natsort tail
+        # otherwise — frame this against vggt_max_frames - len(nav) and uniform-subsample).
+        budget_for_man = max(0, vggt_max_frames - len(nav_names))
+        if len(man_names) > budget_for_man:
+            paired = sorted(zip(man_names, man_bboxes), key=lambda nb: int(nb[0].split(".")[0]))
+            if budget_for_man == 0:
+                kept_paired = []
+            else:
+                idx = np.unique(np.linspace(0, len(paired) - 1, budget_for_man).round().astype(int))
+                kept_paired = [paired[i] for i in idx]
+            man_names = [n for n, _ in kept_paired]
+            man_bboxes = [b for _, b in kept_paired]
+            print(f"[filter_frames] Man cap: budget={vggt_max_frames} - nav={len(nav_names)} = {budget_for_man}; "
+                  f"uniform-subsampled man to {len(man_names)} frames.")
 
         # Merge and sort by frame index
         combined = sorted(zip(nav_names + man_names, nav_bboxes + man_bboxes),
@@ -559,6 +610,13 @@ def parse_args():
     parser.add_argument("--scene_colmap_model", type=str, default=None,
                         help="Path to scene COLMAP sparse model. When set with --nav_demos, "
                              "nav frames are selected by scene registration + mask-size threshold.")
+    parser.add_argument("--nav-stride", type=int, default=3,
+                        help="Subsample the chosen nav demo's kept frames to every Nth (default: 3 — keep 1/3). "
+                             "Set 1 to keep all.")
+    parser.add_argument("--vggt-max-frames", type=int, default=400,
+                        help="Total frame budget for VGGT (default 400 = VGGT's hard cap). After nav frames are "
+                             "selected and stride-subsampled, man frames are uniform-subsampled to fit "
+                             "(budget - len(nav)).")
     parser.add_argument("--skip-median-filter", action="store_true", default=False,
                         help="Skip median bbox size filtering for nav frames.")
     parser.add_argument("--always-keep", nargs="+", default=None,
@@ -617,6 +675,8 @@ def main():
         scene_colmap_model=args.scene_colmap_model,
         skip_median_filter=args.skip_median_filter,
         workers=args.workers,
+        nav_stride=args.nav_stride,
+        vggt_max_frames=args.vggt_max_frames,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 

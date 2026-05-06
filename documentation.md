@@ -384,12 +384,22 @@ data:
   class_name: "object"
   num_objects: 1
   colmap_dir_name: "scene_colmap"
+
+  # Optional: parents to keep visible in the scene reconstruction. Listed
+  # parents are excluded from the invert_masks union, so their pixels remain
+  # in scene_colmap/scene_masks. Defaults to [] (every object carved out, the
+  # standard wild-gaussians setup). Names must match `objects[*].name` (or
+  # `class_name` in the legacy single-class form).
+  # scene_keep_objects: ["drawer_top"]
 ```
 
 **Skip tokens:**
 - `gsam` — skip Grounded-SAM extraction (requires `start_clicks.json` to already exist).
 - `sam2` — skip SAM2 video segmentation (requires `demo_*/masks_*` to already exist).
 - `postprocessing` — skip 02a/02b/02c per-object steps + 03a–03d combined steps.
+- `invert_masks` — skip just the scene-mask inversion step (e.g. when iterating on `scene_keep_objects` and only that step needs redoing).
+
+**`scene_keep_objects` mechanics:** wired through to `data/invert_masks_parallel.py`'s new `--masks_dirs` flag. When set, the driver passes the per-parent `merged_demos_<j>/masks_<j>` dirs for parents NOT in the keep list; `invert_masks_parallel.py` ORs them frame-by-frame and inverts. When unset (default), the driver passes the precomputed `merged_demos_combined/masks_combined` via the legacy `--masks_dir` path.
 
 **External repos** (`gsam_repo`, `gsam_script`, `sam2_repo`): if unset, defaults to the values shown above.
 

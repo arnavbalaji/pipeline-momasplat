@@ -28,12 +28,40 @@ _wandb = None
 _run = None
 
 
+def _ensure_wandb_api_key():
+    """Populate WANDB_API_KEY from one of (priority high → low):
+      1) already set in env (no-op).
+      2) ~/.netrc (wandb's own fallback — leave alone).
+      3) WANDB_API_KEY_FILE env var pointing at a single-line key file.
+      4) /mnt/efs/.secrets/wandb_api_key (EFS shared secret).
+    Without this fallback, wandb.init() drops into interactive auth in tmux
+    subshells where the parent shell's WANDB_API_KEY didn't propagate.
+    """
+    if os.environ.get("WANDB_API_KEY"):
+        return
+    candidates = []
+    file_override = os.environ.get("WANDB_API_KEY_FILE")
+    if file_override:
+        candidates.append(file_override)
+    candidates.append("/mnt/efs/.secrets/wandb_api_key")
+    for p in candidates:
+        try:
+            with open(p) as f:
+                key = f.read().strip()
+            if key:
+                os.environ["WANDB_API_KEY"] = key
+                return
+        except OSError:
+            continue
+
+
 def _try_import_wandb():
     global _wandb
     if _wandb is not None:
         return _wandb
     if os.environ.get("WANDB_DISABLED", "").lower() in ("1", "true", "yes"):
         return None
+    _ensure_wandb_api_key()
     try:
         import wandb as _w
         _wandb = _w
@@ -75,21 +103,39 @@ def _write_env_file(output_root: str | Path, run_id: str, project: str) -> Path:
 
 
 def init_run(input_dir: str | Path, output_root: str | Path,
-             stage: str = "pipeline"):
+             stage: str = "pipeline",
+             project: str | None = None,
+             run_name_suffix: str | None = None,
+             write_env: bool = True):
     """Parent-process init. Creates the run and writes <output_root>/.wandb_env.
 
-    Project = basename of input_dir; run name = YYYY-MM-DD_HHMM.
+    Args:
+        project: explicit wandb project name override. When None, derive from
+            basename of ORIG_INPUT_DIR (if set) or `input_dir`.
+        run_name_suffix: appended to the auto-generated `YYYY-MM-DD_HHMM` run
+            name (e.g. "scene_gsplat" → "2026-05-06_0319_scene_gsplat"). Use
+            this when a single dataset has multiple independent stages each
+            wanting their own run page (preprocess+segmentation share one run;
+            scene_gsplat is a separate run since it can be re-invoked many
+            times for the same dataset).
+        write_env: when True, persist WANDB_RUN_ID/WANDB_PROJECT to
+            `<output_root>/.wandb_env` so subsequent stages on the same
+            machine resume this run. Set False for stages that should NOT
+            clobber the parent pipeline's `.wandb_env` (e.g. scene_gsplat
+            running after a preprocessing run).
     """
     global _run
     wandb = _try_import_wandb()
     if wandb is None:
         return None
 
-    # Prefer ORIG_INPUT_DIR for the project name when the shell driver staged
-    # data from EFS — basename of the staged path is just "input" otherwise.
-    project_source = os.environ.get("ORIG_INPUT_DIR") or str(input_dir)
-    project = Path(os.path.realpath(project_source)).name
-    run_name = datetime.now().strftime("%Y-%m-%d_%H%M")
+    if project is None:
+        # Prefer ORIG_INPUT_DIR for the project name when the shell driver staged
+        # data from EFS — basename of the staged path is just "input" otherwise.
+        project_source = os.environ.get("ORIG_INPUT_DIR") or str(input_dir)
+        project = Path(os.path.realpath(project_source)).name
+    base_name = datetime.now().strftime("%Y-%m-%d_%H%M")
+    run_name = f"{base_name}_{run_name_suffix}" if run_name_suffix else base_name
 
     config = {
         "input_dir": str(Path(input_dir).resolve()),
@@ -110,7 +156,8 @@ def init_run(input_dir: str | Path, output_root: str | Path,
         config["original_output_dir"] = orig_out
     _run = wandb.init(project=project, name=run_name, config=config,
                       resume="allow")
-    _write_env_file(output_root, _run.id, project)
+    if write_env:
+        _write_env_file(output_root, _run.id, project)
     print(f"[wandb_logging] init: project={project} run={run_name} id={_run.id}")
     return _run
 

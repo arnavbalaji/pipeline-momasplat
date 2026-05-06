@@ -1,8 +1,109 @@
 import os
+import json
 import time
 import argparse
 
 from pipeline_utils import load_config, run_command, get_video_longside
+from processing_utils import wandb_logging
+
+
+def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, test_holdout_every_n=8):
+    """Build train_list.txt / test_list.txt under colmap_path that exclude any
+    image whose frame index falls inside a skipped demo's padded range.
+
+    Reads `<input_dir>/skip_demos.json` (per-dataset) and `global_frames_json`
+    (the same file COLMAP/preprocess use). For each skipped demo, the *padded*
+    range `[padded_start, padded_end]` (entries 2,3 of the global json tuple)
+    is treated as exclusive — any image with frame index inside [start, end]
+    inclusive is dropped. nerfbaselines' colmap loader auto-honors these files
+    (datasets/colmap.py:413).
+
+    No-op when skip_demos.json is missing or has empty `skip` list.
+    """
+    skip_path = os.path.join(input_dir, "skip_demos.json")
+    if not os.path.exists(skip_path):
+        print(f"[filter_skip_demos] {skip_path} not found, skipping split filter")
+        return
+    import json as _json
+    with open(skip_path) as f:
+        skip_data = _json.load(f)
+    skip_demos = skip_data.get("skip", []) if isinstance(skip_data, dict) else list(skip_data)
+    if not skip_demos:
+        print(f"[filter_skip_demos] skip list empty, no filtering needed")
+        return
+    if not os.path.exists(global_frames_json):
+        print(f"[filter_skip_demos] {global_frames_json} not found, cannot resolve frame ranges")
+        return
+    with open(global_frames_json) as f:
+        global_frames = _json.load(f)
+
+    # Build skipped frame ranges from padded start/end (idx 2,3). Tuples shorter
+    # than 4 fall back to il start/end (idx 0,1) for safety.
+    skipped_ranges = []
+    for d in skip_demos:
+        if d not in global_frames:
+            print(f"[filter_skip_demos] WARN: {d} listed in skip_demos.json but absent from global_frames")
+            continue
+        entry = global_frames[d]
+        lo, hi = (entry[2], entry[3]) if len(entry) >= 4 else (entry[0], entry[1])
+        skipped_ranges.append((int(lo), int(hi), d))
+
+    def _is_skipped(frame_idx):
+        for lo, hi, _name in skipped_ranges:
+            if lo <= frame_idx <= hi:
+                return True
+        return False
+
+    # Read COLMAP image names (the loader reads from sparse/0 by default,
+    # falling back to sparse — match that probe order).
+    images_dict = None
+    for sparse_sub in ("sparse/0", "sparse/1", "sparse"):
+        sparse_dir = os.path.join(colmap_path, sparse_sub)
+        if os.path.exists(os.path.join(sparse_dir, "images.bin")):
+            from nerfbaselines.datasets._colmap_utils import read_images_binary
+            images_dict = read_images_binary(os.path.join(sparse_dir, "images.bin"))
+            break
+        if os.path.exists(os.path.join(sparse_dir, "images.txt")):
+            from nerfbaselines.datasets._colmap_utils import read_images_text
+            images_dict = read_images_text(os.path.join(sparse_dir, "images.txt"))
+            break
+    if images_dict is None:
+        print(f"[filter_skip_demos] no COLMAP images.{{bin,txt}} found under {colmap_path}/sparse* — skipping")
+        return
+
+    image_names = sorted(im.name for im in images_dict.values())  # natural sort by 6-digit zero-pad
+
+    kept = []
+    dropped = []
+    unparseable = 0
+    for name in image_names:
+        stem = os.path.splitext(name)[0]
+        try:
+            frame_idx = int(stem)
+        except ValueError:
+            unparseable += 1
+            kept.append(name)  # don't drop names we can't parse
+            continue
+        if _is_skipped(frame_idx):
+            dropped.append(name)
+        else:
+            kept.append(name)
+
+    # Test holdout: every-Nth from the KEPT list (matches nerfbaselines LLFF default
+    # of every-8th when test_holdout_every_n=8).
+    test_set = set(kept[i] for i in range(0, len(kept), test_holdout_every_n)) if test_holdout_every_n > 1 else set()
+    train_list = [n for n in kept if n not in test_set]
+    test_list = [n for n in kept if n in test_set]
+
+    train_path = os.path.join(colmap_path, "train_list.txt")
+    test_path = os.path.join(colmap_path, "test_list.txt")
+    with open(train_path, "w") as f:
+        f.write("\n".join(train_list) + "\n")
+    with open(test_path, "w") as f:
+        f.write("\n".join(test_list) + "\n")
+    print(f"[filter_skip_demos] wrote {train_path} ({len(train_list)} images), {test_path} ({len(test_list)} images); "
+          f"dropped {len(dropped)} skipped-demo frames from {len(image_names)} registered "
+          f"(skipped demos: {[n for _,_,n in skipped_ranges]}, unparseable filenames: {unparseable})")
 
 
 def _write_summary(path, records):
@@ -32,10 +133,63 @@ def main():
     data_cfg = cfg['data']
 
     input_dir       = os.path.abspath(data_cfg['input_dir'])
-    nav_demo        = data_cfg.get('nav_demo', None)
+    # nav_demos_for_colmap (COLMAP-specific subset) takes precedence over the
+    # dataset-wide nav_demo classification. Falls back to data.nav_demo, then
+    # to auto-derived from <input_dir>/metadata.json.
+    nav_demo        = (
+        data_cfg.get('nav_demos_for_colmap')
+        or data_cfg.get('nav_demo', None)
+    )
     remove_list     = data_cfg.get('remove_list', None)
     colmap_dir_name = data_cfg.get('colmap_dir_name', 'scene_colmap')
     colmap_subdir   = data_cfg.get('colmap_subdir', 'colmap')
+
+    # nav_demo fallback: derive from <input_dir>/metadata.json when not set.
+    # Rich format: {"demos": {"demo_X": {"task_type": "nav"|"man", ...}}}
+    # Flat format: {"nav": ["demo_X", ...], "man": [...]}
+    if nav_demo is None:
+        meta_path = os.path.join(input_dir, "metadata.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path) as _f:
+                    _meta = json.load(_f)
+                if isinstance(_meta, dict) and 'demos' in _meta:
+                    nav_demo = [k for k, v in _meta['demos'].items()
+                                if v.get('task_type') == 'nav']
+                elif isinstance(_meta, dict) and 'nav' in _meta:
+                    nav_demo = list(_meta['nav'])
+                if nav_demo:
+                    print(f"[nav_demo] auto-derived {len(nav_demo)} from "
+                          f"metadata.json: {sorted(nav_demo)}")
+                else:
+                    print(f"[nav_demo] metadata.json has no nav demos")
+            except Exception as _e:
+                print(f"[nav_demo] failed to read {meta_path}: {_e}")
+        else:
+            print(f"[nav_demo] no metadata.json at {meta_path}")
+
+    # skip_demos.json (per-dataset, written next to merged.mp4) drops demos from
+    # the COLMAP feed entirely. Filter nav_demo by it and pass the residual list
+    # through to demo.py via --skip_demos so add_frames can also drop their
+    # frames from homo90.txt.
+    skip_demos_json = os.path.join(input_dir, "skip_demos.json")
+    skip_demos      = []
+    if os.path.exists(skip_demos_json):
+        try:
+            with open(skip_demos_json) as _f:
+                _data = json.load(_f)
+            skip_demos = list(_data.get('skip', []))
+        except Exception as _e:
+            print(f"[skip_demos] failed to read {skip_demos_json}: {_e}")
+        if skip_demos:
+            if isinstance(nav_demo, list):
+                pre = list(nav_demo)
+                nav_demo = [d for d in nav_demo if d not in set(skip_demos)]
+                dropped = sorted(set(pre) - set(nav_demo))
+                if dropped:
+                    print(f"[skip_demos] removed {dropped} from nav_demo")
+            print(f"[skip_demos] {len(skip_demos)} demos will be dropped from "
+                  f"COLMAP feed: {skip_demos}")
 
     center_crop_colmap = cfg['params'].get('center_crop_colmap', False)
     homo_overlap       = cfg['params'].get('homo_overlap', None)
@@ -74,6 +228,24 @@ def main():
     global_frames_json = os.path.join(input_dir, "global_start_end_frames.json")
     log_dir            = os.path.join(input_dir, "scene_logs", effective_colmap_dir)
     os.makedirs(log_dir, exist_ok=True)
+
+    # Wandb: do NOT init in the parent — nerfbaselines' WandbLogger does its
+    # own wandb.init() in the train subprocess. Two processes can't be
+    # attached to the same run simultaneously, so attempting to resume from
+    # the child while the parent still holds the run hangs for 90s and then
+    # fails. Instead, just set WANDB_PROJECT and WANDB_NAME via env so the
+    # child creates a run with the right project + suffixed name. Side
+    # effect: parent-side per-step timing only lands in scene_logs/summary.txt,
+    # not wandb (which is fine — gsplat training is the meaningful payload).
+    wandb_project = cfg['params'].get('wandb_project_name')
+    if wandb_project:
+        os.environ["WANDB_PROJECT"] = wandb_project
+    # Pre-load the API key so the child doesn't drop into interactive auth
+    # in tmux subshells where the parent shell's WANDB_API_KEY didn't propagate.
+    wandb_logging._ensure_wandb_api_key()
+    from datetime import datetime as _dt
+    os.environ["WANDB_NAME"] = _dt.now().strftime("%Y-%m-%d_%H%M") + "_scene_gsplat"
+    print(f"[wandb] project={wandb_project or '(auto)'} name={os.environ['WANDB_NAME']}")
 
     # Timing summary state
     step_records = []
@@ -120,6 +292,39 @@ def main():
     if 'colmap' not in skip and os.path.isdir(colmap_model_path) and any(os.scandir(colmap_model_path)):
         print(f"Skipping COLMAP: model already exists at {colmap_model_path}")
     elif 'colmap' not in skip:
+        # COLMAP feature_extractor reads masks from <colmap_out_path>/masks/
+        # using its <image_filename>.png convention (e.g. for image
+        # "000000.png" it reads "<masks_dir>/000000.png.png"). Our segmentation
+        # pipeline writes the inverted scene mask at <scene_masks>/000000.png.
+        # Synthesize the COLMAP-shaped masks/ dir as a symlink view of the
+        # canonical scene_masks/ to bridge the two conventions. Do this for
+        # both the segmentation-side scene_masks_path AND the COLMAP-side
+        # masks dir, since with homo_overlap suffix they diverge.
+        if os.path.isdir(scene_masks_path) and any(os.scandir(scene_masks_path)):
+            colmap_masks_dir = os.path.join(colmap_out_path, "masks")
+            os.makedirs(colmap_masks_dir, exist_ok=True)
+            existing = set(os.listdir(colmap_masks_dir))
+            n_added = 0
+            for fname in os.listdir(scene_masks_path):
+                if not fname.endswith(".png"):
+                    continue
+                link_name = fname + ".png"  # "000000.png" -> "000000.png.png"
+                if link_name in existing:
+                    continue
+                src = os.path.abspath(os.path.join(scene_masks_path, fname))
+                dst = os.path.join(colmap_masks_dir, link_name)
+                try:
+                    os.symlink(src, dst)
+                    n_added += 1
+                except FileExistsError:
+                    pass
+            print(f"[masks] {colmap_masks_dir}: {len(os.listdir(colmap_masks_dir))} "
+                  f"symlinks (+{n_added} new) → {scene_masks_path}")
+        else:
+            print(f"[masks] WARNING: scene_masks_path missing/empty at "
+                  f"{scene_masks_path}; COLMAP will run without masks "
+                  f"(every frame will MASK_ERROR and be skipped)")
+
         # Optional center-crop: produces merged_cropped.mp4 used in place of merged.mp4
         if center_crop_colmap:
             crop_script = os.path.join(os.path.dirname(__file__), "center_crop_video.py")
@@ -150,8 +355,24 @@ def main():
         if nav_demo is not None:
             nav_demo_str = ' '.join(nav_demo) if isinstance(nav_demo, list) else nav_demo
             colmap_cmd += f" --nav_demo {nav_demo_str}"
+        if skip_demos:
+            colmap_cmd += f" --skip_demos {' '.join(skip_demos)}"
         if remove_list is not None:
             colmap_cmd += f" --remove_list {remove_list}"
+        # add_frames window knobs (pulled into config so they're easy to tune
+        # per-dataset without touching epic-fields code)
+        pre_il_lo_offset    = cfg['params'].get('pre_il_lo_offset', 150)
+        pre_il_hi_offset    = cfg['params'].get('pre_il_hi_offset', 50)
+        frame_step          = cfg['params'].get('frame_step', 2)
+        man_frames_per_demo = cfg['params'].get('man_frames_per_demo', 4)
+        max_homo_frames     = cfg['params'].get('max_homo_frames', 1200)
+        colmap_cmd += (
+            f" --pre_il_lo_offset {pre_il_lo_offset}"
+            f" --pre_il_hi_offset {pre_il_hi_offset}"
+            f" --frame_step {frame_step}"
+            f" --man_frames_per_demo {man_frames_per_demo}"
+            f" --max_homo_frames {max_homo_frames}"
+        )
         if opt_cam:
             colmap_cmd += " --opt_cam"
         if homo_overlap is not None:
@@ -176,16 +397,35 @@ def main():
         checkpoint = cfg['params'].get('checkpoint', None)
         images_path = os.path.abspath(data_cfg.get('images_path', shared_frames_dir))
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
+
+        # Build train_list.txt / test_list.txt from skip_demos.json so frames
+        # belonging to bad demos are excluded from gsplat training. nerfbaselines'
+        # colmap loader auto-reads <colmap_path>/{train,test}_list.txt when
+        # present (datasets/colmap.py:413). Opt-out with `params.filter_skip_demos: false`.
+        if cfg['params'].get('filter_skip_demos', True):
+            _write_filtered_split_lists(
+                input_dir=input_dir,
+                colmap_path=os.path.join(colmap_out_path, colmap_subdir),
+                global_frames_json=global_frames_json,
+                test_holdout_every_n=int(cfg['params'].get('test_holdout_every_n', 8)),
+            )
+        # WANDB_PROJECT and WANDB_NAME are already in os.environ (set above);
+        # run_command's `env = os.environ.copy()` carries them to the child.
         data_arg = (
             f"{colmap_out_path}/{colmap_subdir}"
             f"#images_path={images_path}"
             f"&sampling_masks_path={scene_masks_path}"
         )
+        # Dual-log to wandb + tensorboard. nerfbaselines' WandbLogger calls
+        # wandb.init() which picks up WANDB_RUN_ID/WANDB_PROJECT/WANDB_RESUME
+        # from env (we exported these above) and joins our parent run, so
+        # render previews end up alongside the COLMAP timing entries.
         train_cmd = (
             f"nerfbaselines train "
             f"--method {method} "
             f"--data '{data_arg}' "
             f"--output {gsplat_output_dir} "
+            f"--logger wandb,tensorboard "
             f"--save-iters 5000::5000"
         )
         if num_iterations is not None:
@@ -208,7 +448,7 @@ def main():
     if 'interpolation' not in skip:
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
         interpolation_cmd = (
-            f"python3 /data/sateesh/3D-moma/gsplat/interpolate_frames_with_outlier_detection.py "
+            f"python3 /home/ec2-user/object-gsplat/interpolate_frames_with_outlier_detection.py "
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "

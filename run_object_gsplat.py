@@ -165,8 +165,13 @@ def main():
         filter_cmd += " --center-crop"
     if m.get('skip_median_filter', False):
         filter_cmd += " --skip-median-filter"
-    if m.get('reference_frame_idx'):
-        filter_cmd += f" --always-keep {m['reference_frame_idx']}"
+    if m.get('reference_frame_idx') is not None:
+        ref_name = f"{int(m['reference_frame_idx']):06d}.png"
+        filter_cmd += f" --always-keep {ref_name}"
+    if m.get('nav_stride') is not None:
+        filter_cmd += f" --nav-stride {int(m['nav_stride'])}"
+    if m.get('vggt_max_frames') is not None:
+        filter_cmd += f" --vggt-max-frames {int(m['vggt_max_frames'])}"
     if m.get('maximum_gap') is not None:
         filter_cmd += f" --maximum-gap {m['maximum_gap']}"
     if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
@@ -174,9 +179,14 @@ def main():
         filter_cmd += f" --nav_demos {nav_demos_str}"
         filter_cmd += f" --metadata_json {root}/{p['metadata_json']}"
         filter_cmd += f" --start_end_json {root}/{m['global_json']}"
-        if 'demo_names_vggt' in p:
+        # Restrict the filter's man-demo set to the same whitelist VGGT uses,
+        # so the post-filter cap (vggt_max_frames) operates on the same demo
+        # universe VGGT will register. Reads from params.demo_names_vggt
+        # (preferred) or paths.demo_names_vggt (legacy).
+        _demo_names_file = m.get('demo_names_vggt') or p.get('demo_names_vggt')
+        if _demo_names_file:
             import json as _json
-            _all_demos = _json.load(open(f"{root}/{p['demo_names_vggt']}"))
+            _all_demos = _json.load(open(f"{root}/{_demo_names_file}"))
             _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
             _man_demos = [d for d in _all_demos if d not in _nav]
             if _man_demos:
@@ -259,7 +269,8 @@ def main():
     wandb_run = wandb.init(project=wandb_project, name=wandb_name)
     wandb_run_id = wandb_run.id
     wandb.finish()
-    wandb_env = {"WANDB_RUN_ID": wandb_run_id, "WANDB_RESUME": "allow", "WANDB_PROJECT": wandb_project}
+    os.environ.pop("WANDB_SERVICE", None)
+    wandb_env = {"WANDB_RUN_ID": wandb_run_id, "WANDB_RESUME": "allow", "WANDB_PROJECT": wandb_project, "WANDB_SERVICE": ""}
     # --- Task: VGGT / Colmap ---
     if "vggt" not in skip_string:
         # Note: The original code had a tuple format issue in filter_cmd strings 
@@ -315,11 +326,15 @@ def main():
             if 'sample' in m:
                 vggt_cmd += f" --sample "
 
-            if 'reference_frame_idx' in m:
-                vggt_cmd += f" --reference_frame_idx {m['reference_frame_idx']} "
+            if m.get('reference_frame_idx') is not None:
+                ref_name = f"{int(m['reference_frame_idx']):06d}.png"
+                vggt_cmd += f" --reference_frame_idx {ref_name} "
 
             if m.get('center_crop', False):
                 vggt_cmd += " --use_center_crop"
+
+            if m.get('use_depth_maps', False):
+                vggt_cmd += " --use_depth_points"
 
             run_command(
                 vggt_cmd,
@@ -359,24 +374,52 @@ def main():
             sim3_cmd += " --use_all_frames"
         
         run_command(
-            sim3_cmd, 
-            "fastvggt", 
-            dirs['sim3_script_dir'], 
+            sim3_cmd,
+            "fastvggt",
+            dirs['sim3_script_dir'],
             log_file=os.path.join(log_dir, "05_estimate_sim3.log"),
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            extra_env=wandb_env,
         )
             
         copy_cmd2 = f"cp -r {sim3_root}/{p['aligned_subfolder']} {obj_model_root}/sparse_aligned"
-        
+
         # We can use run_command for the copy to capture any weird errors
         run_command(
-            copy_cmd2, 
-            env_cfg['conda_env'], 
-            dirs['sim3_script_dir'], 
+            copy_cmd2,
+            env_cfg['conda_env'],
+            dirs['sim3_script_dir'],
             log_file=os.path.join(log_dir, "06_copy_aligned.log"),
             cuda_visible=env_cfg['cuda_devices']
         )
-        
+
+        # --- Task: Alignment visualization (scene PCD + cameras + aligned object PCD + transformed obj cameras) ---
+        # Logs an interactive HTML and the aligned object PLY into the same wandb run.
+        viz_html_path = os.path.join(sim3_root, "viz_alignment.html")
+        aligned_ply_path = os.path.join(sim3_root, "object_aligned_sim3_pose_only.ply")
+        obj_cams_npz_path = os.path.join(sim3_root, "object_cameras_transformed_sim3_pose_only.npz")
+        if os.path.isfile(aligned_ply_path) and os.path.isfile(obj_cams_npz_path):
+            viz_cmd = (
+                f"python3 sim3_utils/plot_sparse_model.py "
+                f"--model_path {scene_colmap_dir} "
+                f"--extra_pcd {aligned_ply_path} "
+                f"--extra_cameras {obj_cams_npz_path} "
+                f"--output {viz_html_path} "
+                f"--outlier_percentile 99 "
+                f"--scene_label Scene "
+            )
+            run_command(
+                viz_cmd,
+                "fastvggt",
+                dirs['sim3_script_dir'],
+                log_file=os.path.join(log_dir, "06b_viz_alignment.log"),
+                cuda_visible=env_cfg['cuda_devices'],
+                extra_env=wandb_env,
+            )
+        else:
+            print(f"[run_object_gsplat] skipping viz step — missing artifacts "
+                  f"({aligned_ply_path} or {obj_cams_npz_path} not found).")
+
     # --- Task: Simple Trainer (Using Aligned Path) ---
     if "gsplat" not in skip_string:
         if "sim3" in skip_string:

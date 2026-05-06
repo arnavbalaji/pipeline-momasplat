@@ -15,6 +15,7 @@ Usage:
 """
 import argparse
 import json
+import random
 import shutil
 import sys
 from collections import defaultdict
@@ -60,6 +61,7 @@ def build_config(root, object_index, iou, viewpoint, nav, demo_names_file,
                  has_intrinsics, max_steps, use_ba, center_crop, max_reproj_error,
                  cuda_devices, skip, wandb_project, reference_frame_idx=None,
                  il_frames_subdir="il_frames_padded", suffix_extra="",
+                 run_suffix_token="", vggt_max_frames=None, nav_stride=None,
                  disable_demo_filter=False):
     paths = {
         "root_dir": str(root),
@@ -75,7 +77,7 @@ def build_config(root, object_index, iou, viewpoint, nav, demo_names_file,
         "iou_threshold": iou,
         "skip": skip,
         "use_ba": bool(use_ba),
-        "suffix": f"_{viewpoint}{suffix_extra}",
+        "suffix": f"_{viewpoint}{suffix_extra}{run_suffix_token}",
         "center_crop": bool(center_crop),
         "nav_demo": list(nav),
         "max_reproj_error": max_reproj_error,
@@ -85,6 +87,10 @@ def build_config(root, object_index, iou, viewpoint, nav, demo_names_file,
     }
     if reference_frame_idx is not None:
         params["reference_frame_idx"] = reference_frame_idx
+    if vggt_max_frames is not None:
+        params["vggt_max_frames"] = int(vggt_max_frames)
+    if nav_stride is not None:
+        params["nav_stride"] = int(nav_stride)
 
     cfg = {"base": "base_obj_config.yaml", "paths": paths, "params": params}
     if cuda_devices is not None:
@@ -97,7 +103,26 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root-dir", required=True)
     p.add_argument("--object-index", required=True, type=int)
-    p.add_argument("--iou-thresholds", nargs="+", type=float, default=[0.7, 0.8])
+    p.add_argument("--config", default=None,
+                   help="Optional unified-config YAML to read params.iou_thresholds from. "
+                        "CLI --iou-thresholds overrides if explicitly passed.")
+    p.add_argument("--iou-thresholds", nargs="+", type=float, default=None,
+                   help="IoU thresholds to sweep. If omitted, falls back to params.iou_thresholds "
+                        "in --config, else [0.7, 0.8].")
+    p.add_argument("--num-subsets", type=int, default=None,
+                   help="Number of random man-demo subsets to emit (default mode). "
+                        "Falls back to params.num_subsets in --config, else 3.")
+    p.add_argument("--subset-size", type=int, default=None,
+                   help="Size of each random subset (man demos only; nav is unioned in). "
+                        "Falls back to params.subset_size in --config, else 20.")
+    p.add_argument("--seed", type=int, default=None,
+                   help="RNG seed for subset sampling. Falls back to params.subset_seed, else 42.")
+    p.add_argument("--by-viewpoint", action="store_true",
+                   help="Use legacy per-viewpoint grouping instead of random subsets.")
+    p.add_argument("--run-suffix", default=None,
+                   help="String appended to the per-config suffix and config filename so a new "
+                        "sweep writes to fresh output dirs without clobbering an earlier sweep. "
+                        "Falls back to params.run_suffix in --config. Example: 'with_reference_frame'.")
     p.add_argument("--max-steps", type=int, default=60000)
     p.add_argument("--max-reproj-error", type=float, default=50)
     p.add_argument("--use-ba", dest="use_ba", action="store_true", default=True)
@@ -125,6 +150,41 @@ def main():
     if not root.exists():
         sys.exit(f"root_dir does not exist: {root}")
 
+    cfg_params = {}
+    if args.config:
+        cfg_path = Path(args.config).resolve()
+        if not cfg_path.exists():
+            sys.exit(f"--config not found: {cfg_path}")
+        cfg_data = yaml.safe_load(open(cfg_path)) or {}
+        cfg_params = cfg_data.get("params") or {}
+        print(f"[gen] Loaded params from {cfg_path}")
+
+    def _resolve(cli_val, key, default):
+        if cli_val is not None:
+            return cli_val
+        if key in cfg_params and cfg_params[key] is not None:
+            return cfg_params[key]
+        return default
+
+    args.iou_thresholds = (
+        [float(x) for x in args.iou_thresholds]
+        if args.iou_thresholds is not None
+        else [float(x) for x in _resolve(None, "iou_thresholds", [0.7, 0.8])]
+    )
+    args.num_subsets = int(_resolve(args.num_subsets, "num_subsets", 3))
+    args.subset_size = int(_resolve(args.subset_size, "subset_size", 20))
+    args.seed = int(_resolve(args.seed, "subset_seed", 42))
+    args.run_suffix = _resolve(args.run_suffix, "run_suffix", "") or ""
+    cfg_vggt_max_frames = cfg_params.get("vggt_max_frames")
+    cfg_nav_stride = cfg_params.get("nav_stride")
+    if args.run_suffix and not args.run_suffix.startswith("_"):
+        run_suffix_token = f"_{args.run_suffix}"
+    else:
+        run_suffix_token = args.run_suffix  # already starts with "_" or is ""
+    print(f"[gen] iou_thresholds={args.iou_thresholds}  "
+          f"num_subsets={args.num_subsets}  subset_size={args.subset_size}  seed={args.seed}  "
+          f"mode={'by-viewpoint' if args.by_viewpoint else 'random-subsets'}")
+
     metadata_path = root / "metadata.json"
     if not metadata_path.exists():
         sys.exit(f"metadata.json not found at {metadata_path}\n"
@@ -144,14 +204,41 @@ def main():
     if not man:
         sys.exit("[gen] ERROR: no man demos available after skip filter.")
 
+    # Group man demos by viewpoint first — we always sample within a viewpoint
+    # (mixed-viewpoint VGGT runs produce broken geometry per the empirical
+    # findings in the run-object-gsplat skill).
     if view_of:
-        by_view = defaultdict(list)
+        man_by_view = defaultdict(list)
         for d in man:
-            by_view[view_of.get(d, "default")].append(d)
-        by_view = dict(by_view)
+            man_by_view[view_of.get(d, "default")].append(d)
+        man_by_view = dict(man_by_view)
     else:
         print("[gen] No per-demo viewpoint info in metadata; bundling all man demos as one viewpoint 'all'.")
-        by_view = {"all": man}
+        man_by_view = {"all": man}
+
+    if args.by_viewpoint:
+        # Legacy mode: one config per viewpoint, all demos in that viewpoint.
+        by_view = man_by_view
+    else:
+        # Default: per-viewpoint × num_subsets random samples of subset_size demos.
+        by_view = {}
+        rng = random.Random(args.seed)
+        for v, vdemos in man_by_view.items():
+            if not vdemos:
+                continue
+            k = min(args.subset_size, len(vdemos))
+            if k < args.subset_size:
+                print(f"[gen]   {v}: only {len(vdemos)} man demos — clamping subset_size to {k}")
+            for i in range(1, args.num_subsets + 1):
+                # Salt the seed by viewpoint name so subsets per view are independent
+                # but reproducible. Different viewpoints draw different demos.
+                v_rng = random.Random(f"{args.seed}|{v}|{i}")
+                sample = sorted(v_rng.sample(vdemos, k))
+                by_view[f"{v}_subset{i}"] = sample
+        print(f"[gen] Per-viewpoint random subsets (seed={args.seed}, size={args.subset_size}, "
+              f"n_per_view={args.num_subsets}):")
+        for name, demos in by_view.items():
+            print(f"[gen]   {name}: {demos}")
 
     print(f"[gen] Nav demos: {nav}")
     for view, demos in by_view.items():
@@ -168,23 +255,73 @@ def main():
     else:
         print(f"[gen] Kept existing {base_dst} (use --force to overwrite)")
 
-    # Load resolved reference indices if present, to inject params.reference_frame_idx per viewpoint.
-    ref_path = Path(args.reference_indices) if args.reference_indices else (root / ".reference_indices_per_view.json")
+    # Reference-frame resolution order (highest to lowest):
+    #   1. --reference-indices <path> on CLI: explicit JSON override
+    #   2. params.reference_frames in --config (a {view: global_frame} map)
+    #   3. <root>/.reference_indices_per_view.json (resolver output)
+    #   4. None (configs omit reference_frame_idx; VGGT picks its internal default)
     refs_by_view = {}
-    if ref_path.exists():
-        try:
-            ref_data = json.load(open(ref_path))
-            for view, rec in ref_data.items():
-                gf = rec.get("global_frame")
-                if gf:
-                    refs_by_view[view] = gf
-            print(f"[gen] Loaded {len(refs_by_view)} resolved reference frames from {ref_path}: {refs_by_view}")
-        except Exception as e:
-            print(f"[gen] WARNING: failed to read {ref_path}: {e}")
+    if args.reference_indices:
+        ref_path = Path(args.reference_indices)
+        if not ref_path.exists():
+            sys.exit(f"--reference-indices not found: {ref_path}")
+        ref_data = json.load(open(ref_path))
+        for view, rec in ref_data.items():
+            gf = rec.get("global_frame") if isinstance(rec, dict) else rec
+            if gf is not None:
+                refs_by_view[view] = int(gf)
+        print(f"[gen] Loaded reference frames from --reference-indices {ref_path}: {refs_by_view}")
+    elif cfg_params.get("reference_frames"):
+        local_se_path = root / "start_end_frames.json"
+        global_se_path = root / "global_start_end_frames.json"
+        local_se = json.load(open(local_se_path)) if local_se_path.exists() else None
+        global_se = json.load(open(global_se_path)) if global_se_path.exists() else None
+        for v, entry in cfg_params["reference_frames"].items():
+            if entry is None:
+                continue
+            if isinstance(entry, dict):
+                demo = entry.get("demo")
+                local_frame = entry.get("local_frame")
+                if demo is None or local_frame is None:
+                    sys.exit(f"[gen] reference_frames[{v}] dict must have 'demo' and 'local_frame' keys; got {entry}")
+                if local_se is None or global_se is None:
+                    sys.exit(f"[gen] need both start_end_frames.json and global_start_end_frames.json under {root} "
+                             f"to convert local→global; missing files for reference_frames[{v}].")
+                if demo not in global_se or demo not in local_se:
+                    sys.exit(f"[gen] reference_frames[{v}].demo={demo!r} not found in start_end_frames JSON(s).")
+                offset = int(global_se[demo][0]) - int(local_se[demo][0])
+                refs_by_view[str(v)] = int(local_frame) + offset
+            else:
+                refs_by_view[str(v)] = int(entry)
+        print(f"[gen] Loaded reference frames from --config params.reference_frames: {refs_by_view}")
     else:
-        print(f"[gen] No reference_indices file at {ref_path} — configs will omit reference_frame_idx.")
+        auto_path = root / ".reference_indices_per_view.json"
+        if auto_path.exists():
+            try:
+                ref_data = json.load(open(auto_path))
+                for view, rec in ref_data.items():
+                    gf = rec.get("global_frame") if isinstance(rec, dict) else None
+                    if gf:
+                        refs_by_view[view] = int(gf)
+                print(f"[gen] Auto-loaded {len(refs_by_view)} reference frames from {auto_path}: {refs_by_view}")
+            except Exception as e:
+                print(f"[gen] WARNING: failed to read {auto_path}: {e}")
+        else:
+            print(f"[gen] No reference frames specified (CLI / config / {auto_path.name}) — "
+                  f"configs will omit reference_frame_idx.")
 
-    wandb_project = args.wandb_project or root.name
+    # Resolution order for wandb project:
+    #   1. --wandb-project on CLI (explicit override)
+    #   2. params.wandb_project_name in --config + "_obj_gsplat" suffix
+    #      (keeps obj-gsplat runs in their own project, separate from seg/scene
+    #      which use the un-suffixed name from unified_config.yaml)
+    #   3. fallback: basename of root_dir
+    if args.wandb_project:
+        wandb_project = args.wandb_project
+    elif cfg_params.get("wandb_project_name"):
+        wandb_project = f"{cfg_params['wandb_project_name']}_obj_gsplat"
+    else:
+        wandb_project = root.name
     print(f"[gen] wandb_project: {wandb_project}")
 
     intrinsics_path = root / "intrinsics.json"
@@ -194,6 +331,14 @@ def main():
         print(f"[gen] {intrinsics_path} not present — wrote DEFAULT_INTRINSICS fallback "
               f"({DEFAULT_INTRINSICS}). Replace with the actual cam calibration if known.")
     has_intrinsics = True
+
+    def _resolve_ref(view_key):
+        # Match exact key first; fall back to stripping "_subset<N>" so a unified-config
+        # entry keyed on the base viewpoint ("view1") applies to every subset of it.
+        if view_key in refs_by_view:
+            return refs_by_view[view_key]
+        base = view_key.split("_subset")[0]
+        return refs_by_view.get(base)
 
     written_configs = []
     for view, demos in by_view.items():
@@ -213,7 +358,7 @@ def main():
 
         for iou in args.iou_thresholds:
             iou_tag = f"{int(round(iou * 100)):03d}"   # 0.7 -> "070", 0.75 -> "075"
-            cfg_name = f"obj_config_obj{args.object_index}_{view}_iou{iou_tag}.yaml"
+            cfg_name = f"obj_config_obj{args.object_index}_{view}{run_suffix_token}_iou{iou_tag}.yaml"
             cfg_path = configs_dir / cfg_name
 
             if cfg_path.exists() and not args.force:
@@ -230,14 +375,17 @@ def main():
                 cuda_devices=args.cuda_devices,
                 skip=args.skip,
                 wandb_project=wandb_project,
-                reference_frame_idx=refs_by_view.get(view),
+                reference_frame_idx=_resolve_ref(view),
+                run_suffix_token=run_suffix_token,
+                vggt_max_frames=cfg_vggt_max_frames,
+                nav_stride=cfg_nav_stride,
             )
             write_yaml(cfg_path, cfg)
             written_configs.append(cfg_path)
             print(f"[gen] Wrote {cfg_path}")
 
             if args.test:
-                test_cfg_name = f"obj_config_obj{args.object_index}_{view}_iou{iou_tag}_test.yaml"
+                test_cfg_name = f"obj_config_obj{args.object_index}_{view}{run_suffix_token}_iou{iou_tag}_test.yaml"
                 test_cfg_path = configs_dir / test_cfg_name
                 if test_cfg_path.exists() and not args.force:
                     print(f"[gen] Kept existing {test_cfg_path}")
@@ -252,7 +400,10 @@ def main():
                         cuda_devices=args.cuda_devices,
                         skip=args.skip,
                         wandb_project=wandb_project,
-                        reference_frame_idx=refs_by_view.get(view),
+                        reference_frame_idx=_resolve_ref(view),
+                        run_suffix_token=run_suffix_token,
+                        vggt_max_frames=cfg_vggt_max_frames,
+                        nav_stride=cfg_nav_stride,
                         il_frames_subdir=f"il_frames_padded_test_{view}",
                         suffix_extra="_test",
                     )
@@ -260,7 +411,16 @@ def main():
                     written_configs.append(test_cfg_path)
                     print(f"[gen] Wrote {test_cfg_path} (test, points at il_frames_padded_test_{view}/)")
 
-    # Always emit a combined "all_views" config (one per IoU) that unions all man demos + nav.
+    # In random-subsets mode the subsets are themselves cross-viewpoint samples,
+    # so the combined "all_views" config is redundant.
+    if not args.by_viewpoint:
+        print(f"\n[gen] Done. {len(written_configs)} configs ready under {configs_dir}/")
+        print("[gen] Launch them with:")
+        for p in written_configs:
+            print(f"  python run_object_gsplat.py --config {p}")
+        return
+
+    # Per-viewpoint mode: also emit a combined "all_views" config (one per IoU).
     all_man_demos = []
     for view, demos in by_view.items():
         all_man_demos.extend(demos)
@@ -276,7 +436,7 @@ def main():
 
     for iou in args.iou_thresholds:
         iou_tag = f"{int(round(iou * 100)):03d}"
-        cfg_name = f"obj_config_obj{args.object_index}_all_views_iou{iou_tag}.yaml"
+        cfg_name = f"obj_config_obj{args.object_index}_all_views{run_suffix_token}_iou{iou_tag}.yaml"
         cfg_path = configs_dir / cfg_name
         if cfg_path.exists() and not args.force:
             print(f"[gen] Kept existing {cfg_path}")
@@ -292,13 +452,16 @@ def main():
             skip=args.skip,
             wandb_project=wandb_project,
             reference_frame_idx=None,  # no single resolved ref makes sense across viewpoints
+            run_suffix_token=run_suffix_token,
+            vggt_max_frames=cfg_vggt_max_frames,
+            nav_stride=cfg_nav_stride,
         )
         write_yaml(cfg_path, cfg)
         written_configs.append(cfg_path)
         print(f"[gen] Wrote {cfg_path} (combined all-viewpoints)")
 
         if args.test:
-            test_cfg_name = f"obj_config_obj{args.object_index}_all_views_iou{iou_tag}_test.yaml"
+            test_cfg_name = f"obj_config_obj{args.object_index}_all_views{run_suffix_token}_iou{iou_tag}_test.yaml"
             test_cfg_path = configs_dir / test_cfg_name
             if test_cfg_path.exists() and not args.force:
                 print(f"[gen] Kept existing {test_cfg_path}")
@@ -316,6 +479,9 @@ def main():
                     reference_frame_idx=None,
                     il_frames_subdir="il_frames_padded_test_all_views",
                     suffix_extra="_test",
+                    run_suffix_token=run_suffix_token,
+                    vggt_max_frames=cfg_vggt_max_frames,
+                    nav_stride=cfg_nav_stride,
                 )
                 write_yaml(test_cfg_path, test_cfg)
                 written_configs.append(test_cfg_path)

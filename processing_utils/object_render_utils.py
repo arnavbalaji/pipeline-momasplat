@@ -9,7 +9,7 @@ Used by: render_object_train_set.py, render_and_paste_object.py, test_object_gsp
 """
 
 import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
+sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
 
 import os
 

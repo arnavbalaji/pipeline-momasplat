@@ -83,10 +83,11 @@ def sample_uniform(files, n):
     return [_frame_num(files[i]) for i in idxs]
 
 
-def _load_skip_demos():
-    """Read repo-root skip_demos.json (populated by user post-segmentation
-    inspection). Returns a set of demo names to hide from the click app."""
-    skip_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+def _load_skip_demos(data_dir):
+    """Read per-dataset skip_demos.json from the processed dataset dir
+    (parent of `il_frames_padded`). Returns a set of demo names to hide
+    from the click app."""
+    skip_path = os.path.join(os.path.dirname(os.path.abspath(data_dir)),
                              "skip_demos.json")
     if not os.path.exists(skip_path):
         return set()
@@ -99,7 +100,7 @@ def _load_skip_demos():
 
 
 def discover_demos(data_dir):
-    skip = _load_skip_demos()
+    skip = _load_skip_demos(data_dir)
     if skip:
         print(f"[skip_demos] hiding from click app: {sorted(skip)}")
     out = []
@@ -266,6 +267,12 @@ body {
 }
 .label-custom:focus { border-color: #63b3ed; }
 
+.locked-label {
+  font-size: 13px; font-weight: 600; padding: 5px 7px;
+  background: #1a1a2e; border-radius: 5px; margin-bottom: 4px;
+  letter-spacing: 0.2px;
+}
+
 .points-list { margin-top: 6px; }
 .point-row {
   display: flex; align-items: center; gap: 8px;
@@ -412,12 +419,14 @@ const PALETTE = [
 ];
 const HIT_RADIUS = 8;          // canvas-px hit radius for picking points
 
-// state[demoId] = { sampled_frames:[int], selected_frame:int, objects:[{id,label,points:[{x,y,label}]}] }
+// state[demoId] = { sampled_frames:[int], selected_frame:int, objects:[{id,label,label_idx,component_name,points:[{x,y,label}]}] }
 let state         = {};
 let reverseMapping = {};
 let labelToId      = {};
 let knownLabels   = [];
 let outputPath    = "";
+let lockedObjects = false;
+let componentList = [];   // [{idx, label_idx, label_name, component_name, display_label}]
 
 let currentDemo    = null;
 let selectedObjIdx = null;
@@ -438,6 +447,13 @@ fetch('/api/state').then(r => r.json()).then(data => {
   knownLabels    = Array.from(new Set(Object.values(reverseMapping)));
   knownLabels.sort();
   outputPath     = data.output_path || "";
+  lockedObjects  = !!data.locked_objects;
+  componentList  = data.component_list || [];
+  if (lockedObjects) {
+    document.getElementById('add-obj-btn').style.display = 'none';
+    document.getElementById('hint-banner').textContent =
+      'Pick a component on the right, then click in the image to add points';
+  }
   document.getElementById('quit-path').textContent = outputPath;
   renderDemoList(data.demo_ids);
   if (data.demo_ids.length > 0) selectDemo(data.demo_ids[0]);
@@ -455,6 +471,12 @@ function renderDemoList(ids) {
 
 function demoIsValid(id) {
   const d = state[id]; if (!d || !d.objects || d.objects.length === 0) return false;
+  if (lockedObjects) {
+    // Locked mode pre-populates every component, but the user is allowed to
+    // leave specific components un-clicked for a demo (SAM2 just skips them).
+    // A demo is "complete" once at least one component has positive points.
+    return d.objects.some(o => objIsValid(o));
+  }
   return d.objects.every(o => objIsValid(o));
 }
 
@@ -574,9 +596,15 @@ function selectFrame(fn) {
   if (!currentDemo) return;
   const demo = state[currentDemo];
   if (demo.selected_frame === fn) return;
-  if (demo.objects && demo.objects.length > 0) {
-    if (!confirm(`Switch to frame ${fn}? Existing objects/points for this demo will be cleared.`)) return;
-    demo.objects = [];
+  const hasPts = (demo.objects || []).some(o => (o.points || []).length > 0);
+  if (hasPts) {
+    if (!confirm(`Switch to frame ${fn}? Existing points for this demo will be cleared.`)) return;
+    if (lockedObjects) {
+      // Keep the locked component rows; just drop the points.
+      demo.objects.forEach(o => { o.points = []; });
+    } else {
+      demo.objects = [];
+    }
     selectedObjIdx = null;
   }
   demo.selected_frame = fn;
@@ -760,19 +788,50 @@ canvas.addEventListener('mouseleave', () => {
   if (dragPoint) { dragPoint = null; renderObjList(); }
 });
 
+function colorForObj(obj) {
+  // Locked mode: components of the same parent label share a color so
+  // hybrid groupings are visually obvious. Free mode: color by obj.id as
+  // before (one color per object).
+  const key = lockedObjects && obj.label_idx !== undefined
+    ? obj.label_idx
+    : (parseInt(obj.id) || 0);
+  return PALETTE[Math.abs(key) % PALETTE.length];
+}
+
 function renderObjList() {
   const el = document.getElementById('obj-list');
   if (!currentDemo || !state[currentDemo]) { el.innerHTML = ''; return; }
   const objs = state[currentDemo].objects;
   el.innerHTML = objs.map((obj, i) => {
-    const color = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
+    const color = colorForObj(obj);
     const isSel = i === selectedObjIdx;
-    const isOther = obj.label && !knownLabels.includes(obj.label);
     const pts = obj.points || [];
     const pos = pts.filter(p => p.label === 1).length;
     const neg = pts.filter(p => p.label === 0).length;
     const okPos = pos >= 1;
     const summary = `<span class="${okPos?'ok':'err'}">${pos} pos</span> · <span>${neg} neg</span>`;
+
+    if (lockedObjects) {
+      return `
+        <div class="obj-card${isSel?' selected':''}" id="oc-${i}" onclick="selectObj(${i})"
+             style="border-left-color:${color}">
+          <div class="card-top">
+            <span class="obj-id">ID ${obj.id}</span>
+          </div>
+          <div class="locked-label" style="color:${color}">${escHtml(obj.label || '')}</div>
+          <div class="points-list">
+            ${pts.map((p, pi) => `
+              <div class="point-row">
+                <span class="point-dot ${p.label===1?'pos':'neg'}"></span>
+                <span class="point-coord">${p.label===1?'+':'−'} (${p.x.toFixed(1)}, ${p.y.toFixed(1)})</span>
+                <button class="del-btn" onclick="deletePoint(event,${i},${pi})" title="Delete point">&#x2715;</button>
+              </div>`).join('')}
+          </div>
+          <div class="summary">${summary}</div>
+        </div>`;
+    }
+
+    const isOther = obj.label && !knownLabels.includes(obj.label);
     return `
       <div class="obj-card${isSel?' selected':''}" id="oc-${i}" onclick="selectObj(${i})"
            style="border-left-color:${color}">
@@ -929,7 +988,10 @@ function buildSavePayload() {
     }
     if (any) out[demoId] = entry;
   }
-  if (Object.keys(labelMap).length > 0) {
+  // Locked mode: the canonical label_mapping.json is owned by the seg
+  // pipeline (label_name → label_idx, not component_name → comp_idx),
+  // so don't echo a frontend-derived mapping back from here.
+  if (!lockedObjects && Object.keys(labelMap).length > 0) {
     out.__label_mapping__ = labelMap;
   }
   return out;
@@ -1032,6 +1094,13 @@ OUTPUT_CLICKS_JSON = None
 MAPPING            = {}
 REVERSE_MAPPING    = {}
 
+# Optional pre-declared objects schema. When set, the UI locks the per-demo
+# object list to this list (no typing, no add/remove) and pre-populates each
+# component as a fixed row. See _load_objects_decl() for the shape of
+# OBJECTS_DECL / COMPONENT_LIST.
+OBJECTS_DECL    = []   # [{name, components}]  (raw schema)
+COMPONENT_LIST  = []   # [{idx, label_idx, label_name, component_name, display_label}]
+
 _state_cache = None
 
 # SAM2 interactive predictor + image embedding cache
@@ -1082,6 +1151,78 @@ def _parse_saved_clicks(val):
     return pts
 
 
+def _load_objects_decl(path):
+    """Read objects.json and return (raw_decl, flat_component_list).
+
+    raw_decl: [{name, components: [str, ...]}, ...]
+    flat:     [{idx, label_idx, label_name, component_name, display_label}, ...]
+              `idx` = sequential SAM2 obj id; `display_label` is what the UI
+              renders as the locked label (label_name when the parent has 1
+              component, else "label_name: component_name").
+    """
+    with open(path) as f:
+        decl = json.load(f)
+    if isinstance(decl, dict) and 'objects' in decl:
+        decl = decl['objects']
+    if not isinstance(decl, list) or not decl:
+        raise ValueError(f"{path}: expected non-empty list of objects")
+    flat = []
+    next_id = 0
+    for j, obj in enumerate(decl):
+        if 'name' not in obj or 'components' not in obj:
+            raise ValueError(f"{path}: objects[{j}] needs 'name' and 'components'")
+        comps = obj['components']
+        for cn in comps:
+            display = obj['name'] if len(comps) == 1 else f"{obj['name']}: {cn}"
+            flat.append({
+                'idx': next_id,
+                'label_idx': j,
+                'label_name': obj['name'],
+                'component_name': cn,
+                'display_label': display,
+            })
+            next_id += 1
+    return decl, flat
+
+
+def _component_template():
+    """Fresh per-demo objects list seeded from COMPONENT_LIST (no points)."""
+    return [
+        {
+            'id': str(c['idx']),
+            'label': c['display_label'],
+            'label_idx': c['label_idx'],
+            'component_name': c['component_name'],
+            'points': [],
+        }
+        for c in COMPONENT_LIST
+    ]
+
+
+def _apply_locked_schema(demo_objects):
+    """Reconcile a demo's saved objects list with COMPONENT_LIST.
+
+    Preserves any saved points keyed by component idx, fills in missing
+    components from the template, and drops any saved entries with ids
+    outside the declared component range.
+    """
+    if not COMPONENT_LIST:
+        return demo_objects
+    saved_by_id = {str(o.get('id')): o for o in (demo_objects or [])}
+    out = []
+    for c in COMPONENT_LIST:
+        cid = str(c['idx'])
+        prev = saved_by_id.get(cid)
+        out.append({
+            'id': cid,
+            'label': c['display_label'],
+            'label_idx': c['label_idx'],
+            'component_name': c['component_name'],
+            'points': (prev or {}).get('points', []),
+        })
+    return out
+
+
 def build_initial_state():
     state = {}
     for demo_id, frames in discover_demos(DATA_DIR):
@@ -1121,6 +1262,11 @@ def build_initial_state():
                     "label": label,
                     "points": pts,
                 })
+    # Lock to declared schema: pre-populate components for every demo and
+    # reconcile any saved points by component idx.
+    if COMPONENT_LIST:
+        for demo_id in state:
+            state[demo_id]["objects"] = _apply_locked_schema(state[demo_id]["objects"])
     return state
 
 
@@ -1148,6 +1294,9 @@ def api_state():
         "reverse_mapping": REVERSE_MAPPING,
         "label_to_id": MAPPING,
         "output_path": OUTPUT_CLICKS_JSON,
+        "objects_decl": OBJECTS_DECL,
+        "component_list": COMPONENT_LIST,
+        "locked_objects": bool(COMPONENT_LIST),
     })
 
 
@@ -1247,6 +1396,7 @@ def api_quit():
 # ---------------------------------------------------------------------------
 def main():
     global DATA_DIR, OUTPUT_CLICKS_JSON, MAPPING, REVERSE_MAPPING, PREDICTOR
+    global OBJECTS_DECL, COMPONENT_LIST
 
     parser = argparse.ArgumentParser(description="Manual Clicks Web App")
     parser.add_argument("--data_dir", required=True,
@@ -1256,6 +1406,11 @@ def main():
                              "(default: {data_dir}/start_clicks.json)")
     parser.add_argument("--mapping_json", default=None,
                         help="Optional mapping JSON {class_name: id_str}")
+    parser.add_argument("--objects_json", default=None,
+                        help="Optional objects.json declaring final labels and "
+                             "their components ([{name, components: [...]}, ...]). "
+                             "When present, the UI locks the per-demo object "
+                             "list to the declared components (no typing).")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--sam2_ckpt", default="/home/ec2-user/sam2-momasplat/checkpoints/sam2.1_hiera_large.pt")
     parser.add_argument("--sam2_cfg", default="configs/sam2.1/sam2.1_hiera_l.yaml")
@@ -1278,6 +1433,22 @@ def main():
             print(f"Mapping     : {sidecar_mapping} (auto-loaded sidecar)")
         except Exception as e:
             print(f"[mapping] failed to read {sidecar_mapping}: {e}")
+
+    # Objects schema: --objects_json arg > sidecar objects.json next to
+    # start_clicks.json > empty (legacy free-typing UI).
+    sidecar_objects = os.path.join(os.path.dirname(os.path.abspath(OUTPUT_CLICKS_JSON)), "objects.json")
+    objects_path = args.objects_json or (sidecar_objects if os.path.exists(sidecar_objects) else None)
+    if objects_path:
+        try:
+            OBJECTS_DECL, COMPONENT_LIST = _load_objects_decl(objects_path)
+            print(f"Objects     : {objects_path} "
+                  f"({len(OBJECTS_DECL)} labels, {len(COMPONENT_LIST)} components)")
+            for c in COMPONENT_LIST:
+                print(f"   id={c['idx']}  label={c['label_name']}  "
+                      f"component={c['component_name']}")
+        except Exception as e:
+            print(f"[objects] failed to read {objects_path}: {e}")
+            OBJECTS_DECL, COMPONENT_LIST = [], []
 
     print(f"Data dir    : {DATA_DIR}")
     print(f"Output JSON : {OUTPUT_CLICKS_JSON}")

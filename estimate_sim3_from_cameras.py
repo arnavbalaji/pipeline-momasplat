@@ -18,6 +18,37 @@ from scipy.spatial.transform import Rotation as R_scipy
 from scipy.optimize import least_squares
 from typing import List, Tuple
 
+try:
+    import wandb
+    _WANDB_AVAILABLE = True
+except ImportError:
+    _WANDB_AVAILABLE = False
+
+
+def _maybe_init_wandb(logger):
+    """Resume the parent run when run_object_gsplat propagated WANDB_RUN_ID."""
+    if not _WANDB_AVAILABLE or not os.environ.get("WANDB_RUN_ID"):
+        return None
+    if wandb.run is not None:
+        return wandb.run
+    try:
+        return wandb.init(
+            project=os.environ.get("WANDB_PROJECT", "3dmoma_pipeline"),
+            id=os.environ["WANDB_RUN_ID"],
+            resume="allow",
+        )
+    except Exception as e:
+        logger.warning(f"wandb.init failed ({e}); continuing without wandb.")
+        return None
+
+
+def _log_to_wandb(logger, payload):
+    if _WANDB_AVAILABLE and wandb.run is not None:
+        try:
+            wandb.log(payload)
+        except Exception as e:
+            logger.warning(f"wandb.log failed ({e}); continuing.")
+
 # --- Robust Parameters ---
 MIN_SAMPLES = 4
 HUBER_THRESHOLD = 1.0
@@ -61,6 +92,17 @@ def parse_args():
     parser.add_argument("--start_end_frame_json", type=str, required=True, help="Path to global start/end frame JSON.")
     parser.add_argument("--nav_demo", type=str, nargs="+", required=True, help="Navigation demo name(s) for filtering frames. If multiple, the one with the most common frames is used.")
     parser.add_argument("--use_all_frames", action='store_true', help="If set, use all common frames without filtering.")
+    parser.add_argument("--filter_pose_outliers", action='store_true',
+                        help="After the initial Sim(3) fit, drop pose pairs whose camera-center "
+                             "residual exceeds a z-score threshold and re-fit on the inliers.")
+    parser.add_argument("--pose_outlier_zscore", type=float, default=2.0,
+                        help="Z-score threshold for pose outlier rejection (default: 2.0).")
+    parser.add_argument("--pose_outlier_min_inliers", type=int, default=10,
+                        help="Minimum inlier count required for the second-pass refit (default: 10). "
+                             "If filtering would drop below this, the original fit is kept.")
+    parser.add_argument("--exclude_frames", nargs="*", default=[],
+                        help="Explicit frame filenames to drop from sim3 (e.g. '001131.png 001133.png'). "
+                             "Applied BEFORE the initial fit, so the result is fitted only on the surviving poses.")
     return parser.parse_args()
 
 def write_aligned_colmap_model(args, sim3_path: str, logger):
@@ -429,10 +471,30 @@ def log_alignment_metrics(s, R, t, pts_obj, pts_scene, X_obj_pts, X_scene_pts, l
     logger.info(f"Scale: {s:.6f}  |  Translation: {t}")
     logger.info(f"Mean Camera Center Error: {pos_err.mean():.4f}")
     logger.info(f"Median Camera Center Error: {np.median(pos_err):.4f}")
+
+    metrics = {
+        "sim3/scale": float(s),
+        "sim3/translation_norm": float(np.linalg.norm(t)),
+        "sim3/n_camera_pairs": int(len(pos_err)),
+        "sim3/camera_center_err_mean": float(pos_err.mean()),
+        "sim3/camera_center_err_median": float(np.median(pos_err)),
+        "sim3/camera_center_err_max": float(pos_err.max()),
+        "sim3/camera_center_err_rms": float(np.sqrt(np.mean(pos_err ** 2))),
+    }
+
     if X_obj_pts.size > 0:
         point_residuals = compute_point_residuals(X_obj_pts, X_scene_pts, s, R, t)
         logger.info(f"\n--- Model Fidelity ({len(point_residuals)} 3D point pairs) ---")
         logger.info(f"RMS: {np.sqrt(np.mean(point_residuals**2)):.6f}  Mean: {point_residuals.mean():.6f}  Median: {np.median(point_residuals):.6f}")
+        metrics.update({
+            "sim3/n_point_pairs": int(len(point_residuals)),
+            "sim3/point_err_mean": float(point_residuals.mean()),
+            "sim3/point_err_median": float(np.median(point_residuals)),
+            "sim3/point_err_max": float(point_residuals.max()),
+            "sim3/point_err_rms": float(np.sqrt(np.mean(point_residuals ** 2))),
+        })
+
+    _log_to_wandb(logger, metrics)
     return pts_transformed, pos_err
 
 
@@ -476,6 +538,8 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     logger = setup_logger(args.out_dir)
 
+    _maybe_init_wandb(logger)
+
     start_end_frames = json.load(open(args.start_end_frame_json)) if args.start_end_frame_json else {}
 
     logger.info("Loading reconstructions...")
@@ -491,6 +555,14 @@ def main():
     common = find_common_frames_in_nav_intervals(all_common, [nav_interval])
     logger.info(f"Common frames after filtering: {len(common)}")
 
+    if args.exclude_frames:
+        excl = set(args.exclude_frames)
+        before = list(common)
+        common = [c for c in common if c not in excl]
+        dropped = [c for c in before if c in excl]
+        logger.info(f"Excluded {len(dropped)} frames via --exclude_frames "
+                    f"(dropped: {sorted(dropped)}); common now {len(common)}.")
+
     pts_scene, rot_scene, _ = get_camera_poses(recon_scene, common)
     pts_obj, rot_obj, _ = get_camera_poses(recon_obj, common)
     X_obj_pts, X_scene_pts = collect_point_correspondences_via_2d(recon_obj, recon_scene, common)
@@ -501,6 +573,49 @@ def main():
     logger.info(f"Found {len(pts_scene)} common camera poses and {len(X_obj_pts)} 3D point pairs.")
 
     s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger)
+
+    if args.filter_pose_outliers:
+        # Compute per-pose camera-center residual on the initial fit.
+        init_transformed = s * (pts_obj @ R.T) + t
+        init_err = np.linalg.norm(init_transformed - pts_scene, axis=1)
+        thresh = init_err.mean() + args.pose_outlier_zscore * init_err.std()
+        keep = init_err <= thresh
+        n_in, n_out = int(keep.sum()), int((~keep).sum())
+        logger.info(
+            f"\n=== Pose-outlier rejection (z={args.pose_outlier_zscore}) ===\n"
+            f"  init residuals: mean={init_err.mean():.4f} std={init_err.std():.4f} "
+            f"max={init_err.max():.4f} thresh={thresh:.4f}\n"
+            f"  inliers: {n_in}  outliers: {n_out}"
+        )
+        _log_to_wandb(logger, {
+            "sim3/outlier_thresh": float(thresh),
+            "sim3/inliers": n_in,
+            "sim3/outliers": n_out,
+        })
+        if n_in < args.pose_outlier_min_inliers:
+            logger.warning(
+                f"  too few inliers ({n_in} < min {args.pose_outlier_min_inliers}); "
+                f"keeping the original fit."
+            )
+        else:
+            # Filter poses
+            pts_scene = pts_scene[keep]
+            rot_scene = rot_scene[keep]
+            pts_obj   = pts_obj[keep]
+            rot_obj   = rot_obj[keep]
+            common    = [n for n, k in zip(common, keep) if k]
+            # Filter 3D point correspondences: only keep those whose underlying
+            # frame names are in the surviving `common` set. The 3D pair set is
+            # collected from per-frame 2D matches, so an exact name filter is
+            # the safe move; if that's not tracked, skip the X-side filter
+            # (keeping all 3D pairs is worse than nothing but not catastrophic).
+            try:
+                X_obj_pts, X_scene_pts = collect_point_correspondences_via_2d(recon_obj, recon_scene, common)
+            except Exception as e:
+                logger.warning(f"  could not refilter 3D point pairs ({e}); reusing all.")
+            # Refit on inliers
+            logger.info(f"  refitting on {len(pts_scene)} inliers ...")
+            s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger)
 
     pts_transformed, pos_err = log_alignment_metrics(s, R, t, pts_obj, pts_scene, X_obj_pts, X_scene_pts, logger)
     rot_obj_scene_cw = np.einsum("nij,jk->nik", rot_obj, R.T)

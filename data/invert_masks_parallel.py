@@ -59,33 +59,56 @@ def write_mask_jpg(path: Path, mask01: np.ndarray) -> None:
 
 def process_frame(
     i: int,
-    frame_to_path: dict,
+    frame_to_paths: dict,
     H: int,
     W: int,
     out_dir: Path,
 ) -> None:
-    """Worker: invert or fill a single frame."""
-    out_path = out_dir / f"{i:06d}.png"
+    """Worker: invert or fill a single frame.
 
-    if i in frame_to_path:
-        mask01 = read_mask_as_binary_01(frame_to_path[i])
-        if mask01.shape != (H, W):
-            mask01 = cv2.resize(mask01, (W, H), interpolation=cv2.INTER_NEAREST)
-        write_mask_jpg(out_path, 1 - mask01)
+    `frame_to_paths[i]` is a list of mask paths (one per source dir that has
+    this frame). They get OR-merged into a single binary mask before
+    inversion. Empty list (or missing key) → all-ones output (frame unmasked
+    in scene reconstruction).
+    """
+    out_path = out_dir / f"{i:06d}.png"
+    paths = frame_to_paths.get(i, [])
+
+    if paths:
+        union = np.zeros((H, W), dtype=np.uint8)
+        for p in paths:
+            m = read_mask_as_binary_01(p)
+            if m.shape != (H, W):
+                m = cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST)
+            union |= m
+        write_mask_jpg(out_path, 1 - union)
     else:
         write_mask_jpg(out_path, np.ones((H, W), dtype=np.uint8))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--masks_dir", required=True, type=str)
+    ap.add_argument(
+        "--masks_dir",
+        type=str,
+        default=None,
+        help="Single combined-mask dir to invert (legacy). Mutually exclusive with --masks_dirs.",
+    )
+    ap.add_argument(
+        "--masks_dirs",
+        type=str,
+        nargs="+",
+        default=None,
+        help="One or more per-object mask dirs; OR-merged frame-by-frame before inversion. "
+             "Use to drop specific objects from the scene mask (just don't include them here).",
+    )
     ap.add_argument("--out_dir", required=True, type=str)
     ap.add_argument("--global_start_end_json", required=True, type=str)
     ap.add_argument(
         "--ref_frame",
         type=int,
         default=None,
-        help="Optional reference frame index for size (must exist in masks_dir).",
+        help="Optional reference frame index for size (must exist in one of the input dirs).",
     )
     ap.add_argument(
         "--workers",
@@ -95,25 +118,29 @@ def main():
     )
     args = ap.parse_args()
 
-    masks_dir = Path(args.masks_dir)
+    if (args.masks_dir is None) == (args.masks_dirs is None):
+        raise SystemExit("Pass exactly one of --masks_dir or --masks_dirs")
+
+    src_dirs = [Path(args.masks_dir)] if args.masks_dir else [Path(d) for d in args.masks_dirs]
     out_dir = Path(args.out_dir)
     start_end = json.load(open(args.global_start_end_json, "r"))
 
-    # Collect input masks
-    frame_to_path = {}
-    for p in masks_dir.glob("*.png"):
-        m = IN_RE.match(p.name)
-        if m:
-            frame_to_path[int(m.group("frame"))] = p
+    # Collect input masks: frame index → list of source paths (one per src dir)
+    frame_to_paths: dict[int, list[Path]] = {}
+    for d in src_dirs:
+        for p in d.glob("*.png"):
+            m = IN_RE.match(p.name)
+            if m:
+                frame_to_paths.setdefault(int(m.group("frame")), []).append(p)
 
-    if not frame_to_path:
-        raise SystemExit("No valid input masks found")
+    if not frame_to_paths:
+        raise SystemExit(f"No valid input masks found in: {[str(d) for d in src_dirs]}")
 
-    # Determine reference size
-    if args.ref_frame is not None and args.ref_frame in frame_to_path:
-        ref_path = frame_to_path[args.ref_frame]
+    # Determine reference size from the first frame that has a mask
+    if args.ref_frame is not None and args.ref_frame in frame_to_paths:
+        ref_path = frame_to_paths[args.ref_frame][0]
     else:
-        ref_path = frame_to_path[min(frame_to_path.keys())]
+        ref_path = frame_to_paths[min(frame_to_paths.keys())][0]
 
     ref_mask = read_mask_as_binary_01(ref_path)
     H, W = ref_mask.shape
@@ -124,12 +151,13 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     frame_indices = list(range(end_frame + 1))
-    print(f"Processing {len(frame_indices)} frames with {args.workers} workers...")
+    print(f"Processing {len(frame_indices)} frames with {args.workers} workers "
+          f"(union of {len(src_dirs)} mask dir(s))...")
 
     errors = 0
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         future_to_frame = {
-            executor.submit(process_frame, i, frame_to_path, H, W, out_dir): i
+            executor.submit(process_frame, i, frame_to_paths, H, W, out_dir): i
             for i in frame_indices
         }
         with tqdm.tqdm(total=len(frame_indices), desc="invert_masks", unit="frame") as pbar:

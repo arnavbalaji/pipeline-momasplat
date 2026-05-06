@@ -54,13 +54,29 @@ def find_nav_indices_fast(actions):
 
     Nav demos don't have manipulation; the meaningful interval is the window
     where base velocities (cols 0:3) are non-zero. Falls back to the full demo
-    when no base motion is detected.
+    when no base motion is detected — which is common for replay/teleop datasets
+    whose action stream is zero-initialized but whose camera still moves in the
+    world frame (verified via scene COLMAP registration).
     """
     base = actions[:, :3]
     base_motion = np.any(np.abs(base) > 1e-3, axis=1)
     valid = np.where(base_motion)[0]
     if len(valid) == 0:
-        return 0, len(actions) - 1, 0
+        # No base motion detected → demo had no IL/manipulation phase.
+        # Collapse il_start = il_end = nav_end to len-1 (the last frame
+        # index), which globally lands at demo_end - 1 (one before the
+        # next demo's start). Schema-consistent: an empty IL window is
+        # signalled by il_start == il_end == nav_end == last_frame.
+        # Filter still gets the full nav range from build_nav_man_intervals
+        # because that code uses (prev_end, nav_end) — prev_end is the
+        # previous demo's demo_end (position 3), never this demo's
+        # position 0 — and nav_end here lands at demo_end - 1.
+        # NOTE: preprocess_demos_parallel.py uses position 0/1 to slice
+        # original_il_data/<demo>.h5, so it must special-case nav demos
+        # (see metadata.json task_type) to keep slicing the full demo
+        # when this sentinel fires.
+        last = len(actions) - 1
+        return last, last, last
     idx_start = int(valid[0])
     idx_end = int(valid[-1])
     # nav_end is the same as idx_end for pure nav (no manipulation phase to delimit)

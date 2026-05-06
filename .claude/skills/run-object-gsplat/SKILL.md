@@ -7,6 +7,16 @@ description: Use when the user wants to reconstruct a single object as a Gaussia
 
 Drives [run_object_gsplat.py](../../../run_object_gsplat.py), which orchestrates the full per-object reconstruction pipeline on top of an already-preprocessed + segmented dataset. The script reads a single YAML config and executes 4–7 sequential stages (each in its own conda env, each with its own log file).
 
+## Operating mode (proactivity)
+
+Once the user has set the goal for a sweep (e.g. "rerun with ref frames", "fix the OOM"), execute the whole chain — patch + kill + regenerate + relaunch — without asking for permission at each step. The user has already approved the *what*; per-step confirmations slow them down. This applies even when destructive ops (`tmux kill-session`, regenerating a config that overwrites a stale one) are involved, *as long as the destructive op was implied by the goal*. Only stop to confirm if you'd be deleting outputs the user has signaled they want preserved (e.g. earlier sweeps under a different `run_suffix`).
+
+Specifically for failure-recovery flows:
+- **Read the actual logs** before declaring success or moving on. A stage that "completed" can have failed silently — VGGT's `❌ Reference frame ... not found` exits 0, masquerading as success and only blowing up at the next stage. Always grep the per-stage logs in `<output_root>/pipeline_logs/` and check that artifact dirs (`sparse_ba/`, `sparse_aligned/`, `images_rgba/`) are non-empty.
+- **All in-flight runs share the same code path.** If you find a deterministic bug in one config, every queued config will hit it identically — kill the broken sessions and relaunch rather than waiting to "see if the next one fares better."
+- **Bump `run_suffix`** to write fresh output dirs when you don't want to delete the broken-run outputs. The user's preference here is "don't delete folders, just add a suffix."
+- **Apply the autonomy chain in pipeline-chaining feedback memory**: don't wait for user pings between steps; chain via until-loop polling or just push through.
+
 ## What this is NOT
 
 - Not a preprocessing pipeline. `run_object_gsplat.py` requires masks, scene COLMAP, and merged demos to already exist. If those aren't there, run `preprocess-and-segment` (and the scene-COLMAP step) first.
@@ -57,7 +67,11 @@ Conda envs required on this host:
 - `gsplat3` — filter, crop, copy, simple_trainer, interpolate
 - `fastvggt` — VGGT custom colmap + Sim3 estimation
 
-Wandb credentials must be available (see preprocess-and-segment SKILL for the auth precedence — env var, `~/.netrc`, or `/mnt/efs/.secrets/wandb_api_key`). The script calls `wandb.init` directly to mint a run id, then passes `WANDB_RUN_ID` / `WANDB_RESUME=allow` to the per-step subprocesses so every stage logs into the same run.
+Wandb credentials must be available (see preprocess-and-segment SKILL for the auth precedence — env var, `~/.netrc`, or `/mnt/efs/.secrets/wandb_api_key`). The script calls `wandb.init` directly to mint a run id, then passes `WANDB_RUN_ID` / `WANDB_RESUME=allow` to the per-step subprocesses so every stage logs into the same run. Stages that log:
+- **VGGT** (`02_vggt_colmap.log`): `pointcloud_before/after_BA`, `inliers_percentage`, `reproj_error`.
+- **Sim3** (`05_estimate_sim3.log`): `sim3/scale`, `sim3/translation_norm`, `sim3/camera_center_err_{mean,median,max,rms}`, `sim3/n_camera_pairs`, `sim3/point_err_{mean,median,max,rms}`, `sim3/n_point_pairs`. With `--filter_pose_outliers`: `sim3/outlier_thresh`, `sim3/inliers`, `sim3/outliers`. Resume of the parent run is gated on `WANDB_RUN_ID` being in env, so standalone invocations of `estimate_sim3_from_cameras.py` skip wandb entirely.
+- **Alignment viz** (`06b_viz_alignment.log`): `sim3/object_pcd_aligned` (`wandb.Object3D` of the aligned object PLY) and `sim3/alignment_viz` (`wandb.Html` of the interactive plotly figure with scene COLMAP points + scene cameras + aligned object PCD + transformed object cameras). Same `WANDB_RUN_ID`-gated init as sim3.
+- **GSplat trainer** (`07_gsplat_trainer.log`): per-step PSNR/LPIPS/SSIM, learning rates.
 
 ## Quick reference
 
@@ -68,6 +82,7 @@ Wandb credentials must be available (see preprocess-and-segment SKILL for the au
 | Reference index resolver | [utility_scripts/resolve_reference_indices.py](../../../utility_scripts/resolve_reference_indices.py) |
 | 50-frame test-subset builder | [utility_scripts/make_test_subset.py](../../../utility_scripts/make_test_subset.py) |
 | Parallel-launch wrapper (pre-warms ckpt) | [utility_scripts/launch_obj_gsplat_parallel.sh](../../../utility_scripts/launch_obj_gsplat_parallel.sh) |
+| Queue launcher (round-robins N configs over M GPUs) | [utility_scripts/launch_obj_gsplat_queue.sh](../../../utility_scripts/launch_obj_gsplat_queue.sh) |
 | Per-viewpoint summarizer (wandb table) | [utility_scripts/summarize_viewpoint_runs.py](../../../utility_scripts/summarize_viewpoint_runs.py) |
 | Base config | [configs/base_obj_config.yaml](../../../configs/base_obj_config.yaml) |
 | Config template | [configs/obj_config_template.yaml](../../../configs/obj_config_template.yaml) |
@@ -97,37 +112,50 @@ Before launching, confirm:
 10. **`suffix`** (string, optional) — appended to output folder + wandb name.
 11. **Optional crops** — `rect_crop`, `square_crop`, `center_crop` (booleans); rect/square also write `offsets.json` to skip on re-run.
 
-Less common knobs (only mention if relevant): `min_conf_thresh`, `min_reproj_error`, `max_reproj_error` (default 40), `reference_frame_idx`, `sample`, `single_demo`, `use_all_frames`, `smooth_interp`, `outlier_k`, `outlier_perc`, `wandb_name`, `wandb_project`, `demo_names_vggt`, `intrinsics_json`.
+Less common knobs (only mention if relevant): `min_conf_thresh`, `min_reproj_error`, `max_reproj_error` (default 40), `reference_frame_idx`, `sample`, `single_demo`, `use_all_frames`, `smooth_interp`, `outlier_k`, `outlier_perc`, `wandb_name`, `wandb_project`, `demo_names_vggt`, `intrinsics_json`, `nav_stride`.
+
+**Nav frame economy** — `filter_frames.py:_filter_nav_frames_by_scene` always collapses the multi-demo `--nav_demos` list down to a **single demo** (highest median bbox area among demos with > 5 scene-COLMAP-registered frames), so the 8-demo nav list in `vggt_demo_names_*.json` is really a candidate pool, not 8 contributing demos. After that, `nav_stride` (default **3**) keeps every Nth frame of the chosen demo's filter output (so the typical contribution is ~40–50 nav frames, not 100+). Set `params.nav_stride: 1` in the YAML to keep all of the chosen demo's frames (legacy behavior).
+
+**Total VGGT frame budget (`vggt_max_frames`, default 400)** — VGGT's `eval_custom_colmap.py` does `image_path_list[:400]` after natsort, which silently drops the highest-numbered frames (typically nav and view3) when the filter output exceeds 400. To prevent that, the filter now caps man-frame retention at `(vggt_max_frames - num_nav_frames)` and uniform-subsamples the man set down to fit. Total never exceeds the budget, so VGGT's own truncation is a no-op. Configurable via `params.vggt_max_frames` in the YAML; the generator reads it from `params.vggt_max_frames` in `--config`.
 
 ## Authoring configs — use the generator
 
-**Default path: invoke `utility_scripts/generate_obj_configs.py`.** It reads `<root>/metadata.json` (rich or flat) and `<root>/skip_demos.json`, groups man demos by viewpoint, and emits one YAML config + one `vggt_demo_names_<viewpoint>.json` per (viewpoint × IoU). Hand-rolling configs is reserved for one-off experiments that don't fit the generator's shape.
+**Default path: invoke `utility_scripts/generate_obj_configs.py`.** It reads `<root>/metadata.json` (rich or flat) and `<root>/skip_demos.json`, then in its **default mode** (per-viewpoint random-subset bootstrap) draws `num_subsets` random subsets of `subset_size` man demos *within each viewpoint*, emitting one YAML + one `vggt_demo_names_<view>_subset<i>.json` per (viewpoint × subset × IoU). Subsets are always drawn within a single viewpoint — mixed-viewpoint VGGT runs produce broken geometry per the empirical findings. Hand-rolling configs is reserved for one-off experiments.
 
 ```bash
 python utility_scripts/generate_obj_configs.py \
-    --root-dir /mnt/efs/<dataset>_processed \
+    --root-dir <root> \
     --object-index 0 \
-    --iou-thresholds 0.7 0.8                # sweep both IoU thresholds — convention
+    --config configs/unified_config.yaml \
+    --cuda-devices 0
 ```
 
-What it produces (for a 3-viewpoint dataset with object 0 and `--iou-thresholds 0.7 0.8`):
+The generator reads sweep parameters from `--config <unified.yaml>` (`params.iou_thresholds`, `params.num_subsets`, `params.subset_size`, `params.subset_seed`, `params.wandb_project_name`). CLI flags override config values; config overrides built-in defaults. CLI flags exposed: `--iou-thresholds`, `--num-subsets`, `--subset-size`, `--seed`, `--by-viewpoint` (legacy mode), `--cuda-devices`, `--max-steps`, `--max-reproj-error`, `--no-use-ba`, `--no-center-crop`, `--wandb-project`, `--force`.
+
+**Wandb project resolution** (in order):
+1. `--wandb-project <name>` on CLI.
+2. `params.wandb_project_name` in `--config` + `_obj_gsplat` suffix (so obj-gsplat runs land in their own project, separate from the seg/scene runs that share the same unified config).
+3. Fallback: `basename(root_dir)`.
+
+What it produces (3 viewpoints × `num_subsets=3` × `iou_thresholds=[0.8, 0.9, 0.92]` = 27 configs):
 
 ```
-<root>/configs/base_obj_config.yaml                        # copied from repo
-<root>/configs/obj_config_obj0_view1_iou070.yaml
-<root>/configs/obj_config_obj0_view1_iou080.yaml
-<root>/configs/obj_config_obj0_view2_iou070.yaml
-<root>/configs/obj_config_obj0_view2_iou080.yaml
-<root>/configs/obj_config_obj0_view3_iou070.yaml
-<root>/configs/obj_config_obj0_view3_iou080.yaml
-<root>/vggt_demo_names_view1.json                          # IoU-independent
-<root>/vggt_demo_names_view2.json
-<root>/vggt_demo_names_view3.json
+<root>/configs/base_obj_config.yaml                                # copied from repo
+<root>/configs/obj_config_obj0_view1_subset1_iou080.yaml
+<root>/configs/obj_config_obj0_view1_subset1_iou090.yaml
+<root>/configs/obj_config_obj0_view1_subset1_iou092.yaml
+<root>/configs/obj_config_obj0_view1_subset2_iou{080,090,092}.yaml
+... (×9 per viewpoint)
+<root>/vggt_demo_names_view1_subset1.json                          # IoU-independent
+<root>/vggt_demo_names_view1_subset2.json
+... (one per view × subset)
 ```
 
-Notable flags: `--cuda-devices "<id>"`, `--max-steps`, `--max-reproj-error`, `--no-use-ba`, `--no-center-crop`, `--force` (overwrite). The generator warns when a viewpoint has fewer than 3 man demos (VGGT degenerate-reconstruction risk).
+The generator warns when a viewpoint has fewer than 3 man demos (VGGT degenerate-reconstruction risk) and clamps `subset_size` if a viewpoint has fewer demos than the requested size.
 
-**IoU sweep convention**: always run **both** `iou_threshold: 0.7` and `iou_threshold: 0.8` per (viewpoint × object). The two thresholds produce different output dirs (the IoU is in the path) and trade off completeness vs. precision in mask filtering — comparing both reconstructions side-by-side reveals which threshold is right for that object/viewpoint. The generator emits both by default; downstream evaluation picks the winner.
+**IoU sweep convention**: always run **multiple** IoU thresholds per (viewpoint × subset × object) — the IoU is stamped into the output dir, so different thresholds don't clobber each other and let downstream evaluation pick the right one. Common values: `[0.7, 0.8]` (conservative dataset) or `[0.8, 0.9, 0.92]` (when chasing tighter masks).
+
+**Legacy mode** (`--by-viewpoint`): one config per viewpoint with all that viewpoint's man demos (no subsetting), plus a combined `all_views` config per IoU. Use only when you specifically want a fixed-subset baseline; the random-subset default is preferred because it reveals reconstruction sensitivity to demo selection.
 
 ### Hand-rolled configs (reference)
 
@@ -186,10 +214,11 @@ digraph run_object_gsplat {
   vggt     [label="2. eval/eval_custom_colmap.py\n(env: fastvggt)\n→ sparse_ba/"];
   copyrgba [label="3. cp images_rgba_<idx> → images_rgba"];
   sim3     [label="4. estimate_sim3_from_cameras.py\n(env: fastvggt)\n+ cp aligned → sparse_aligned"];
+  viz      [label="4b. sim3_utils/plot_sparse_model.py\n(env: fastvggt)\n→ sim3_results/viz_alignment.html\n+ wandb.Object3D(aligned PLY)\n+ wandb.Html(viz)"];
   trainer  [label="5. simple_trainer.py default\n(env: conda_env, --pose_opt)\n→ <object_result_dir>_..."];
   interp   [label="6. interpolate_*_poses.py\n→ obj_poses_interpolated.npz"];
 
-  validate -> filter -> rect -> square -> vggt -> copyrgba -> sim3 -> trainer -> interp;
+  validate -> filter -> rect -> square -> vggt -> copyrgba -> sim3 -> viz -> trainer -> interp;
 }
 ```
 
@@ -227,6 +256,47 @@ Notes:
 - The driver itself does the `conda run -n <env> ...` switching per stage, so the outer activation just needs Python + yaml + torch + wandb (any env with those works; `gsplat3` is fine).
 - `cd /home/ec2-user/pipeline-momasplat` is mandatory — the YAML's `script_dirs` are absolute, but the driver itself is invoked with a relative `--config` path.
 - `exec bash` keeps the pane alive after exit so you can inspect the wandb run id and the final log lines.
+
+## Remote dispatch (concurrent EC2)
+
+For sweeps that exceed the local GPU count, fan each generated config out to its own freshly-launched EC2 instance instead of running serially on this host.
+
+**Trigger phrases:** "run object gsplat on EC2", "dispatch object gsplat remotely", "fan out object gsplat".
+
+**One-time prereqs (manual):**
+- IAM instance profile (e.g. `obj-gsplat-runner`) attached to the launch template, granting:
+  - `ec2:DescribeTags` on `*`
+  - `ec2:TerminateInstances` scoped by `aws:ResourceTag/ManagedBy = dispatch_obj_gsplat_ec2`
+  - `efs:ClientMount`, `efs:ClientWrite` on `fs-01f9555447f7bce09`
+- AMI `ami-05ed71c2e5e51361d` must contain conda envs `gsplat3` + `fastvggt` and the VGGT checkpoint at `/home/ec2-user/Fastvggt/ckpt/`.
+- EFS deploy key at `/mnt/efs/.ssh_keys/efs_deploy_key` (used by user-data to clone the repo).
+- Launch template created once:
+  ```bash
+  utility_scripts/create_obj_gsplat_launch_template.sh --iam-profile obj-gsplat-runner
+  ```
+  Stashes the LT id at `~/.config/obj_gsplat/launch_template_id`.
+
+**Dispatch:**
+```bash
+python utility_scripts/dispatch_obj_gsplat_ec2.py \
+  --configs-dir /mnt/efs/<dataset>_processed/configs \
+  --max-concurrent 8
+```
+
+What happens per instance: user-data mounts EFS, clones the repo, runs `remote_bootstrap_obj_gsplat.sh`. The bootstrap reads its own `ConfigPath` tag, rsyncs inputs from EFS to local NVMe, runs `run_object_gsplat.py` against a config rewritten to point at the local root, rsyncs outputs (`filtered_obj_*` and `*_iou_*_obj_*`) back to EFS, drops `<configs-dir>/.done/<config_basename>.{ok,fail}`, and self-terminates by exact instance-id.
+
+**Safety scoping:**
+- The dispatcher never calls `terminate-instances`. Each instance terminates only itself.
+- Output rsync skips any directory that existed before the run started; never uses `--delete`.
+- To abort a still-running batch: `python utility_scripts/dispatch_obj_gsplat_ec2.py abort-batch --batch <uuid>` — strictly filtered on `tag:DispatchBatch=<uuid>` AND `tag:ManagedBy=dispatch_obj_gsplat_ec2`.
+
+**Dry-run / verification:**
+```bash
+python utility_scripts/dispatch_obj_gsplat_ec2.py --configs-dir <dir> --dry-run
+```
+Then start with `--max-concurrent 1` for a smoke test before scaling up.
+
+The local launchers (`launch_obj_gsplat_{queue,parallel}.sh`) remain the fast path for single-host iteration; remote dispatch is opt-in.
 
 ## Monitoring
 
@@ -358,7 +428,9 @@ These are landmines we hit; fixes are baked into the code now:
 
 7. **merge_demos_parallel.py global-numbering mismatch** — `merged_demos_<idx>/rgb/` uses a hybrid placement scheme that diverges from `global_start_end_frames.json` whenever demos are skipped between processed demos. Resolver scripts use symlink-target lookup (authoritative) rather than the math-based conversion. Note this is a deeper bug in segmentation that should eventually be fixed at the merge step.
 
-8. **VGGT exits 0 on `❌ Reference frame not found`** — bare `return` in eval_custom_colmap doesn't propagate failure. Watch wrappers should match `======= END <name> (exit N) =======` (true exit code) rather than the always-zero `pipeline finished` literal.
+8. **VGGT exits 0 on `❌ Reference frame not found`** — bare `return` in eval_custom_colmap doesn't propagate failure. Watch wrappers should match `======= END <name> (exit N) =======` (true exit code) rather than the always-zero `pipeline finished` literal. Common trigger: `params.reference_frame_idx` passed as a bare int (`1379`) instead of the 6-digit-padded filename (`001379.png`) — see fix #11.
+
+8b. **`reference_frame_idx` int → filename format mismatch** — `params.reference_frame_idx: 1379` is the global frame as an int, but both `filter_frames.py --always-keep` and `eval_custom_colmap.py --reference_frame_idx` compare against `os.listdir(...)` results (e.g. `001379.png`). The driver now formats both as `f"{int(ref):06d}.png"` before passing to subprocesses. Symptom of the old bug: filter logs `WARN: --always-keep frame 1379 not in mask_dir; cannot add.`, then VGGT silently exits 0 (#8), then sim3 loudly crashes when it can't find `sparse_ba/`.
 
 9. **`maximum_gap` config plumbing** — added to `run_object_gsplat.py` (was previously a CLI-only flag of `filter_frames.py`).
 
@@ -366,31 +438,57 @@ These are landmines we hit; fixes are baked into the code now:
 
 ## Common workflow recipes
 
-### Standard: per-viewpoint sweep
+### Standard: per-viewpoint random-subset sweep (default)
+
+```bash
+# 1. Generate configs from the unified config (sweep params live there)
+python utility_scripts/generate_obj_configs.py \
+    --root-dir <root> --object-index 0 \
+    --config configs/unified_config.yaml \
+    --cuda-devices 0
+
+# 2. Launch with the queue launcher — round-robins all configs across the
+# given GPUs, each GPU runs its slice serially in its own tmux session
+# (so configs > GPUs never over-subscribes).
+bash utility_scripts/launch_obj_gsplat_queue.sh \
+    --gpus 1,2,3 \
+    --prefix <dataset>_obj0 \
+    <root>/configs/obj_config_obj0_view*_subset*.yaml
+
+# 3. Monitor
+for g in 1 2 3; do tmux capture-pane -t <dataset>_obj0_gpu$g -p -S -60; done
+
+# 4. After each viewpoint's IoU sweep finishes, log a summary table
+python utility_scripts/summarize_viewpoint_runs.py \
+    --root-dir <root> --object-index 0 --viewpoint view2
+```
+
+### Legacy: per-viewpoint single-config sweep
 ```bash
 # 1. Resolve references
 python utility_scripts/resolve_reference_indices.py \
     --root-dir <root> --object-index 0 --missing-policy last100
 
-# 2. Generate configs (3 viewpoints × 2 IoUs = 6 + 2 all_views = 8)
+# 2. Generate configs in legacy mode (3 viewpoints × 2 IoUs + all_views = 8)
 python utility_scripts/generate_obj_configs.py \
     --root-dir <root> --object-index 0 --iou-thresholds 0.7 0.8 \
-    --skip "sim3 gsplat" --wandb-project <name> --test
+    --by-viewpoint --skip "sim3 gsplat" --wandb-project <name> --test
 
 # 3. Optional: build 50-frame test subsets for quick validation
 python utility_scripts/make_test_subset.py --root-dir <root> --object-index 0 --n-frames 50
 
-# 4. Launch in parallel (pre-warms ckpt page cache, staggers init)
+# 4. Launch in parallel (one config per GPU; assumes configs ≤ GPUs)
 utility_scripts/launch_obj_gsplat_parallel.sh \
     v1_07=0=<root>/configs/obj_config_obj0_view1_iou070.yaml \
     v1_08=1=<root>/configs/obj_config_obj0_view1_iou080.yaml \
     v2_07=2=<root>/configs/obj_config_obj0_view2_iou070.yaml \
     v2_08=3=<root>/configs/obj_config_obj0_view2_iou080.yaml
-
-# 5. After each viewpoint's IoU sweep finishes, log a summary table
-python utility_scripts/summarize_viewpoint_runs.py \
-    --root-dir <root> --object-index 0 --viewpoint view2
 ```
+
+### Choosing between launchers
+
+- **`launch_obj_gsplat_queue.sh`** when configs > GPUs. Each GPU gets a serial work queue. Default for the random-subset sweep (27 configs / 4 GPUs ≈ 7 rounds).
+- **`launch_obj_gsplat_parallel.sh`** when configs ≤ GPUs (one tmux per config, each pinned to a distinct GPU). Default for legacy per-viewpoint mode.
 
 ### Quick: VGGT-only re-run on existing filter output
 ```bash
