@@ -372,7 +372,13 @@ def main():
         )
         if m.get('use_all_frames', False):
             sim3_cmd += " --use_all_frames"
-        
+        if m.get('filter_pose_outliers', False):
+            sim3_cmd += " --filter_pose_outliers"
+            if m.get('pose_outlier_zscore') is not None:
+                sim3_cmd += f" --pose_outlier_zscore {float(m['pose_outlier_zscore'])}"
+            if m.get('pose_outlier_min_inliers') is not None:
+                sim3_cmd += f" --pose_outlier_min_inliers {int(m['pose_outlier_min_inliers'])}"
+
         run_command(
             sim3_cmd,
             "fastvggt",
@@ -419,6 +425,39 @@ def main():
         else:
             print(f"[run_object_gsplat] skipping viz step — missing artifacts "
                   f"({aligned_ply_path} or {obj_cams_npz_path} not found).")
+
+        # --- Task: Pre-Sim3 alignment visualization (object's own VGGT sparse_ba) ---
+        # Always emit a second viz of the object in its native VGGT frame so the
+        # parent wandb run carries both pre/post alignment side-by-side.
+        # --extra_cameras passes object_cameras_original.npz purely as a names
+        # filter so the displayed cameras match the post-align viz (= just the
+        # frames sim3 actually used for alignment), not all VGGT-registered
+        # cameras.
+        pre_viz_html_path = os.path.join(sim3_root, "viz_object_pre_align.html")
+        obj_sparse_ba = os.path.join(obj_model_root, "sparse_ba")
+        obj_cams_orig_npz = os.path.join(sim3_root, "object_cameras_original.npz")
+        if os.path.isdir(obj_sparse_ba) and os.listdir(obj_sparse_ba):
+            pre_viz_cmd = (
+                f"python3 sim3_utils/plot_sparse_model.py "
+                f"--model_path {obj_sparse_ba} "
+                f"--output {pre_viz_html_path} "
+                f"--outlier_percentile 99 "
+                f"--pre-align "
+                f"--scene_label \"Object (pre-Sim3, VGGT frame)\" "
+            )
+            if os.path.isfile(obj_cams_orig_npz):
+                pre_viz_cmd += f"--extra_cameras {obj_cams_orig_npz} "
+            run_command(
+                pre_viz_cmd,
+                "fastvggt",
+                dirs['sim3_script_dir'],
+                log_file=os.path.join(log_dir, "06c_viz_pre_align.log"),
+                cuda_visible=env_cfg['cuda_devices'],
+                extra_env=wandb_env,
+            )
+        else:
+            print(f"[run_object_gsplat] skipping pre-align viz step — "
+                  f"{obj_sparse_ba} not found or empty.")
 
     # --- Task: Simple Trainer (Using Aligned Path) ---
     if "gsplat" not in skip_string:
