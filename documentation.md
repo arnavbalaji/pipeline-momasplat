@@ -333,6 +333,41 @@ See `.claude/skills/run-object-gsplat/SKILL.md` for the full reference, includin
 - `build_pose_dict()` — load interpolated poses NPZ → dict
 - `get_robot_frames()`, `composite_robot()`, `composite_with_depth()` — robot compositing
 
+### `sim3_io.py` — Sim3 loader (sim ↔ COLMAP)
+Single source of truth for the `R_SIM_TO_COLMAP`, `T_SIM_TO_COLMAP`, `delta_scale`
+triple. Each dataset stores a fitted `sim3.json` next to its processed root.
+Entry-point scripts (`render_cam_delta_nvs.py`, `compute_centroids.py`,
+`sample_and_ik_unified.py`) read `sim3_json` from their YAML config and call
+`sim3_io.set_active(<path>)` once at startup; library functions retrieve the
+transform via `sim3_io.get_active()` (returns a `Sim3(R, T, scale)` dataclass).
+
+### `fit_sim3_umeyama_fk.py` — Sim3 fitter (FK + Umeyama)
+Fits a fresh `sim3.json` for a new dataset. No `cam_height_sim` assumption and
+no OG dependency — pairs FK-derived sim-world cam centers (`head_fk.t_base_camera`
+applied to per-frame `obs/base`, `obs/head_joints`, `obs/torso` from h5) with
+COLMAP cam centers from `scene_poses_interpolated.npz`, then runs Umeyama
+with scale fixed to `depth_scale`. Anchors are bootstrapped from an initial
+(R, T) and refined; converges in ~3 iters.
+
+```bash
+python fit_sim3_umeyama_fk.py \
+    --scene_poses     /data/sateesh/3D-moma/<dataset>_processed/scene_colmap/scene_poses_interpolated.npz \
+    --start_stop_json /data/sateesh/3D-moma/<dataset>_processed/global_start_end_frames.json \
+    --h5_demo_dir     /mnt/efs/<dataset> \
+    --cam_offset_json /home/ec2-user/3dmoma-action-generation/cam_offsets/cam_offset_26th_feb.json \
+    --delta_scale     <depth_scale from unified_config.yaml> \
+    --out_json        /data/sateesh/3D-moma/<dataset>_processed/sim3.json
+```
+
+The script prints a baseline RMS using the prior R/T and a per-iteration
+breakdown; healthy fits land at <30 mm cam-center residuals on a multi-room
+scene. The implied cam plane height should match the URDF FK chain
+(~1.20 m at `torso=0.20 m`, scaling linearly with torso lift).
+
+After fitting, point your dataset's runtime config (e.g.
+`configs/generation_config_<dataset>.yaml`) at the new file with
+`sim3_json: <path>` and the unified pipeline picks it up automatically.
+
 ---
 
 ## Config Structure

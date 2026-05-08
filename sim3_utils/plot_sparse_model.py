@@ -664,6 +664,13 @@ def main():
              "More robust than --outlier_filter against extreme far points "
              "(VGGT 'at infinity' clusters).",
     )
+    parser.add_argument(
+        "--pre-align", action="store_true",
+        help="Pre-Sim3 mode: --model_path is the object's VGGT sparse_ba (no "
+             "scene overlay). Wandb keys land under sim3/object_pre_align_viz "
+             "+ sim3/object_pcd_pre_align (instead of the post-align defaults), "
+             "and the model_path's own points are logged as Object3D.",
+    )
     args = parser.parse_args()
 
     rec = load_reconstruction(args.model_path)
@@ -704,6 +711,30 @@ def main():
 
     extra_xyz, extra_rgb = load_extra_pcd(args.extra_pcd) if args.extra_pcd else (None, None)
     extra_cam_centers, extra_cam_rots_cw, extra_cam_names = load_extra_cameras(args.extra_cameras) if args.extra_cameras else (None, None, [])
+
+    # In --pre-align mode the user passes --extra_cameras as a *names filter*
+    # only — the position data would just duplicate the (already-filtered)
+    # model_path cameras one-for-one. Drop the centers/rots so make_figure
+    # treats this as "filter cam_centers_scene by extra_cam_names" without
+    # drawing the extras as a separate red-X trace.
+    if args.pre_align and args.extra_cameras:
+        extra_cam_centers = None
+        extra_cam_rots_cw = None
+
+    # Apply the same outlier filter to the extra PCD so the wandb Object3D upload
+    # doesn't carry VGGT 'at infinity' clusters even when the user only set
+    # --outlier_percentile (which historically only filtered points_xyz).
+    if extra_xyz is not None and extra_xyz.shape[0] > 10 and args.outlier_percentile is not None:
+        centroid = extra_xyz.mean(axis=0)
+        d = np.linalg.norm(extra_xyz - centroid, axis=1)
+        thresh = np.percentile(d, args.outlier_percentile)
+        keep = d <= thresh
+        n_in, n_out = int(keep.sum()), int((~keep).sum())
+        print(f"[outlier_percentile/extra] dropped {n_out}/{n_in + n_out} extra-pcd points "
+              f"(p={args.outlier_percentile}, thresh_dist={thresh:.4f})")
+        extra_xyz = extra_xyz[keep]
+        if extra_rgb is not None and extra_rgb.shape[0] == n_in + n_out:
+            extra_rgb = extra_rgb[keep]
 
     print(
         f"Loaded scene reconstruction with {points_xyz.shape[0]} points and "
@@ -750,26 +781,50 @@ def main():
                     resume="allow",
                 )
             payload = {}
-            # wandb.Object3D doesn't accept .ply directly. We already loaded the
-            # PLY into (extra_xyz, extra_rgb) above; pass that as an N×6 numpy
-            # array (xyz + rgb) which Object3D accepts as a point cloud.
-            if extra_xyz is not None and extra_xyz.size > 0:
+            # Choose wandb keys + which PCD to log depending on alignment mode.
+            #  - default (post-align): log extra_xyz (the aligned object PLY)
+            #    under sim3/object_pcd_aligned + sim3/alignment_viz.
+            #  - --pre-align: log points_xyz (object's own VGGT sparse_ba points)
+            #    under sim3/object_pcd_pre_align + sim3/object_pre_align_viz.
+            if args.pre_align:
+                pcd_key = "sim3/object_pcd_pre_align"
+                viz_key = "sim3/object_pre_align_viz"
+                artifact_prefix = "object_pre_align_viz"
+                pcd_xyz, pcd_rgb = points_xyz, points_rgb
+            else:
+                pcd_key = "sim3/object_pcd_aligned"
+                viz_key = "sim3/alignment_viz"
+                artifact_prefix = "alignment_viz"
+                pcd_xyz, pcd_rgb = extra_xyz, extra_rgb
+
+            if pcd_xyz is not None and pcd_xyz.size > 0:
                 try:
-                    if extra_rgb is not None and extra_rgb.size > 0:
-                        arr = np.concatenate([extra_xyz, extra_rgb.astype(np.float32)], axis=1).astype(np.float32)
+                    if pcd_rgb is not None and pcd_rgb.size > 0 and pcd_rgb.shape[0] == pcd_xyz.shape[0]:
+                        arr = np.concatenate([pcd_xyz, pcd_rgb.astype(np.float32)], axis=1).astype(np.float32)
                     else:
-                        arr = extra_xyz.astype(np.float32)
-                    payload["sim3/object_pcd_aligned"] = wandb.Object3D(arr)
+                        arr = pcd_xyz.astype(np.float32)
+                    payload[pcd_key] = wandb.Object3D(arr)
                 except Exception as e:
-                    print(f"[plot_sparse_model] wandb.Object3D failed for object PCD: {e}")
+                    print(f"[plot_sparse_model] wandb.Object3D failed: {e}")
             try:
                 with open(args.output) as f:
-                    payload["sim3/alignment_viz"] = wandb.Html(f.read())
+                    payload[viz_key] = wandb.Html(f.read())
             except Exception as e:
                 print(f"[plot_sparse_model] wandb.Html failed for {args.output}: {e}")
             if payload:
                 wandb.log(payload)
                 print(f"[plot_sparse_model] Logged {list(payload)} to wandb run {os.environ['WANDB_RUN_ID']}.")
+            # Also persist the HTML as a versioned wandb Artifact so it can be
+            # downloaded/linked to other runs, separate from the inline media.
+            try:
+                if os.path.isfile(args.output):
+                    art_name = f"{artifact_prefix}_{(wandb.run.name or wandb.run.id).replace('/', '_')}"
+                    art = wandb.Artifact(name=art_name, type="visualization")
+                    art.add_file(args.output, name=os.path.basename(args.output))
+                    wandb.log_artifact(art)
+                    print(f"[plot_sparse_model] Logged artifact {art_name} ({os.path.basename(args.output)}).")
+            except Exception as e:
+                print(f"[plot_sparse_model] wandb.log_artifact failed: {e}")
         except Exception as e:
             print(f"[plot_sparse_model] wandb logging skipped ({e}).")
 

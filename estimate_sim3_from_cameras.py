@@ -100,6 +100,17 @@ def parse_args():
     parser.add_argument("--pose_outlier_min_inliers", type=int, default=10,
                         help="Minimum inlier count required for the second-pass refit (default: 10). "
                              "If filtering would drop below this, the original fit is kept.")
+    parser.add_argument("--filter_opposite_side", action='store_true',
+                        help="Before Sim3 fit, drop common-frame cameras that sit on the opposite "
+                             "half-sphere from the bulk (= opposite side of the object). Useful when "
+                             "the object's VGGT reconstruction registered cameras around the back "
+                             "that drag the alignment.")
+    parser.add_argument("--opposite_side_angle_deg", type=float, default=90.0,
+                        help="Angle threshold (deg) from the median camera direction. Cameras whose "
+                             "direction-from-centroid makes a larger angle than this are dropped. "
+                             "Default 90 = drop the strictly-opposite hemisphere; 60 for tighter cone.")
+    parser.add_argument("--opposite_side_min_inliers", type=int, default=4,
+                        help="Skip the filter (keep all) if it would drop below MIN_SAMPLES (4).")
     parser.add_argument("--exclude_frames", nargs="*", default=[],
                         help="Explicit frame filenames to drop from sim3 (e.g. '001131.png 001133.png'). "
                              "Applied BEFORE the initial fit, so the result is fitted only on the surviving poses.")
@@ -566,6 +577,66 @@ def main():
     pts_scene, rot_scene, _ = get_camera_poses(recon_scene, common)
     pts_obj, rot_obj, _ = get_camera_poses(recon_obj, common)
     X_obj_pts, X_scene_pts = collect_point_correspondences_via_2d(recon_obj, recon_scene, common)
+
+    # --- Optional opposite-side camera filter (operates in object/VGGT frame) ---
+    if args.filter_opposite_side and len(pts_obj) >= MIN_SAMPLES:
+        obj_pts3d = np.array([p.xyz for p in recon_obj.points3D.values()])
+        # Clip outlier object points (VGGT "at infinity" clusters) before
+        # computing the centroid — otherwise the centroid drifts to z=-∞ and
+        # makes every camera look like it's on the same side.
+        if obj_pts3d.shape[0] > 100:
+            tmp_centroid = obj_pts3d.mean(axis=0)
+            d_pts = np.linalg.norm(obj_pts3d - tmp_centroid, axis=1)
+            keep_pts = d_pts <= np.percentile(d_pts, 99)
+            obj_pts3d = obj_pts3d[keep_pts]
+            logger.info(f"  centroid input: kept {keep_pts.sum()}/{len(keep_pts)} object points "
+                        f"(99-percentile distance clip).")
+        if obj_pts3d.shape[0] > 0:
+            obj_centroid = obj_pts3d.mean(axis=0)
+            dirs = pts_obj - obj_centroid
+            norms = np.linalg.norm(dirs, axis=1)
+            valid = norms > 1e-9
+            unit = np.zeros_like(dirs)
+            unit[valid] = dirs[valid] / norms[valid, None]
+            d_med = np.median(unit, axis=0)
+            d_med /= max(np.linalg.norm(d_med), 1e-9)
+            cos_thresh = float(np.cos(np.deg2rad(args.opposite_side_angle_deg)))
+            cos_with_med = unit @ d_med
+            keep = cos_with_med >= cos_thresh
+            n_in, n_out = int(keep.sum()), int((~keep).sum())
+            logger.info(
+                f"\n=== Opposite-side camera filter (angle_deg={args.opposite_side_angle_deg}, "
+                f"cos_thresh={cos_thresh:.4f}) ===\n"
+                f"  object centroid (VGGT frame): {obj_centroid}\n"
+                f"  median direction-from-centroid: {d_med}\n"
+                f"  cos(direction, median): mean={cos_with_med.mean():.4f} "
+                f"min={cos_with_med.min():.4f}\n"
+                f"  inliers: {n_in}  outliers (opposite side): {n_out}"
+            )
+            if n_in < args.opposite_side_min_inliers:
+                logger.warning(
+                    f"  filter would leave {n_in} cameras (< {args.opposite_side_min_inliers}); "
+                    f"keeping all."
+                )
+            else:
+                pts_scene = pts_scene[keep]
+                rot_scene = rot_scene[keep]
+                pts_obj   = pts_obj[keep]
+                rot_obj   = rot_obj[keep]
+                common    = [n for n, k in zip(common, keep) if k]
+                _log_to_wandb(logger, {
+                    "sim3/opposite_side_inliers": n_in,
+                    "sim3/opposite_side_outliers": n_out,
+                    "sim3/opposite_side_cos_thresh": cos_thresh,
+                })
+                # Refresh 3D point correspondences against the surviving common set.
+                try:
+                    X_obj_pts, X_scene_pts = collect_point_correspondences_via_2d(recon_obj, recon_scene, common)
+                except Exception as e:
+                    logger.warning(f"  could not refilter 3D pairs after opposite-side filter ({e}); "
+                                   f"keeping prior pair set.")
+        else:
+            logger.warning("  opposite-side filter skipped: object reconstruction has no 3D points.")
 
     if len(pts_scene) < MIN_SAMPLES:
         logger.error(f"Need at least {MIN_SAMPLES} common camera poses. Got {len(pts_scene)}.")

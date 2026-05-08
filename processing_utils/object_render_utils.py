@@ -389,7 +389,7 @@ def composite_frame(obj_rgb, alpha, bg_bgr, blend_alpha=1.0):
         x0 = (bw - w) // 2
         bg_bgr = bg_bgr[y0:y0+h, x0:x0+w]
     obj_bgr = obj_rgb[:, :, ::-1].copy()
-    effective_alpha = alpha * blend_alpha
+    effective_alpha = np.clip(alpha * blend_alpha, 0.0, 1.0)
     return (effective_alpha * obj_bgr + (1.0 - effective_alpha) * bg_bgr).astype(np.uint8)
 
 

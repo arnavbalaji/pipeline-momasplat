@@ -1,0 +1,65 @@
+# Example segmentation config — copy to configs/segmentation_<name>.yaml and edit.
+#
+# This template covers the manual-click path with multi-component objects and
+# the optional scene_keep_objects feature. For the GSAM path, drop
+# params.click_source / params.skip / params.use_box_prompt and set
+# data.class_name to your single object class.
+
+base_config: "/home/ec2-user/pipeline-momasplat/configs/segmentation_conf.yaml"
+
+env:
+  # Comma-separated GPU ids, NO spaces. SAM2 propagation parallelises one demo
+  # per GPU, so use the full list. Compute with:
+  #   nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd,
+  cuda_devices: "0,1,2,3"
+  gsam_env: "gsam2"            # only used by GSAM path
+  sam2_env: "sam2"
+  sam2_repo: "/home/ec2-user/sam2-momasplat"
+
+data:
+  # Output dir from preprocessing (the *_processed dir, NOT the raw input).
+  input_dir: "/data/sateesh/3D-moma/<name>_processed"
+
+  # Object schema. Each `objects[*]` entry is a final mask channel; if it has
+  # >1 component, components are tracked separately by SAM2 then OR-merged.
+  # Mirror this exactly in <input_dir>/il_frames_padded/objects.json (the
+  # skill writes that file before launching manual_clicks_app).
+  objects:
+    - name: drawer
+      components: [drawer_handle, drawer_door]   # body + handle merged → masks_0/
+    - name: drawer_top
+      components: [drawer_top]                   # alone → masks_1/
+
+  # Required for the GSAM path; for the manual path it's only used by GSAM
+  # (skipped) so it can be the parent name or omitted.
+  class_name: "drawer"
+
+  # Optional: parents to KEEP visible in the scene reconstruction. Default
+  # (omitted or []) is the standard wild-gaussians setup — every object is
+  # carved out of the scene mask. Listed parents stay in the scene mask.
+  # scene_keep_objects: ["drawer_top"]
+
+  # Legacy single-class alternative (drop `objects:` and use these instead).
+  # Produces num_objects independent channels with no merging.
+  # class_name: "drawer"
+  # num_objects: 1
+
+params:
+  # Manual path: clicks come from manual_clicks_app.py. Skip GSAM.
+  click_source: "manual"
+  manual_clicks_port: 7862
+  use_box_prompt: false              # MUST be false for point clicks
+  skip: "gsam"                       # also auto-skips the verification gate
+
+  # GSAM path alternative — drop the three lines above and use these instead:
+  # click_source: "gsam"
+  # use_box_prompt: true              # GSAM emits bboxes
+  # skip: ""
+
+  center_crop_colmap: false
+
+  # Iteration knobs (uncomment as needed):
+  # overwrite_gsam: false              # force re-run of GSAM
+  # overwrite_sam2: false              # force re-run of SAM2 propagation
+  # skip: "gsam,sam2"                  # re-run ONLY merge/pack/invert/sanity
+  # skip: "invert_masks"               # rerun everything except invert_masks

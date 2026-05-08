@@ -64,13 +64,14 @@ Format: `{"skip": ["demo_1", "demo_13", ...], "reason": "..."}`. This file is th
 - The `nav_demo` param is also drawn from this universe — never name a skipped demo as nav.
 
 Conda envs required on this host:
-- `gsplat3` — filter, crop, copy, simple_trainer, interpolate
+- `gsplat_wg` — filter, crop, copy, simple_trainer, interpolate
 - `fastvggt` — VGGT custom colmap + Sim3 estimation
 
 Wandb credentials must be available (see preprocess-and-segment SKILL for the auth precedence — env var, `~/.netrc`, or `/mnt/efs/.secrets/wandb_api_key`). The script calls `wandb.init` directly to mint a run id, then passes `WANDB_RUN_ID` / `WANDB_RESUME=allow` to the per-step subprocesses so every stage logs into the same run. Stages that log:
 - **VGGT** (`02_vggt_colmap.log`): `pointcloud_before/after_BA`, `inliers_percentage`, `reproj_error`.
 - **Sim3** (`05_estimate_sim3.log`): `sim3/scale`, `sim3/translation_norm`, `sim3/camera_center_err_{mean,median,max,rms}`, `sim3/n_camera_pairs`, `sim3/point_err_{mean,median,max,rms}`, `sim3/n_point_pairs`. With `--filter_pose_outliers`: `sim3/outlier_thresh`, `sim3/inliers`, `sim3/outliers`. Resume of the parent run is gated on `WANDB_RUN_ID` being in env, so standalone invocations of `estimate_sim3_from_cameras.py` skip wandb entirely.
-- **Alignment viz** (`06b_viz_alignment.log`): `sim3/object_pcd_aligned` (`wandb.Object3D` of the aligned object PLY) and `sim3/alignment_viz` (`wandb.Html` of the interactive plotly figure with scene COLMAP points + scene cameras + aligned object PCD + transformed object cameras). Same `WANDB_RUN_ID`-gated init as sim3.
+- **Alignment viz** (`06b_viz_alignment.log`): `sim3/object_pcd_aligned` (`wandb.Object3D` of the aligned object PLY, outlier-percentile-filtered to 99 to drop VGGT 'at infinity' clusters) and `sim3/alignment_viz` (`wandb.Html` of the interactive plotly figure with scene COLMAP points + scene cameras + aligned object PCD + transformed object cameras). Same `WANDB_RUN_ID`-gated init as sim3. Also logs the HTML as a versioned `wandb.Artifact` (`alignment_viz_<runname>`) so the standalone file can be downloaded from the run's Artifacts tab.
+- **Pre-align viz** (`06c_viz_pre_align.log`): `sim3/object_pcd_pre_align` (`wandb.Object3D` of the object's own VGGT sparse_ba points, in the pre-Sim3 / VGGT-local frame, 99-percentile outlier-filtered) + `sim3/object_pre_align_viz` (`wandb.Html` of the same data with object-frame camera frustums) + artifact `object_pre_align_viz_<runname>`. Always emitted alongside the post-align viz so each wandb run carries both pre/post side-by-side. Toggleable on the script via `--pre-align`.
 - **GSplat trainer** (`07_gsplat_trainer.log`): per-step PSNR/LPIPS/SSIM, learning rates.
 
 ## Quick reference
@@ -84,6 +85,7 @@ Wandb credentials must be available (see preprocess-and-segment SKILL for the au
 | Parallel-launch wrapper (pre-warms ckpt) | [utility_scripts/launch_obj_gsplat_parallel.sh](../../../utility_scripts/launch_obj_gsplat_parallel.sh) |
 | Queue launcher (round-robins N configs over M GPUs) | [utility_scripts/launch_obj_gsplat_queue.sh](../../../utility_scripts/launch_obj_gsplat_queue.sh) |
 | Per-viewpoint summarizer (wandb table) | [utility_scripts/summarize_viewpoint_runs.py](../../../utility_scripts/summarize_viewpoint_runs.py) |
+| Cross-config sweep summarizer | [utility_scripts/summarize_sweep.py](../../../utility_scripts/summarize_sweep.py) |
 | Base config | [configs/base_obj_config.yaml](../../../configs/base_obj_config.yaml) |
 | Config template | [configs/obj_config_template.yaml](../../../configs/obj_config_template.yaml) |
 | Example (idx 0) | [configs/object_gsplat_idx0.yaml](../../../configs/object_gsplat_idx0.yaml) |
@@ -214,11 +216,12 @@ digraph run_object_gsplat {
   vggt     [label="2. eval/eval_custom_colmap.py\n(env: fastvggt)\n→ sparse_ba/"];
   copyrgba [label="3. cp images_rgba_<idx> → images_rgba"];
   sim3     [label="4. estimate_sim3_from_cameras.py\n(env: fastvggt)\n+ cp aligned → sparse_aligned"];
-  viz      [label="4b. sim3_utils/plot_sparse_model.py\n(env: fastvggt)\n→ sim3_results/viz_alignment.html\n+ wandb.Object3D(aligned PLY)\n+ wandb.Html(viz)"];
+  viz      [label="4b. sim3_utils/plot_sparse_model.py (post-align)\n(env: fastvggt)\n→ sim3_results/viz_alignment.html\n+ wandb.Object3D(aligned PLY, outlier-filtered)\n+ wandb.Html(viz) + wandb.Artifact"];
+  vizpre   [label="4c. sim3_utils/plot_sparse_model.py --pre-align\n(env: fastvggt)\n→ sim3_results/viz_object_pre_align.html\n+ wandb.Object3D(VGGT-frame PCD)\n+ wandb.Html(viz) + wandb.Artifact"];
   trainer  [label="5. simple_trainer.py default\n(env: conda_env, --pose_opt)\n→ <object_result_dir>_..."];
   interp   [label="6. interpolate_*_poses.py\n→ obj_poses_interpolated.npz"];
 
-  validate -> filter -> rect -> square -> vggt -> copyrgba -> sim3 -> viz -> trainer -> interp;
+  validate -> filter -> rect -> square -> vggt -> copyrgba -> sim3 -> viz -> vizpre -> trainer -> interp;
 }
 ```
 
@@ -230,6 +233,17 @@ Skip semantics:
 - Sim3 has a hard guard: it asserts `sparse_aligned/` does **not** already exist. Delete it manually to re-run.
 
 ## Launching
+
+Two execution modes are supported, both first-class. Pick one based on the size of the sweep:
+
+| Mode | When to use | Trigger phrases |
+|---|---|---|
+| **Local (tmux on this host)** | 1–N configs that fit on local GPUs; iterating on a single config; debugging | "run object gsplat", "launch on this host", "use local launchers" |
+| **Remote (concurrent EC2)** | Wide sweeps (many subsets × viewpoints) where local GPU count is the bottleneck | "run object gsplat on EC2", "dispatch object gsplat remotely", "fan out object gsplat" |
+
+Both modes run the same `run_object_gsplat.py` driver against the same YAMLs produced by `generate_obj_configs.py`. The remote mode adds: per-config EC2 instance, EFS↔NVMe rsync, sentinel-based completion tracking, and self-terminate.
+
+### Mode A — Local (tmux on this host)
 
 Always run inside a detached tmux session — the full pipeline (filter → vggt → sim3 → train → interp) typically runs for 1–8 hours depending on `max_steps` and demo count.
 
@@ -247,34 +261,36 @@ tmux has-session -t "$SESSION" 2>/dev/null && echo "session exists — reuse or 
 # 3. Launch
 tmux new-session -d -s "$SESSION"
 tmux send-keys -t "$SESSION" \
-  "source ~/.bashrc && conda activate gsplat3 && cd /home/ec2-user/pipeline-momasplat && \
+  "source ~/.bashrc && conda activate gsplat_wg && cd /home/ec2-user/pipeline-momasplat && \
    python run_object_gsplat.py --config configs/<your_config>.yaml; \
    echo '--- pipeline finished (exit '\$?')'; exec bash" Enter
 ```
 
 Notes:
-- The driver itself does the `conda run -n <env> ...` switching per stage, so the outer activation just needs Python + yaml + torch + wandb (any env with those works; `gsplat3` is fine).
+- The driver itself does the `conda run -n <env> ...` switching per stage, so the outer activation just needs Python + yaml + torch + wandb (any env with those works; `gsplat_wg` is fine).
 - `cd /home/ec2-user/pipeline-momasplat` is mandatory — the YAML's `script_dirs` are absolute, but the driver itself is invoked with a relative `--config` path.
 - `exec bash` keeps the pane alive after exit so you can inspect the wandb run id and the final log lines.
 
-## Remote dispatch (concurrent EC2)
+For multi-config sweeps on this host, use the existing tmux launchers under `utility_scripts/`:
+- `launch_obj_gsplat_queue.sh` — round-robin N configs over M GPUs (sequential per GPU; never over-subscribes).
+- `launch_obj_gsplat_parallel.sh` — one tmux session per config pinned to a distinct GPU (one config ≤ one GPU).
 
-For sweeps that exceed the local GPU count, fan each generated config out to its own freshly-launched EC2 instance instead of running serially on this host.
+### Mode B — Remote (concurrent EC2 instances)
 
-**Trigger phrases:** "run object gsplat on EC2", "dispatch object gsplat remotely", "fan out object gsplat".
+Each generated config runs on its own freshly-launched EC2 instance from the `obj-gsplat-template` launch template. Wall time ≈ time of one config (modulo `--max-concurrent` and vCPU quota).
 
-**One-time prereqs (manual):**
-- IAM instance profile (e.g. `obj-gsplat-runner`) attached to the launch template, granting:
-  - `ec2:DescribeTags` on `*`
-  - `ec2:TerminateInstances` scoped by `aws:ResourceTag/ManagedBy = dispatch_obj_gsplat_ec2`
-  - `efs:ClientMount`, `efs:ClientWrite` on `fs-01f9555447f7bce09`
-- AMI `ami-05ed71c2e5e51361d` must contain conda envs `gsplat3` + `fastvggt` and the VGGT checkpoint at `/home/ec2-user/Fastvggt/ckpt/`.
-- EFS deploy key at `/mnt/efs/.ssh_keys/efs_deploy_key` (used by user-data to clone the repo).
-- Launch template created once:
-  ```bash
-  utility_scripts/create_obj_gsplat_launch_template.sh --iam-profile obj-gsplat-runner
-  ```
-  Stashes the LT id at `~/.config/obj_gsplat/launch_template_id`.
+**Prereqs (already provisioned in this account):**
+- Launch template `obj-gsplat-template` (`lt-0183dacfe2757e7ff`), AMI `ami-05ed71c2e5e51361d`, instance type `g6e.xlarge`.
+- IAM instance profile `obj-gsplat-runner` (scoped: `DescribeTags` + `TerminateInstances` filtered on `tag:ManagedBy=dispatch_obj_gsplat_ec2` + EFS client perms on `fs-01f9555447f7bce09`).
+- AMI ships conda envs `gsplat_wg` + `fastvggt` and the VGGT ckpt at `/home/ec2-user/FastVGGT/ckpt/model_tracker_fixed_e20.pt`.
+- EFS deploy key at `/mnt/efs/.ssh_keys/efs_deploy_key`.
+- LT id stashed at `~/.config/obj_gsplat/launch_template_id` (the dispatcher reads this by default).
+
+To re-create or update the launch template:
+```bash
+utility_scripts/create_obj_gsplat_launch_template.sh --iam-profile obj-gsplat-runner          # create
+utility_scripts/create_obj_gsplat_launch_template.sh --iam-profile obj-gsplat-runner --update # bump default version
+```
 
 **Dispatch:**
 ```bash
@@ -296,12 +312,39 @@ python utility_scripts/dispatch_obj_gsplat_ec2.py --configs-dir <dir> --dry-run
 ```
 Then start with `--max-concurrent 1` for a smoke test before scaling up.
 
-The local launchers (`launch_obj_gsplat_{queue,parallel}.sh`) remain the fast path for single-host iteration; remote dispatch is opt-in.
+**Monitoring a remote batch:**
+- Sentinel directory: `<configs-dir>/.done/` — `<cfg>.ok` or `<cfg>.fail` (with last 200 log lines).
+- Per-batch manifest: `<configs-dir>/.done/.batch_<uuid>.json` (config → instance-id mapping).
+- Live status: `aws ec2 describe-instances --filters Name=tag:DispatchBatch,Values=<uuid> --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==\`Name\`]|[0].Value]' --output table`.
 
 ## Monitoring
 
+**This skill is responsible for monitoring its own runs.** A sweep of 27 configs at ~1 hr each is too long for the user to babysit. Whenever you launch (or are asked about an in-flight sweep), you should keep eyes on it without being asked.
+
+What "consistent monitoring" means here:
+- **Set up a `/loop` immediately after launching.** Default cadence: every 30 min while configs are running, every 10 min once you notice activity has stalled (filter stuck, VGGT not allocating GPU mem after expected delay, trainer step counter frozen).
+- **Per check, audit four things**:
+  1. `tmux ls` — confirm all expected sessions are still alive. A session that disappeared = queue ended (good = all configs done; bad = bash-level crash before the queue finished).
+  2. `tmux capture-pane -t <session> -p -S -8` per session — see the most recent line; spot tracebacks, OOM, "Command failed!" before they propagate.
+  3. `nvidia-smi --query-compute-apps=…` — confirm the GPU(s) you assigned are actually being driven (memory > 0 during VGGT/trainer stages); detect when a session is in a CPU-bound stage (filter/sim3) vs a GPU-bound stage (VGGT/trainer) vs idle (= problem).
+  4. `pipeline_logs/*.log` mtime per active config — last-modified time freezing = the stage hung.
+- **Catch silent failures.** Stages that "completed" can have failed silently (e.g. VGGT bare-`return` on missing reference frame). Per check, also count `sparse_ba/`, `sparse_aligned/`, gsplat result dirs vs queue progress; mismatch = silent failure to investigate.
+- **Report state changes only**, not every tick. The user wants to know when a session finishes a config, when something fails, when the sweep is wrapping up — not "everything still running, no news."
+- **Tear down the loop** once all queues report `--- queue finished on gpu N` and tmux sessions exit (or are at `exec bash`). One final summary post and stop.
+
+Default loop pattern:
+
 ```
-/loop 15m tmux capture-pane -t obj_gsplat_<dataset>_idx<idx> -p -S -60
+/loop 30m bash -c '
+date
+tmux ls 2>&1 | grep <prefix> || echo "all <prefix> sessions ended"
+for s in $(tmux ls 2>/dev/null | grep -o "<prefix>_gpu[0-9]*"); do
+  echo "=== $s ==="
+  tmux capture-pane -t $s -p -S -6 | tail -6
+done
+nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
+ls -d <root>/object_gsplat_results_*_obj_<idx>_*<suffix> 2>/dev/null | wc -l
+'
 ```
 
 Or tail individual stage logs as they appear:
@@ -311,10 +354,10 @@ tail -f <root_dir>/filtered_obj_<idx><suffix>_all_<iou>/pipeline_logs/02_vggt_co
 ```
 
 Stage-of-progress hints from the pane tail:
-- `>>> Executing in [gsplat3] @ /data/sateesh/3D-moma/pipeline_scripts` running `filter_frames.py` → stage 1
+- `>>> Executing in [gsplat_wg] @ /data/sateesh/3D-moma/pipeline_scripts` running `filter_frames.py` → stage 1
 - `>>> Executing in [fastvggt] @ /data/sateesh/3D-moma/FastVGGT` → stage 2 (VGGT) or 4 (sim3)
-- `>>> Executing in [gsplat3] @ /data/sateesh/3D-moma/gsplat/examples` → stage 5 (trainer); long, watch for `step` lines
-- `>>> Executing in [gsplat3] @ /data/sateesh/3D-moma/gsplat` running `interpolate_*` → stage 6
+- `>>> Executing in [gsplat_wg] @ /data/sateesh/3D-moma/gsplat/examples` → stage 5 (trainer); long, watch for `step` lines
+- `>>> Executing in [gsplat_wg] @ /data/sateesh/3D-moma/gsplat` running `interpolate_*` → stage 6
 
 If a stage fails, the driver `sys.exit(1)`s with the message "Command failed! Check log file for details: …". Open that file rather than digging through the pane.
 
@@ -333,6 +376,32 @@ Reportable to the user:
 - `<output_root>` path and final size
 - Trainer iterations completed (tail of `07_gsplat_trainer.log`)
 - Whether interpolation produced the npz (success criterion for downstream consumers)
+
+## Sweep summary (always produce this at end)
+
+After a sweep completes — or when the user asks "how did it go?", "summary?", "which run was best?" — run [utility_scripts/summarize_sweep.py](../../../utility_scripts/summarize_sweep.py) over the dataset and report the cross-config table back. This is part of the skill's standard output, not optional.
+
+```bash
+/home/ec2-user/miniconda3/envs/fastvggt/bin/python utility_scripts/summarize_sweep.py \
+    --root-dir <root> --object-index <idx> \
+    --match-glob '*<run_suffix>*' \
+    [--csv <root>/sweep_summary.csv] \
+    [--wandb]
+```
+
+Aggregates one row per `filtered_obj_<idx>_*_all_*` dir, pulling:
+- filter input frames (count of `images/`)
+- VGGT registered cameras + mean reprojection error (from `sparse_ba/` via pycolmap)
+- Sim3: scale, camera-center error mean/median, point-pair RMS/mean/count (parsed from `05_estimate_sim3.log`)
+- Trainer: final PSNR/SSIM/LPIPS, gaussian count (parsed from `07_gsplat_trainer.log` last eval line)
+- Wandb run id (from `02_vggt_colmap.log`) so each row links back to its run
+- A `status` field: `completed`, `trainer-incomplete`, `sim3-completed`, `vggt-completed`, `filter-completed`, `unknown` — derived from artifact presence (`obj_poses_interpolated*.npz` ⇒ completed).
+
+When called with `--wandb`, also logs a sortable wandb Table in project `<root_basename>_obj_gsplat_summaries` with run name `<dataset>_obj<idx>_<YYYY-MM-DD>_summary`. Top-line bests (highest n_registered, lowest cam_err_mean, lowest pcd_rms, highest psnr) land in `wandb.summary` for at-a-glance comparison across sweeps.
+
+Use `--match-glob '*subset*_with_reference_frame_v2*'` (or whatever `run_suffix` was used) to scope the summary to a single sweep when the dataset has prior sweeps in earlier `run_suffix` namespaces.
+
+Always quote the **two or three best rows** in the human-facing summary, with the metric that justifies the pick (e.g. "best by pcd_rms: view1_subset3_iou0.9 → 1.34"). The full table is for reference; the summary is for decisions.
 
 ## Resume support
 

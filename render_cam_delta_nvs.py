@@ -6,7 +6,7 @@ composed scene + object (+ optional robot), outputs per-frame images and videos.
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
-      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
+      /data/sateesh/miniconda3/bin/conda run -n gsplat_wg \\
       python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml
 """
 
@@ -460,6 +460,15 @@ def main():
     for k, v in cfg.items():
         print(f"  {k}: {v}", flush=True)
 
+    if "sim3_json" not in cfg:
+        raise SystemExit(
+            "config is missing `sim3_json`. Add the path to the dataset's "
+            "fitted Sim3 JSON (e.g. `sim3_json: <processed_root>/sim3.json`)."
+        )
+    import sim3_io
+    sim3_io.set_active(cfg["sim3_json"])
+    print(f"[INFO] Sim3 loaded from {cfg['sim3_json']}", flush=True)
+
     # Wandb init
     wandb_run = None
     if cfg.get("wandb_project"):
@@ -576,7 +585,7 @@ def main():
         frame_to_c2w = build_pose_dict(cfg["scene_poses"])
         postprocess_cam_deltas_to_colmap(
             deltas_data, base_data, frame_to_c2w, start_stop,
-            delta_scale=cfg.get("delta_scale", 6.934),
+            delta_scale=float(cfg["delta_scale"]),
             ref_frame_key=cfg.get("cam_deltas_ref_frame", "man_start"),
         )
         os.makedirs(cfg["out_dir"], exist_ok=True)

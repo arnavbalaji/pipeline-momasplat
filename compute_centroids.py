@@ -5,7 +5,7 @@ For each demo, renders object depth via the object gsplat model, loads the
 segmentation mask, back-projects masked pixels to 3D, and outputs the centroid
 in both COLMAP-world and sim-world coordinates.
 
-Runs in gsplat3 env (requires CUDA).  Called as a subprocess by
+Runs in gsplat_wg env (requires CUDA).  Called as a subprocess by
 circular_trajectory_sampler.py (behavior env).
 
 Output:
@@ -14,7 +14,7 @@ Output:
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
-      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
+      /data/sateesh/miniconda3/bin/conda run -n gsplat_wg \\
       python compute_centroids.py --config configs/circular_traj_config.yaml \\
         [--demo_names demo_21] [--out_dir ...]
 """
@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 import yaml
 
+import sim3_io
 from processing_utils.object_render_utils import (
     load_runner,
     get_intrinsics,
@@ -51,20 +52,6 @@ def build_pose_dict(npz_path):
     """Load interpolated poses NPZ → {frame_idx(int): c2w(4,4)}."""
     data = np.load(npz_path, allow_pickle=True)
     return {int(fi): c2w for fi, c2w in zip(data["frame_indices"], data["camtoworld"])}
-
-# Sim-to-COLMAP coordinate transform. R fit on demo-21 first frame
-# (rotation residual median 1.34° across 119 demos, already near-optimal).
-# T refit from plane fit across all 27 148 COLMAP cam positions so the
-# cam-plane lands at sim_z ≈ 1.202 m (robot cam height). Original T put
-# the plane at sim_z ≈ 0.96 m, a 24 cm offset that showed up as
-# robot-vs-scene misalignment in composed frames.
-R_SIM_TO_COLMAP = np.array([
-    [ 0.25604732,  0.96658476,  0.02269505],
-    [ 0.29472547, -0.05537003, -0.95386098],
-    [-0.92080067,  0.25098735, -0.29913949],
-])
-T_SIM_TO_COLMAP = np.array([-2.78813192, 6.52689016, 8.35212658])
-
 
 def _render_object_depth(runner, cfg_gsplat, K, obj_h, obj_w, scene_c2w_44, obj_c2w_44):
     """Render object rgb, depth, and alpha at the scene camera pose."""
@@ -195,6 +182,14 @@ def main():
         config["demo_names"] = cli.demo_names
 
     config.setdefault("demo_names", [])
+
+    if "sim3_json" not in config:
+        raise SystemExit(
+            "config is missing `sim3_json`. Add the path to the dataset's "
+            "fitted Sim3 JSON (e.g. `sim3_json: <processed_root>/sim3.json`)."
+        )
+    sim3_io.set_active(config["sim3_json"])
+    print(f"[INFO] Sim3 loaded from {config['sim3_json']}", flush=True)
 
     # Normalize object sources: prefer `object_sources: [...]`, fall back to the
     # flat `object_ckpt` / `object_data_dir` / `object_poses` scalars. Each demo
@@ -332,7 +327,8 @@ def main():
             continue
 
         # 4. Convert to sim world
-        centroid_sim = R_SIM_TO_COLMAP.T @ (centroid_world - T_SIM_TO_COLMAP) / delta_scale
+        s3 = sim3_io.get_active()
+        centroid_sim = s3.R.T @ (centroid_world - s3.T) / delta_scale
 
         # 5. Project to 2D
         u_2d, v_2d = _project_centroid_to_2d(centroid_world, scene_c2w, fx, fy, cx, cy)

@@ -53,7 +53,7 @@ def derive_object_pose(T_WO, T_WC_new):
 
 def render_composed_frame(scene_method, scene_cam, nvs_pose34,
                           runner, cfg, K, obj_h, obj_w, T_WO,
-                          return_intermediates=False):
+                          return_intermediates=False, obj_alpha_scale=1.0):
     """Render scene + object at a novel camera pose and composite.
 
     scene_cam: a camera object from load_colmap_cameras (provides intrinsics/image_size/model).
@@ -73,7 +73,7 @@ def render_composed_frame(scene_method, scene_cam, nvs_pose34,
     obj_rgb, alpha, _ = render_single_pose_raw(runner, cfg, K, obj_h, obj_w, T_OC_new)
 
     # --- Composite ---
-    merged_bgr = composite_frame(obj_rgb, alpha, scene_bgr)
+    merged_bgr = composite_frame(obj_rgb, alpha, scene_bgr, blend_alpha=obj_alpha_scale)
     if return_intermediates:
         return merged_bgr, scene_bgr, obj_rgb, alpha
     return merged_bgr

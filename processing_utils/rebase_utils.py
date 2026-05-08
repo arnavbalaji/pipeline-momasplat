@@ -3,7 +3,7 @@ Pure numpy/scipy rebasing utilities for EE poses and actions.
 
 Reimplements the OmniGibson-dependent functions from
 3dmoma-action-generation/local_transform_utils.py using only numpy and
-scipy.spatial.transform.Rotation, so they can run in the gsplat3 env.
+scipy.spatial.transform.Rotation, so they can run in the gsplat_wg env.
 
 All quaternions are in (x, y, z, w) order unless noted otherwise.
 """

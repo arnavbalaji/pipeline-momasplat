@@ -420,10 +420,11 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
                 continue
             pix_err = pixelwise_rgb_error(prev_rgb, rgb, roi_bbox=bbox)
 
-            if pix_err >= 0.25:
-                skip_large_jump += 1
-                print(f"[filter_frames] SKIP {name}: pix_err={pix_err:.3f} >= 0.25 (large jump) | last kept={last_kept_name}")
-                continue
+            # NOTE: previously skipped frames with pix_err >= 0.25 as a "large
+            # jump" guard. Removed per user request — the heuristic created
+            # 100+ frame gaps within continuous demos (e.g. fast manipulation
+            # stretches) that maximum_gap=20 couldn't bridge because skipped
+            # frames don't advance prev_index past the keep-by-gap check.
 
             if iou < size_threshold or i - prev_index >= maximum_gap:
                 print(f"[filter_frames] KEEP {name}: iou={iou:.3f} (< {size_threshold}) or gap={i - prev_index} (>= {maximum_gap}) | prev kept={last_kept_name}")
@@ -617,6 +618,12 @@ def parse_args():
                         help="Total frame budget for VGGT (default 400 = VGGT's hard cap). After nav frames are "
                              "selected and stride-subsampled, man frames are uniform-subsampled to fit "
                              "(budget - len(nav)).")
+    parser.add_argument("--keep-first-frame-per-demo", action="store_true", default=True,
+                        help="Force-keep the first frame of each demo in the whitelist (man + nav) by "
+                             "splicing it into the always-keep set after filtering. Anchors VGGT "
+                             "registration to a known frame per demo. Default on.")
+    parser.add_argument("--no-keep-first-frame-per-demo", dest="keep_first_frame_per_demo",
+                        action="store_false")
     parser.add_argument("--skip-median-filter", action="store_true", default=False,
                         help="Skip median bbox size filtering for nav frames.")
     parser.add_argument("--always-keep", nargs="+", default=None,
@@ -679,6 +686,34 @@ def main():
         vggt_max_frames=args.vggt_max_frames,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
+
+    # Force-include the first frame (in merged numbering = global_se[demo][0])
+    # of every MAN demo in the whitelist. Provides VGGT one anchor per
+    # manipulation clip even if the IoU filter would have dropped them all.
+    # Nav demos are excluded because the filter's nav-side logic already
+    # picks one demo and stride-subsamples — adding a per-nav-demo anchor
+    # would defeat that selection.
+    if args.keep_first_frame_per_demo and args.start_end_json:
+        try:
+            se_full = json.load(open(args.start_end_json))
+            whitelist_demos = list(args.man_demos or [])
+            if not whitelist_demos:
+                # Best-effort fallback: when no explicit man whitelist, try metadata.json
+                # to identify man demos. If unavailable, skip rather than anchor every demo.
+                if args.metadata_json and os.path.isfile(args.metadata_json):
+                    md = _load_metadata_normalized(args.metadata_json)
+                    whitelist_demos = list(md.get("man", []))
+            first_frames = []
+            for d in whitelist_demos:
+                if d in se_full:
+                    first_frames.append(f"{int(se_full[d][0]):06d}.png")
+            existing = set(args.always_keep or [])
+            new = [f for f in first_frames if f not in existing]
+            args.always_keep = list(args.always_keep or []) + new
+            print(f"[filter_frames] keep-first-frame-per-demo: appending {len(new)} man-demo anchor "
+                  f"frame(s) to --always-keep.")
+        except Exception as e:
+            print(f"[filter_frames] keep-first-frame-per-demo skipped ({e}).")
 
     if args.always_keep:
         all_present = set(os.listdir(mask_dir))

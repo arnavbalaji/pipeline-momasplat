@@ -1,7 +1,7 @@
 """
 Render a trained object gsplat to check reconstruction quality and novel view synthesis.
 
-Analogous to render_scene_train_set.py but for object gsplat checkpoints (gsplat3 env).
+Analogous to render_scene_train_set.py but for object gsplat checkpoints (gsplat_wg env).
 
 Outputs:
   train_renders/   — re-renders of training views (optionally GT side-by-side)
@@ -11,7 +11,7 @@ Outputs:
 
 Usage:
     CUDA_HOME=/lusr/cuda-12.1.1 PATH=/lusr/cuda-12.1.1/bin:$PATH \\
-      /data/sateesh/miniconda3/bin/conda run -n gsplat3 \\
+      /data/sateesh/miniconda3/bin/conda run -n gsplat_wg \\
       python render_object_train_set.py \\
         --ckpt /path/to/ckpt_29999_rank0.pt \\
         --data_dir /path/to/filtered_obj_0_all_0.9 \\

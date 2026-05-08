@@ -14,6 +14,7 @@ Usage:
     python colmap_deltas_from_sampler.py \\
         --sampler_dir /path/to/sampler_output \\
         --scene_poses /path/to/scene_poses_interpolated.npz \\
+        --sim3_json /path/to/dataset/sim3.json \\
         [--ref_frame_key man_start | first_nav]
 """
 
@@ -25,21 +26,17 @@ import shutil
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+import sim3_io
 
-# Fixed SIM3 (legacy demo-21 calibration; same constants as compute_centroids.py)
-R_SIM_TO_COLMAP = np.array([
-    [ 0.25604732,  0.96658476,  0.02269505],
-    [ 0.29472547, -0.05537003, -0.95386098],
-    [-0.92080067,  0.25098735, -0.29913949],
-])
-T_SIM_TO_COLMAP = np.array([-2.78813192, 6.52689016, 8.35212658])
+
 FLIP = np.diag([1.0, -1.0, -1.0])
 
 
 def sim_to_colmap_cam(pos_sim, quat_sim_xyzw, delta_scale):
-    pos_colmap = T_SIM_TO_COLMAP + delta_scale * R_SIM_TO_COLMAP @ np.asarray(pos_sim, dtype=np.float64)
+    s3 = sim3_io.get_active()
+    pos_colmap = s3.T + delta_scale * s3.R @ np.asarray(pos_sim, dtype=np.float64)
     R_cw_sim_usd = Rotation.from_quat(np.asarray(quat_sim_xyzw, dtype=np.float64)).as_matrix()
-    R_cw_colmap_opt = R_SIM_TO_COLMAP @ R_cw_sim_usd @ FLIP
+    R_cw_colmap_opt = s3.R @ R_cw_sim_usd @ FLIP
     return pos_colmap, R_cw_colmap_opt
 
 
@@ -59,7 +56,7 @@ def postprocess_cam_deltas_to_colmap(
     base_data,
     frame_to_c2w,
     start_stop,
-    delta_scale=6.934,
+    delta_scale,
     ref_frame_key="man_start",
 ):
     """Rewrite per-demo ``cam_deltas`` in ``cam_data`` to COLMAP cam-local OPT
@@ -153,7 +150,10 @@ def main():
     ap.add_argument("--scene_poses", required=True)
     ap.add_argument("--start_stop_json",
                     default="/mnt/efs/man_merged_3viewpoints_processed/global_start_end_frames.json")
-    ap.add_argument("--delta_scale", type=float, default=6.934)
+    ap.add_argument("--delta_scale", type=float, default=None,
+                    help="overrides sim3.scale; default uses the JSON's value")
+    ap.add_argument("--sim3_json", required=True,
+                    help="path to fitted sim3.json (R, T, scale)")
     ap.add_argument("--ref_frame_key", choices=["man_start", "nav_start"], default="man_start",
                     help="man_start -> start_stop[0], nav_start -> start_stop[2]")
     ap.add_argument("--backup", action="store_true", default=True,
@@ -167,6 +167,9 @@ def main():
     if not os.path.isfile(cam_path):
         raise SystemExit(f"missing {cam_path}")
 
+    s3 = sim3_io.set_active(args.sim3_json)
+    delta_scale = float(args.delta_scale) if args.delta_scale is not None else s3.scale
+
     base_data = json.load(open(base_path))
     cam_data = json.load(open(cam_path))
     start_stop = json.load(open(args.start_stop_json))
@@ -179,7 +182,7 @@ def main():
         base_data,
         frame_to_c2w,
         start_stop,
-        delta_scale=args.delta_scale,
+        delta_scale=delta_scale,
         ref_frame_key=args.ref_frame_key,
     )
 

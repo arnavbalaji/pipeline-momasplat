@@ -147,7 +147,7 @@ def process_demo(demo_name, T_WC, T_OC,
                  scene_out, object_out,
                  orbit_frames, orbit_angle, orbit_axis, orbit_radius,
                  offset_frames, offset_horiz, offset_vert,
-                 fps, save_frames, wandb_run):
+                 fps, save_frames, wandb_run, obj_alpha_scale=1.0):
     """Generate orbit and offset NVS videos for one demo's first frame."""
 
     T_WO = compute_T_WO(T_WC, T_OC)
@@ -169,7 +169,7 @@ def process_demo(demo_name, T_WC, T_OC,
             merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
                 scene_method, scene_cam, pose34,
                 runner, cfg, K, obj_h, obj_w, T_WO,
-                return_intermediates=True)
+                return_intermediates=True, obj_alpha_scale=obj_alpha_scale)
             orbit_frames_pil.append(Image.fromarray(merged_bgr[:, :, ::-1]))  # BGR→RGB
             orbit_scene_pil.append(Image.fromarray(scene_bgr[:, :, ::-1]))    # BGR→RGB
             orbit_object_pil.append(Image.fromarray(obj_rgb))                  # already RGB
@@ -188,7 +188,7 @@ def process_demo(demo_name, T_WC, T_OC,
             merged_bgr, scene_bgr, obj_rgb, alpha = render_composed_frame(
                 scene_method, scene_cam, pose34,
                 runner, cfg, K, obj_h, obj_w, T_WO,
-                return_intermediates=True)
+                return_intermediates=True, obj_alpha_scale=obj_alpha_scale)
             offset_frames_pil.append(Image.fromarray(merged_bgr[:, :, ::-1]))  # BGR→RGB
             offset_scene_pil.append(Image.fromarray(scene_bgr[:, :, ::-1]))    # BGR→RGB
             offset_object_pil.append(Image.fromarray(obj_rgb))                  # already RGB
@@ -384,7 +384,9 @@ def main():
             man_start = int(start_stop[demo_name][0])
             nav_end = int(start_stop[demo_name][2])
             end_exclusive = int(start_stop[demo_name][3])
-            frame_name_object = f"{man_start:06d}.png"
+            obj_anchor_overrides = cfg.get("object_anchor_frame_per_demo") or {}
+            obj_anchor_frame = obj_anchor_overrides.get(demo_name, man_start)
+            frame_name_object = f"{int(obj_anchor_frame):06d}.png"
             frame_name_scene = f"{nav_end:06d}.png"
 
             # --- NVS (orbit / offset): scene camera from COLMAP, object pose from NPZ ---
@@ -421,6 +423,7 @@ def main():
                     cfg["orbit_frames"], cfg["orbit_angle"], cfg["orbit_axis"], cfg["orbit_radius"],
                     cfg["offset_frames"], cfg["offset_horiz"], cfg["offset_vert"],
                     cfg["fps"], cfg["save_frames"], wandb_run,
+                    obj_alpha_scale=cfg.get("obj_alpha_scale", 1.0),
                 )
 
             if cfg["reconstruction"]:

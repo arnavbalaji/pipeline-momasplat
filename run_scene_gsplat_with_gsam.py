@@ -37,15 +37,23 @@ def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, t
     with open(global_frames_json) as f:
         global_frames = _json.load(f)
 
-    # Build skipped frame ranges from padded start/end (idx 2,3). Tuples shorter
-    # than 4 fall back to il start/end (idx 0,1) for safety.
+    # Each demo's actual contribution in merged.mp4 spans [span_lo, next_demo.span_lo - 1]
+    # (the 4th tuple entry is just il_end + buffer, not the true upper bound — see
+    # gap frames between demo_N.span_hi and demo_{N+1}.span_lo that the segmenter
+    # produced as all-ones masks). Sort all demos by span_lo, then for each skipped
+    # demo set hi = (next demo's span_lo - 1) or the on-disk max for the final demo.
+    def _span_lo(entry):
+        return entry[2] if len(entry) >= 4 else entry[0]
+    sorted_demos = sorted(global_frames.items(), key=lambda kv: _span_lo(kv[1]))
+    span_los = [_span_lo(e) for _, e in sorted_demos]
+    next_lo_by_demo = {sorted_demos[i][0]: span_los[i + 1] for i in range(len(sorted_demos) - 1)}
     skipped_ranges = []
     for d in skip_demos:
         if d not in global_frames:
             print(f"[filter_skip_demos] WARN: {d} listed in skip_demos.json but absent from global_frames")
             continue
-        entry = global_frames[d]
-        lo, hi = (entry[2], entry[3]) if len(entry) >= 4 else (entry[0], entry[1])
+        lo = _span_lo(global_frames[d])
+        hi = next_lo_by_demo.get(d, _span_lo(global_frames[d]) + 10**9) - 1
         skipped_ranges.append((int(lo), int(hi), d))
 
     def _is_skipped(frame_idx):
@@ -452,13 +460,13 @@ def main():
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "
-            f"--interpolate_to_end --perc 0"
+            f"--interpolate_to_end --perc 95"
         )
         run_step(
             "interpolation",
             interpolation_cmd,
             log_file=os.path.join(log_dir, "06_interpolation.log"),
-            env_name=env_cfg['interp_env'],
+            env_name=env_cfg['nerf_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
             extra_env_vars=extra_vars

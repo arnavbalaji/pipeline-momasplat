@@ -62,7 +62,7 @@ def build_config(root, object_index, iou, viewpoint, nav, demo_names_file,
                  cuda_devices, skip, wandb_project, reference_frame_idx=None,
                  il_frames_subdir="il_frames_padded", suffix_extra="",
                  run_suffix_token="", vggt_max_frames=None, nav_stride=None,
-                 disable_demo_filter=False):
+                 _passthrough=None, disable_demo_filter=False):
     paths = {
         "root_dir": str(root),
         "metadata_json": "metadata.json",
@@ -91,6 +91,11 @@ def build_config(root, object_index, iou, viewpoint, nav, demo_names_file,
         params["vggt_max_frames"] = int(vggt_max_frames)
     if nav_stride is not None:
         params["nav_stride"] = int(nav_stride)
+    # Sim3 pose-outlier flags (passthrough from unified config)
+    for k in ("filter_pose_outliers", "pose_outlier_zscore", "pose_outlier_min_inliers"):
+        v = _passthrough.get(k) if isinstance(_passthrough, dict) else None
+        if v is not None:
+            params[k] = v
 
     cfg = {"base": "base_obj_config.yaml", "paths": paths, "params": params}
     if cuda_devices is not None:
@@ -143,6 +148,16 @@ def main():
     p.add_argument("--test", action="store_true",
                    help="Also emit test-mode configs pointing at il_frames_padded_test_<view>/ "
                         "(suffix _test, max_steps capped at 1000). Run make_test_subset.py first.")
+    p.add_argument("--explicit-demos", default=None,
+                   help="Comma-separated demo list. Bypasses random-subsets / by-viewpoint and emits "
+                        "exactly one config + one vggt_demo_names_<explicit-name>.json. "
+                        "Use with --explicit-name and --explicit-base-view (for ref-frame lookup).")
+    p.add_argument("--explicit-name", default=None,
+                   help="Tag used as the viewpoint key for the single explicit-demos config "
+                        "(e.g. 'view1_r0_demo5'). Required with --explicit-demos.")
+    p.add_argument("--explicit-base-view", default=None,
+                   help="Underlying viewpoint (e.g. 'view1') used to look up reference_frame_idx "
+                        "for the explicit config. Required with --explicit-demos.")
     p.add_argument("--force", action="store_true", help="Overwrite existing files")
     args = p.parse_args()
 
@@ -216,7 +231,19 @@ def main():
         print("[gen] No per-demo viewpoint info in metadata; bundling all man demos as one viewpoint 'all'.")
         man_by_view = {"all": man}
 
-    if args.by_viewpoint:
+    if args.explicit_demos:
+        if not args.explicit_name or not args.explicit_base_view:
+            sys.exit("[gen] --explicit-demos requires --explicit-name and --explicit-base-view")
+        explicit_demos = [d.strip() for d in args.explicit_demos.split(",") if d.strip()]
+        if not explicit_demos:
+            sys.exit("[gen] --explicit-demos parsed to an empty list")
+        unknown = [d for d in explicit_demos if d not in man]
+        if unknown:
+            sys.exit(f"[gen] --explicit-demos contains demo(s) not in man-pool (post-skip): {unknown}")
+        by_view = {args.explicit_name: explicit_demos}
+        print(f"[gen] Explicit-demos mode: name={args.explicit_name!r} base_view={args.explicit_base_view!r} "
+              f"demos={explicit_demos}")
+    elif args.by_viewpoint:
         # Legacy mode: one config per viewpoint, all demos in that viewpoint.
         by_view = man_by_view
     else:
@@ -337,6 +364,8 @@ def main():
         # entry keyed on the base viewpoint ("view1") applies to every subset of it.
         if view_key in refs_by_view:
             return refs_by_view[view_key]
+        if args.explicit_demos and view_key == args.explicit_name:
+            return refs_by_view.get(args.explicit_base_view)
         base = view_key.split("_subset")[0]
         return refs_by_view.get(base)
 
@@ -379,6 +408,7 @@ def main():
                 run_suffix_token=run_suffix_token,
                 vggt_max_frames=cfg_vggt_max_frames,
                 nav_stride=cfg_nav_stride,
+                _passthrough=cfg_params,
             )
             write_yaml(cfg_path, cfg)
             written_configs.append(cfg_path)
@@ -404,6 +434,7 @@ def main():
                         run_suffix_token=run_suffix_token,
                         vggt_max_frames=cfg_vggt_max_frames,
                         nav_stride=cfg_nav_stride,
+                        _passthrough=cfg_params,
                         il_frames_subdir=f"il_frames_padded_test_{view}",
                         suffix_extra="_test",
                     )
@@ -455,6 +486,7 @@ def main():
             run_suffix_token=run_suffix_token,
             vggt_max_frames=cfg_vggt_max_frames,
             nav_stride=cfg_nav_stride,
+            _passthrough=cfg_params,
         )
         write_yaml(cfg_path, cfg)
         written_configs.append(cfg_path)
@@ -482,6 +514,7 @@ def main():
                     run_suffix_token=run_suffix_token,
                     vggt_max_frames=cfg_vggt_max_frames,
                     nav_stride=cfg_nav_stride,
+                    _passthrough=cfg_params,
                 )
                 write_yaml(test_cfg_path, test_cfg)
                 written_configs.append(test_cfg_path)
