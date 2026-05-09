@@ -171,6 +171,8 @@ def main():
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument("--out_dir", default=None)
     parser.add_argument("--demo_names", nargs="+", default=None)
+    parser.add_argument("--all_demos", action="store_true",
+                        help="Process every demo in start_stop_json, ignoring config demo_names")
     cli = parser.parse_args()
 
     with open(cli.config) as f:
@@ -180,6 +182,8 @@ def main():
         config["out_dir"] = cli.out_dir
     if cli.demo_names is not None:
         config["demo_names"] = cli.demo_names
+    if cli.all_demos:
+        config["demo_names"] = []
 
     config.setdefault("demo_names", [])
 
@@ -289,8 +293,19 @@ def main():
                 if src_idx is not None:
                     break
         if src_idx is None:
+            forward_end = min(man_start + 100, demo_end)
+            for f in range(man_start + 1, forward_end + 1):
+                if f not in scene_pose_dict:
+                    continue
+                for idx, opd in enumerate(obj_pose_dicts):
+                    if f in opd:
+                        src_idx, first_frame = idx, f
+                        break
+                if src_idx is not None:
+                    break
+        if src_idx is None:
             print(f"  [SKIP] {demo_name}: no source covers a frame in "
-                  f"[{demo_start}, {man_start}] with scene+obj poses", flush=True)
+                  f"[{demo_start}, {min(man_start + 100, demo_end)}] with scene+obj poses", flush=True)
             continue
         if first_frame != man_start:
             print(f"  [INFO] {demo_name}: man_start={man_start} uncovered; "
@@ -346,6 +361,7 @@ def main():
             "centroid_sim": centroid_sim.tolist(),
             "centroid_2d": [u_2d, v_2d],
             "first_frame": first_frame,
+            "src_idx": src_idx,
         }
 
     # Save results
@@ -354,6 +370,84 @@ def main():
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"[DONE] Saved centroids for {len(results)} demos to {out_path}", flush=True)
+
+    # Per-source median centroid: project on first demo of that group.
+    by_src = {}
+    for demo, r in results.items():
+        by_src.setdefault(r["src_idx"], []).append((demo, r))
+    median_summary = {}
+    print("\n[MEDIAN] Per-source (per-view) median centroid (world, sim):", flush=True)
+    for src_idx in sorted(by_src.keys()):
+        group = by_src[src_idx]
+        worlds = np.array([r["centroid_world"] for _, r in group])
+        sims = np.array([r["centroid_sim"] for _, r in group])
+        med_world = np.median(worlds, axis=0)
+        med_sim = np.median(sims, axis=0)
+        n = len(group)
+        print(f"  src[{src_idx}] (n={n}): world={med_world.tolist()}  "
+              f"sim={med_sim.tolist()}", flush=True)
+        median_summary[src_idx] = {
+            "n_demos": n,
+            "median_world": med_world.tolist(),
+            "median_sim": med_sim.tolist(),
+            "demos": [d for d, _ in group],
+        }
+
+        # Pick a representative demo (first in group) to render the median on.
+        rep_demo, rep_r = group[0]
+        rep_frame = rep_r["first_frame"]
+        rep_scene_c2w = scene_pose_dict[rep_frame]
+        _, _, _, rep_h, rep_w, rep_fx, rep_fy, rep_cx, rep_cy = _get_runner(src_idx)
+        rep_local_man_start = (
+            int(local_start_end[rep_demo][0]) if rep_demo in local_start_end else 0
+        )
+        rep_mask, _ = _load_mask(
+            config["il_frames_dir"], rep_demo, local_frame=rep_local_man_start
+        )
+
+        # Build base image (RGB > mask > skip).
+        rgb_path = os.path.join(
+            config["il_frames_dir"], rep_demo, "rgb",
+            f"{rep_local_man_start:06d}.png",
+        )
+        if os.path.exists(rgb_path):
+            base_bgr = cv2.imread(rgb_path)
+            ref_h, ref_w = base_bgr.shape[:2]
+            source = "RGB"
+        elif rep_mask is not None:
+            base_bgr = cv2.cvtColor(rep_mask.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
+            ref_h, ref_w = base_bgr.shape[:2]
+            source = "mask"
+        else:
+            print(f"  [WARN] src[{src_idx}]: no base image for {rep_demo}, "
+                  "skipping median viz", flush=True)
+            continue
+
+        # Project + scale to image resolution (gsplat render res → image res).
+        u, v = _project_centroid_to_2d(
+            med_world, rep_scene_c2w, rep_fx, rep_fy, rep_cx, rep_cy
+        )
+        u_vis = u * (ref_w / rep_w)
+        v_vis = v * (ref_h / rep_h)
+        center = (int(round(u_vis)), int(round(v_vis)))
+        cv2.circle(base_bgr, center, 14, (0, 0, 255), -1)
+        cv2.circle(base_bgr, center, 16, (0, 255, 255), 2)
+        cv2.putText(
+            base_bgr, f"src[{src_idx}] median (n={n})",
+            (max(10, center[0] - 100), max(30, center[1] - 25)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2,
+        )
+
+        vis_dir = os.path.join(config["out_dir"], "visualizations")
+        os.makedirs(vis_dir, exist_ok=True)
+        med_path = os.path.join(vis_dir, f"median_src{src_idx}_on_{rep_demo}.png")
+        cv2.imwrite(med_path, base_bgr)
+        print(f"    Saved median viz on {source}: {med_path}", flush=True)
+
+    med_path = os.path.join(config["out_dir"], "centroid_medians.json")
+    with open(med_path, "w") as f:
+        json.dump(median_summary, f, indent=2)
+    print(f"[DONE] Saved per-source medians to {med_path}", flush=True)
 
 
 if __name__ == "__main__":
