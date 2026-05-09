@@ -542,6 +542,22 @@ def main():
         print(f"[INFO] demo_names not provided; auto-selected {len(demo_names)} "
               f"demos registered in at least one object pose file", flush=True)
 
+    # Drop any demos whose manipulation frame range doesn't intersect any
+    # object pose npz: the sampler+IK would skip them silently and the
+    # downstream save_h5 assertion ("robot_dir must exist") would then
+    # crash the whole renderer. Filter up front so the run completes
+    # cleanly with whatever subset has data.
+    _orig_demos = list(demo_names)
+    demo_names = [d for d in _orig_demos if _find_obj_idx_for_demo(d) is not None]
+    _skipped = [d for d in _orig_demos if d not in demo_names]
+    if _skipped:
+        print(f"[INFO] Skipping {len(_skipped)} demo(s) with no object pose "
+              f"registration: {_skipped}", flush=True)
+    if not demo_names:
+        print("[INFO] No demos remain after object-pose filtering; nothing "
+              "to do.", flush=True)
+        return
+
     # The unified IK variant does its own sampling (no upstream cam_deltas_json).
     # Seed empty per-demo deltas and let the post-IK loading step below
     # populate them from each rendered_robot/{demo}/cam_deltas.json.
