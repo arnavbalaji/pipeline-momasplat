@@ -1,6 +1,7 @@
 """YAML + CLI config loaders for pipeline scripts."""
 
 import argparse
+import os
 import yaml
 
 
@@ -75,6 +76,10 @@ def load_config_and_args():
 
     with open(cli.config) as f:
         cfg = yaml.safe_load(f)
+
+    # Stash absolute config path so downstream subprocesses (e.g. unified IK)
+    # can re-load the same YAML.
+    cfg["__config_path__"] = os.path.abspath(cli.config)
 
     # Apply CLI overrides
     for key in ["scene_checkpoint", "scene_colmap_dir", "scene_images_dir", "scene_poses",

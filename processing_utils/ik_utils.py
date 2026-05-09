@@ -19,6 +19,11 @@ def call_ik_pipeline(cfg, demo_names):
         cfg: config dict (from render_cam_delta_nvs load_config_and_args)
         demo_names: list of demo names to process
     """
+    ik_variant = str(cfg.get("ik_variant", "rpc" if cfg.get("use_rpc", True) else "classic")).lower()
+    if ik_variant == "unified":
+        _call_ik_pipeline_unified(cfg, demo_names)
+        return
+
     if cfg.get("use_rpc", True):
         script = cfg.get("ik_rpc_script", "ik_pipeline_rpc.py")
     else:
@@ -87,6 +92,67 @@ def call_ik_pipeline(cfg, demo_names):
 
     with open(log_path, "a") as log_f:
         log_f.write(f"\n=== IK call: {' '.join(cmd)} ===\n")
+        log_f.flush()
+        subprocess.run(
+            cmd,
+            check=True,
+            cwd=IK_BASE_DIR,
+            stdout=log_f,
+            stderr=log_f,
+            env=clean_env,
+        )
+
+
+def _call_ik_pipeline_unified(cfg, demo_names):
+    """Invoke the unified sampler+IK script (sample_and_ik_unified.py).
+
+    The unified script consumes the renderer's own YAML via --config and does
+    its own sampling, so it does not take --poses_json.
+    """
+    script = cfg.get("ik_unified_script", "sample_and_ik_unified.py")
+    script_path = os.path.join(IK_BASE_DIR, script)
+
+    config_path = cfg.get("ik_unified_config") or cfg.get("__config_path__")
+    if not config_path:
+        raise RuntimeError(
+            "ik_variant=unified requires the renderer's config path; "
+            "set ik_unified_config or invoke via render_cam_delta_nvs.py "
+            "(which stashes __config_path__)."
+        )
+
+    cmd = [
+        "/home/ec2-user/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
+        "python", script_path,
+        "--config", config_path,
+        "--ik_root_out_dir", cfg["ik_root_out_dir"],
+    ]
+    if demo_names:
+        cmd += ["--demo_names", *demo_names]
+    if cfg.get("ik_overwrite", False):
+        cmd.append("--ik_overwrite")
+    if cfg.get("ik_single_frame", False):
+        cmd.append("--ik_single_frame")
+    if cfg.get("cam_deltas_post_process", True) is False:
+        cmd.append("--no_post_process")
+    if cfg.get("head_practical_h1_range") is not None:
+        cmd += ["--head_practical_h1_range", *[str(x) for x in cfg["head_practical_h1_range"]]]
+    if cfg.get("head_practical_h2_range") is not None:
+        cmd += ["--head_practical_h2_range", *[str(x) for x in cfg["head_practical_h2_range"]]]
+
+    log_dir = os.path.join(cfg["ik_root_out_dir"], "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "ik_subprocess.log")
+
+    print(f"[INFO] Calling unified IK pipeline: {' '.join(cmd)}", flush=True)
+    print(f"[INFO] Unified IK subprocess log -> {log_path}", flush=True)
+
+    clean_env = {k: v for k, v in os.environ.items()
+                 if not k.startswith(("CONDA_", "VIRTUAL_ENV"))
+                 and k not in ("PYTHONPATH", "PYTHONHOME")}
+    clean_env["PATH"] = os.environ.get("PATH", "")
+
+    with open(log_path, "a") as log_f:
+        log_f.write(f"\n=== Unified IK call: {' '.join(cmd)} ===\n")
         log_f.flush()
         subprocess.run(
             cmd,
