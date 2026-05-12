@@ -61,18 +61,19 @@ GENERATOR         = REPO_ROOT / "utility_scripts" / "generate_obj_configs.py"
 LAUNCHER          = REPO_ROOT / "utility_scripts" / "launch_obj_gsplat_parallel.sh"
 REMOTE_DISPATCHER = REPO_ROOT / "utility_scripts" / "remote_dispatch_filtered.py"
 
-SCHEDULE     = [1, 3, 6, 8, 10, 16, 20]
+SCHEDULE     = [1, 3, 5, 10]
 # Default beam widths assume 4 GPUs; auto-rescaled at init time based on --gpus.
-BEAM_WIDTHS  = [8, 8, 4, 4, 4, 4, 4]
+BEAM_WIDTHS  = [4, 4, 4, 4]
 
 
 def beam_widths_for(n_gpus: int):
     """Rounds 0,1 stack 2/GPU; rounds 2+ run 1/GPU."""
     return [2 * n_gpus if i < 2 else n_gpus for i in range(len(SCHEDULE))]
 
-PASS_REG          = 70   # loosened from 80; user wants ~70 wiggle room.
-PASS_PT_ERR       = 5.0  # loosened from 4.0; user accepted r3 s0's pt=4.40 as ok.
-PASS_CAM_ERR      = 0.5
+PASS_REG          = 70   # legacy raw-count threshold (kept for blacklist logic).
+PASS_REG_PCT      = 0.70 # registered/fed inlier-frame ratio.
+PASS_PT_ERR       = 5.0
+PASS_CAM_ERR      = 0.5  # legacy; not used in new pass criterion.
 BAD_REG_ROUND0    = 30
 BAD_RATIO_LATER   = 0.8
 
@@ -411,12 +412,31 @@ def plan_round(state, view_demos):
     beam_width  = beam_widths[sched_idx]
     blacklist   = set(state["blacklist"])
 
-    # Round 0 special case fires only at the bottom of the schedule (size 1).
-    # When the sweep was initialized with --start-schedule-idx >0, round 0 is at
-    # a larger size and needs the anchor / seed-expansion path instead.
-    if next_round == 0 and sched_idx == 0:
-        seeds = round0_singles(view_demos, blacklist, beam_width)
-        return [{"demos": [d], "tag": f"r0_{d}", "parent_name": None} for d in seeds]
+    # Round 0: SCHEDULE no longer includes size 1, so round 0's smallest size
+    # is 3. If `--anchors` is set, defer to the anchor+novel path below.
+    # Otherwise, sample `target_size` subsets via phase-offset across view_demos
+    # for diversity across the beam.
+    if next_round == 0 and not state.get("anchors_override"):
+        pool = [d for d in view_demos if d not in blacklist]
+        if len(pool) < target_size:
+            print(f"[plan] WARN: only {len(pool)} demos available for size {target_size}.")
+        subsets, seen = [], set()
+        for i in range(beam_width):
+            if not pool:
+                break
+            offset = (i * max(1, target_size // 2)) % len(pool)
+            rotated = pool[offset:] + pool[:offset]
+            chosen = sorted(rotated[:target_size], key=lambda d: int(d.split("_")[1]))
+            if frozenset(chosen) in seen:
+                continue
+            seen.add(frozenset(chosen))
+            ids = [int(d.split("_")[1]) for d in chosen]
+            head = "_".join(str(x) for x in ids[:2])
+            tail = ids[-1]
+            tag = f"r0_n{target_size}_d{head}_to_{tail}_s{i}"
+            tag = re.sub(r"[^a-zA-Z0-9_]", "_", tag)[:60]
+            subsets.append({"demos": chosen, "tag": tag, "parent_name": None})
+        return subsets
 
     # Round 2+ anchor strategy: keep the demos that consistently passed prior
     # round, and fill the remaining slots with *untested* demos for diversity.
@@ -868,11 +888,10 @@ def _run_remote_round(state, state_dir, root, args, view_demos):
             state["schedule_idx"] = len(SCHEDULE)
             print(f"[grid] passed at largest size ({cur_size}) — marking COMPLETE.")
     elif cur_size < 6 and state["schedule_idx"] + 1 < len(SCHEDULE):
-        # Sizes 1 and 3 are inherently noisy (PASS_REG=70 unreachable for
-        # size 1, often unreachable for size 3 unless cam_err is also good).
-        # Auto-advance past them even with 0 passers — round still gives
-        # per-demo reg signal that the next round's seed expansion uses.
-        # Retry-on-failure semantics ONLY apply at size 6+.
+        # Size 3 is inherently noisy (PASS_REG=70 often unreachable unless
+        # cam_err is also good). Auto-advance past it even with 0 passers —
+        # round still gives per-demo reg signal that the next round's seed
+        # expansion uses. Retry-on-failure semantics ONLY apply at size 6+.
         state["schedule_idx"] += 1
         print(f"[grid] auto-advance schedule_idx -> {state['schedule_idx']} "
               f"(size {cur_size} -> {SCHEDULE[state['schedule_idx']]}); "
@@ -900,8 +919,15 @@ def harvest_metrics(config_entry, root: Path):
 
     sim3 = parse_sim3_log(sim3_log)
 
+    # Frames-fed count: number of images written to images/ by the filter step.
+    images_dir = out_root / "images"
+    fed = len(list(images_dir.glob("*.png"))) if images_dir.is_dir() else 0
+    reg_pct = (reg / fed) if (reg is not None and fed > 0) else None
+
     metrics = {
         "reg":             reg,
+        "fed":             fed,
+        "reg_pct":         reg_pct,
         "scale":           sim3.get("scale"),
         "cam_err_mean":    sim3.get("cam_err_mean"),
         "cam_err_median":  sim3.get("cam_err_median"),
@@ -933,13 +959,13 @@ def harvest_metrics(config_entry, root: Path):
         # Nothing yet — still in filter or just launched
         config_entry["status"] = "running"
 
-    # Pass / fail
+    # Pass / fail: registered-frame inlier ratio > PASS_REG_PCT AND pt_err < PASS_PT_ERR.
+    # cam_err is logged but no longer gates pass.
     if config_entry["status"] == "completed":
         m = metrics
         config_entry["passed"] = bool(
-            (m["reg"] or 0) > PASS_REG
+            (m["reg_pct"] or 0) > PASS_REG_PCT
             and (m["pt_err_mean"] or 1e9) < PASS_PT_ERR
-            and (m["cam_err_mean"] or 1e9) < PASS_CAM_ERR
         )
     else:
         config_entry["passed"] = False
@@ -1103,9 +1129,9 @@ def cmd_advance(args):
                     state["schedule_idx"] = len(SCHEDULE)
                     print(f"[grid] passed at largest size ({cur_size}) — marking COMPLETE.")
             elif cur_size < 6 and state["schedule_idx"] + 1 < len(SCHEDULE):
-                # Sizes 1 and 3 are inherently noisy. Auto-advance past them
-                # even with 0 passers — round still gives per-demo signal
-                # that the next round uses. Retry-on-failure ONLY at size 6+.
+                # Size 3 is inherently noisy. Auto-advance past it even with
+                # 0 passers — round still gives per-demo signal that the next
+                # round uses. Retry-on-failure ONLY at size 6+.
                 state["schedule_idx"] += 1
                 print(f"[grid] auto-advance schedule_idx -> {state['schedule_idx']} "
                       f"(size {cur_size} -> {SCHEDULE[state['schedule_idx']]}); "

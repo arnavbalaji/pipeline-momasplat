@@ -186,7 +186,9 @@ def main():
         _demo_names_file = m.get('demo_names_vggt') or p.get('demo_names_vggt')
         if _demo_names_file:
             import json as _json
-            _all_demos = _json.load(open(f"{root}/{_demo_names_file}"))
+            _raw = _json.load(open(f"{root}/{_demo_names_file}"))
+            # Accept either flat list or {"demos": [...]} wrapper
+            _all_demos = _raw.get("demos", _raw) if isinstance(_raw, dict) else _raw
             _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
             _man_demos = [d for d in _all_demos if d not in _nav]
             if _man_demos:
@@ -493,7 +495,7 @@ def main():
         )
 
         # --- Task: Interpolate Frames (Using Aligned Path) ---
-        use_smooth = m.get('smooth_interp', False)
+        use_smooth = m.get('smooth_interp', True)
         interp_script = "interpolate_poses_smooth.py" if use_smooth else "interpolate_frames_with_outlier_detection.py"
         interp_out_npz = f"{obj_model_root}/obj_poses_interpolated{'_smooth' if use_smooth else ''}.npz"
         interp_cmd = (
