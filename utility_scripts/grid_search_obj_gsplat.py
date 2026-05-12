@@ -61,7 +61,7 @@ GENERATOR         = REPO_ROOT / "utility_scripts" / "generate_obj_configs.py"
 LAUNCHER          = REPO_ROOT / "utility_scripts" / "launch_obj_gsplat_parallel.sh"
 REMOTE_DISPATCHER = REPO_ROOT / "utility_scripts" / "remote_dispatch_filtered.py"
 
-SCHEDULE     = [1, 3, 5, 10]
+SCHEDULE     = [3, 6, 10, 20]
 # Default beam widths assume 4 GPUs; auto-rescaled at init time based on --gpus.
 BEAM_WIDTHS  = [4, 4, 4, 4]
 
@@ -72,7 +72,7 @@ def beam_widths_for(n_gpus: int):
 
 PASS_REG          = 70   # legacy raw-count threshold (kept for blacklist logic).
 PASS_REG_PCT      = 0.70 # registered/fed inlier-frame ratio.
-PASS_PT_ERR       = 5.0
+PASS_PT_ERR       = 3.0
 PASS_CAM_ERR      = 0.5  # legacy; not used in new pass criterion.
 BAD_REG_ROUND0    = 30
 BAD_RATIO_LATER   = 0.8
