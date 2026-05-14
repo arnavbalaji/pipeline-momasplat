@@ -250,6 +250,9 @@ def build_dense_segment_smooth(
     cyclic_ratio: float,
     cyclic_min_dist: float,
     find_prev_start: bool = False,
+    demo_min_frame: int = None,
+    demo_max_frame: int = None,
+    interpolate_back: int = 0,
 ) -> tuple:
     """
     Build a dense frame sequence for one segment.
@@ -266,61 +269,166 @@ def build_dense_segment_smooth(
     """
     empty = ([], [], None, None, None, None, {})
 
+    # Inclusive demo window helper (matches forward/backward scan convention).
+    def _in_demo(idx):
+        if idx is None:
+            return False
+        f = int(frame_ids[idx])
+        if demo_min_frame is not None and f < demo_min_frame:
+            return False
+        if demo_max_frame is not None and f > demo_max_frame:
+            return False
+        return True
+
     # --- resolve start ---
+    target_fid = int(get_frame_id_from_name(start_name))
+    sorted_fids = np.array(
+        [int(get_frame_id_from_name(n)) for n in image_names], dtype=np.int32
+    )
+
+    def _scan_forward_non_outlier(start_pos):
+        """Walk forward from start_pos, return first non-outlier index inside
+        the demo window. Trims the segment to begin at the first available
+        registered frame; no fixed-radius bound around target_fid."""
+        for i in range(start_pos, len(image_names)):
+            f = int(sorted_fids[i])
+            if demo_max_frame is not None and f > demo_max_frame:
+                return None
+            if i in outlier_indices:
+                continue
+            return i
+        return None
+
+    def _scan_backward_non_outlier(start_pos):
+        """Walk backward from start_pos, return first non-outlier index inside
+        the demo window. Trims the segment to begin at the first available
+        registered frame; no fixed-radius bound around target_fid."""
+        for i in range(start_pos, -1, -1):
+            f = int(sorted_fids[i])
+            if demo_min_frame is not None and f < demo_min_frame:
+                return None
+            if i in outlier_indices:
+                continue
+            return i
+        return None
+
+    used_fallback_start = False
     start_matches = np.where(image_names == start_name)[0]
-    if len(start_matches) > 0:
+    if (
+        len(start_matches) > 0
+        and int(start_matches[0]) not in outlier_indices
+        and _in_demo(int(start_matches[0]))
+    ):
         start_i = int(start_matches[0])
     else:
-        if find_prev_start:
-            start_i = find_prev_valid_frame(image_names, start_name)
-        else:
-            start_i = find_next_valid_frame(image_names, start_name)
-        if start_i is None:
-            print("Skipping segment: no valid start frame found.")
-            return empty
-        gap = abs(int(get_frame_id_from_name(image_names[start_i])) - int(get_frame_id_from_name(start_name)))
-        if gap > 100:
-            print("Skipping segment: no valid start frame within 100 frames.")
-            return empty
+        used_fallback_start = True
+        # Walk forward and backward from target, skipping outliers, staying
+        # inside the demo window and within 100 frames of start_name. Pick the
+        # closer of the two surviving candidates.
+        next_pos = int(np.searchsorted(sorted_fids, target_fid, side="left"))
+        prev_pos = next_pos - 1
+        next_idx = _scan_forward_non_outlier(next_pos)
+        prev_idx = _scan_backward_non_outlier(prev_pos)
 
-    if start_i in outlier_indices:
-        print(f"Skipping segment: start index {start_i} ({start_name}) is an outlier.")
-        return empty
+        prev_f = None if prev_idx is None else int(sorted_fids[prev_idx])
+        next_f = None if next_idx is None else int(sorted_fids[next_idx])
+
+        if prev_f is None and next_f is None:
+            print(
+                f"Skipping segment: no non-outlier start frame near {start_name} "
+                f"within demo window [{demo_min_frame}, {demo_max_frame}]."
+            )
+            return empty
+        if prev_f is None:
+            start_i = int(next_idx)
+        elif next_f is None:
+            start_i = int(prev_idx)
+        else:
+            d_prev = abs(prev_f - target_fid)
+            d_next = abs(next_f - target_fid)
+            if d_prev < d_next or (d_prev == d_next and find_prev_start):
+                start_i = int(prev_idx)
+            else:
+                start_i = int(next_idx)
+        print(
+            f"  fallback start: requested={start_name} -> "
+            f"resolved={image_names[start_i]} (idx={start_i})"
+        )
 
     desired_end_frame = int(get_frame_id_from_name(end_name))
 
     end_matches = np.where(image_names == end_name)[0]
-    if len(end_matches) > 0:
+    if len(end_matches) > 0 and _in_demo(int(end_matches[0])):
         end_i = int(end_matches[0])
     else:
         end_i = None
         if not interpolate_to_end:
-            end_i = find_prev_valid_frame(image_names, end_name)
-            if end_i is None:
+            target_eid = int(get_frame_id_from_name(end_name))
+
+            def _end_ok(idx):
+                if idx is None:
+                    return None
+                f = int(get_frame_id_from_name(image_names[idx]))
+                if demo_min_frame is not None and f < demo_min_frame:
+                    return None
+                if demo_max_frame is not None and f > demo_max_frame:
+                    return None
+                return f
+
+            prev_e = find_prev_valid_frame(image_names, end_name)
+            next_e = find_next_valid_frame(image_names, end_name)
+            prev_ef = _end_ok(prev_e)
+            next_ef = _end_ok(next_e)
+
+            if prev_ef is None and next_ef is None:
+                print(
+                    f"Skipping segment: no valid end frame near {end_name} "
+                    f"within demo window [{demo_min_frame}, {demo_max_frame}]."
+                )
                 return empty
-            print("Using prev valid frame before end_name:", image_names[end_i])
+            if prev_ef is None:
+                end_i = int(next_e)
+            elif next_ef is None:
+                end_i = int(prev_e)
+            else:
+                # Prefer the closer one; tie-break toward prev (keeps fill
+                # bounded by registered keyframes).
+                end_i = int(prev_e) if abs(prev_ef - target_eid) <= abs(next_ef - target_eid) else int(next_e)
+            print("Using fallback valid frame for end_name:", image_names[end_i])
             desired_end_frame = int(get_frame_id_from_name(image_names[end_i]))
 
-    pos = int(np.searchsorted(frame_ids, desired_end_frame, side="right") - 1)
+    # Cap the search by the demo window so we never reach across into the
+    # next demo's keyframes.
+    capped_end = desired_end_frame
+    if demo_max_frame is not None:
+        capped_end = min(capped_end, int(demo_max_frame))
+    pos = int(np.searchsorted(frame_ids, capped_end, side="right") - 1)
+    # Walk back into the demo window if searchsorted landed outside it.
+    while pos >= 0 and not _in_demo(pos):
+        pos -= 1
     if pos < start_i:
         print(
-            f"Skipping segment: desired_end_frame={desired_end_frame} is before "
-            f"start frame {frame_ids[start_i]} (start_name={start_name})"
+            f"Skipping segment: desired_end_frame={desired_end_frame} (capped={capped_end}) "
+            f"is before start frame {frame_ids[start_i]} (start_name={start_name}) "
+            f"or outside demo window [{demo_min_frame}, {demo_max_frame}]."
         )
         return empty
 
     last_valid_i = pos
-    while last_valid_i in outlier_indices:
+    while last_valid_i in outlier_indices or not _in_demo(last_valid_i):
         last_valid_i -= 1
         if last_valid_i < start_i:
-            raise ValueError("No non-outlier keyframes up to desired_end_frame.")
+            raise ValueError("No non-outlier in-demo keyframes up to desired_end_frame.")
 
     if (end_i is not None) and (not interpolate_to_end):
         if last_valid_i > end_i:
             last_valid_i = end_i
 
-    # --- collect non-outlier keyframe indices in [start_i, last_valid_i] ---
-    kf_indices = [i for i in range(start_i, last_valid_i + 1) if i not in outlier_indices]
+    # --- collect non-outlier in-demo keyframe indices in [start_i, last_valid_i] ---
+    kf_indices = [
+        i for i in range(start_i, last_valid_i + 1)
+        if i not in outlier_indices and _in_demo(i)
+    ]
 
     if len(kf_indices) == 0:
         print("Skipping segment: no valid keyframes.")
@@ -350,7 +458,10 @@ def build_dense_segment_smooth(
     if len(kf_indices) == 1:
         only_f = int(frame_ids[kf_indices[0]])
         only_T = camtoworlds[kf_indices[0]]
-        seg_frames = list(range(only_f, desired_end_frame + 1))
+        tail_end = desired_end_frame
+        if demo_max_frame is not None:
+            tail_end = min(tail_end, int(demo_max_frame))
+        seg_frames = list(range(only_f, tail_end + 1))
         seg_Ts = [only_T] * len(seg_frames)
         return seg_frames, seg_Ts, start_i, end_i, last_valid_i, desired_end_frame, meta_extra
 
@@ -365,6 +476,24 @@ def build_dense_segment_smooth(
 
     seg_frames = []
     seg_Ts = []
+
+    # --- Optional back-extrapolation: hold the first kept keyframe pose ---
+    # Triggered only when start was resolved via fallback and the requested
+    # target frame id is earlier than the first kept keyframe. Prepends up to
+    # `interpolate_back` constant-pose frames before f_start.
+    if used_fallback_start and interpolate_back > 0 and target_fid < f_start:
+        T_first = camtoworlds[kf_indices[0]]
+        back_lo = target_fid
+        if demo_min_frame is not None:
+            back_lo = max(back_lo, int(demo_min_frame))
+        back_n = min(interpolate_back, f_start - back_lo)
+        back_frames = list(range(f_start - back_n, f_start))
+        for f in back_frames:
+            seg_frames.append(f)
+            seg_Ts.append(T_first)
+        print(f"  back-hold {back_n} frames "
+              f"[{back_frames[0]}..{back_frames[-1]}] before f_start={f_start} "
+              f"(target_fid={target_fid})")
 
     idx = 0  # current keyframe pointer
     while idx < len(kf_indices) - 1:
@@ -393,10 +522,13 @@ def build_dense_segment_smooth(
     seg_frames.append(int(kf_fids[-1]))
     seg_Ts.append(camtoworlds[kf_indices[-1]])
 
-    # --- hold last pose if interpolate_to_end ---
+    # --- hold last pose if interpolate_to_end (clamped to demo window) ---
     T_last = seg_Ts[-1]
     if interpolate_to_end and desired_end_frame > f_end:
-        for f in range(f_end + 1, desired_end_frame + 1):
+        tail_end = desired_end_frame
+        if demo_max_frame is not None:
+            tail_end = min(tail_end, int(demo_max_frame))
+        for f in range(f_end + 1, tail_end + 1):
             seg_frames.append(f)
             seg_Ts.append(T_last)
 
@@ -506,6 +638,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--interpolate_back", type=int, default=0,
+        help=(
+            "When start_name is resolved via fallback to a later frame than\n"
+            "requested, prepend up to this many frames before the resolved\n"
+            "start, each holding the first kept keyframe's pose constant.\n"
+            "Default: 0 (disabled)."
+        ),
+    )
+    ap.add_argument(
         "--cyclic_min_dist", type=float, default=0.1,
         help=(
             "Minimum SE(3) distance d(A, B) for B to be considered a cyclic detour.\n"
@@ -573,23 +714,32 @@ def main():
     if args.single_segment:
         sid_min = int(frame_ids.min())
         sid_max = int(frame_ids.max())
-        start_end_list = [sid_min, sid_max]
+        # Each entry: (man_start, man_end, nav_start, nav_end)
+        seg_entries = [(sid_min, sid_max, sid_min, sid_max)]
         print(f"[single_segment] using [{sid_min}..{sid_max}]")
     else:
         if not args.il_start_end_frames_path:
             raise SystemExit("Must provide --il_start_end_frames_path or --single_segment")
         raw = json.load(open(args.il_start_end_frames_path, "r"))
-        start_end_list = []
+        seg_entries = []
         for key in raw:
-            start_end_list.extend([raw[key][0], raw[key][1]])
+            entry = raw[key]
+            man_s, man_e = int(entry[0]), int(entry[1])
+            nav_s = int(entry[2]) if len(entry) > 2 else man_s
+            nav_e = int(entry[3]) if len(entry) > 3 else man_e
+            seg_entries.append((man_s, man_e, nav_s, nav_e))
 
     out_frames, out_Ts, seg_meta = [], [], []
-    num_pairs = len(start_end_list) // 2
+    num_pairs = len(seg_entries)
     use_frame_prefix = "frame" in image_names[0]
 
+    prev_nav_end = None
     for seg_idx in range(num_pairs):
-        sid = start_end_list[2 * seg_idx]
-        eid = start_end_list[2 * seg_idx + 1]
+        sid, eid, nav_s, nav_e = seg_entries[seg_idx]
+        # Demo window: starts at previous demo's nav_end (chain boundary), or
+        # this demo's nav_start for the first demo. Ends at this demo's nav_end.
+        demo_min_frame = int(prev_nav_end) if prev_nav_end is not None else int(nav_s)
+        demo_max_frame = int(nav_e)
         if args.name_prefix:
             start_name = args.name_prefix + str(sid).zfill(6) + ".png"
             end_name   = args.name_prefix + str(eid).zfill(6) + ".png"
@@ -620,7 +770,11 @@ def main():
             cyclic_ratio=args.cyclic_ratio,
             cyclic_min_dist=args.cyclic_min_dist,
             find_prev_start=args.find_prev_start,
+            demo_min_frame=demo_min_frame,
+            demo_max_frame=demo_max_frame,
+            interpolate_back=args.interpolate_back,
         )
+        prev_nav_end = nav_e
 
         if not seg_frames:
             print(f"  [INFO] Skipping empty segment.")

@@ -174,6 +174,8 @@ def main():
         filter_cmd += f" --vggt-max-frames {int(m['vggt_max_frames'])}"
     if m.get('maximum_gap') is not None:
         filter_cmd += f" --maximum-gap {m['maximum_gap']}"
+    if m.get('min_mask_pixels') is not None:
+        filter_cmd += f" --min-mask-pixels {int(m['min_mask_pixels'])}"
     if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
         nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
         filter_cmd += f" --nav_demos {nav_demos_str}"

@@ -7,7 +7,7 @@ from pipeline_utils import load_config, run_command, get_video_longside
 from processing_utils import wandb_logging
 
 
-def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, test_holdout_every_n=8):
+def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, test_holdout_every_n=8, exclude_frames=None):
     """Build train_list.txt / test_list.txt under colmap_path that exclude any
     image whose frame index falls inside a skipped demo's padded range.
 
@@ -28,8 +28,11 @@ def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, t
     with open(skip_path) as f:
         skip_data = _json.load(f)
     skip_demos = skip_data.get("skip", []) if isinstance(skip_data, dict) else list(skip_data)
-    if not skip_demos:
-        print(f"[filter_skip_demos] skip list empty, no filtering needed")
+    # Per-frame exclude list (e.g. registered frames whose object masks are stale/missing).
+    # Normalize to bare stems so callers can pass either "001713" or "001713.png".
+    exclude_set = {os.path.splitext(str(x))[0] for x in (exclude_frames or [])}
+    if not skip_demos and not exclude_set:
+        print(f"[filter_skip_demos] skip list + exclude_frames empty, no filtering needed")
         return
     if not os.path.exists(global_frames_json):
         print(f"[filter_skip_demos] {global_frames_json} not found, cannot resolve frame ranges")
@@ -92,7 +95,7 @@ def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, t
             unparseable += 1
             kept.append(name)  # don't drop names we can't parse
             continue
-        if _is_skipped(frame_idx):
+        if _is_skipped(frame_idx) or stem in exclude_set:
             dropped.append(name)
         else:
             kept.append(name)
@@ -397,6 +400,27 @@ def main():
         )
 
     # -------------------------------------------------------------------------
+    # Side-by-side QA GIF: registered RGB | scene_mask | overlay → wandb
+    # Runs only when both sparse/0 and scene_masks/ exist on disk (silently
+    # skipped otherwise so it doesn't gate the rest of the pipeline).
+    # -------------------------------------------------------------------------
+    _sparse0 = os.path.join(colmap_out_path, colmap_subdir, "colmap", "sparse", "0")
+    if os.path.isfile(os.path.join(_sparse0, "images.bin")) and os.path.isdir(scene_masks_path):
+        _gif_out = os.path.join(log_dir, "registered_vs_mask.gif")
+        run_step(
+            "registered_vs_mask_gif",
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utility_scripts', 'build_registered_mask_gif.py')} "
+            f"--sparse_dir {_sparse0} "
+            f"--images_dir {shared_frames_dir} "
+            f"--masks_dir {scene_masks_path} "
+            f"--out_gif {_gif_out} "
+            f"--max_frames 60 --fps 6 --max_side 480",
+            log_file=os.path.join(log_dir, "04b_registered_vs_mask_gif.log"),
+            env_name=env_cfg['nerf_env'],
+            cuda_visible=env_cfg['cuda_devices'],
+        )
+
+    # -------------------------------------------------------------------------
     # Task 3: NerfBaselines Training
     # -------------------------------------------------------------------------
     if 'gsplat' not in skip:
@@ -411,11 +435,16 @@ def main():
         # colmap loader auto-reads <colmap_path>/{train,test}_list.txt when
         # present (datasets/colmap.py:413). Opt-out with `params.filter_skip_demos: false`.
         if cfg['params'].get('filter_skip_demos', True):
+            _excl = cfg['params'].get('exclude_frames', None)
+            if isinstance(_excl, str) and os.path.isfile(_excl):
+                with open(_excl) as _f:
+                    _excl = [ln.strip() for ln in _f if ln.strip()]
             _write_filtered_split_lists(
                 input_dir=input_dir,
                 colmap_path=os.path.join(colmap_out_path, colmap_subdir),
                 global_frames_json=global_frames_json,
                 test_holdout_every_n=int(cfg['params'].get('test_holdout_every_n', 8)),
+                exclude_frames=_excl,
             )
         # WANDB_PROJECT and WANDB_NAME are already in os.environ (set above);
         # run_command's `env = os.environ.copy()` carries them to the child.

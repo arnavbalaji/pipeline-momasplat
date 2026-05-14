@@ -198,7 +198,7 @@ def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
             continue
         # Determine which object IDs this demo needs
         if start_clicks and d.name in start_clicks:
-            obj_ids = [int(k) for k in start_clicks[d.name] if k != 'start_frame']
+            obj_ids = [int(k) for k in start_clicks[d.name] if k not in ('start_frame', 'start_frames')]
         else:
             obj_ids = list(range(num_objects))
         for obj_id in obj_ids:
@@ -395,7 +395,7 @@ def main():
         for demo in sorted(clicks.keys()):
             entry = clicks[demo]
             sf = entry.get('start_frame') if isinstance(entry, dict) else None
-            obj_keys = sorted(k for k in (entry.keys() if isinstance(entry, dict) else []) if k != 'start_frame')
+            obj_keys = sorted(k for k in (entry.keys() if isinstance(entry, dict) else []) if k not in ('start_frame', 'start_frames'))
             for obj_id in obj_keys:
                 pts = entry[obj_id]
                 rows.append([demo, obj_id, sf, str(pts)])
@@ -690,6 +690,7 @@ def main():
                 f"--root_dir {gsam_data_dir} "
                 f"--mask-dir masks_{i} "
                 f"--output-dir masked_rgb_{i} "
+                f"{'--overwrite ' if overwrite_sam2 else ''}"
                 f"--workers 16",
                 log_file=os.path.join(log_dir, f"02a_generate_masked_rgb_{i}.log"),
                 env_name=env_cfg['sam2_env'],

@@ -245,6 +245,7 @@ body {
   display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px;
 }
 .obj-id { font-size: 12px; color: #a0aec0; font-weight: 600; }
+.frame-tag { font-size: 11px; color: #6ee7b7; font-family: ui-monospace, monospace; background: #1a1a2e; padding: 1px 6px; border-radius: 3px; margin-left: 6px; }
 .del-btn {
   background: none; border: none; color: #e94560; cursor: pointer;
   font-size: 17px; line-height: 1; padding: 0 3px;
@@ -419,7 +420,8 @@ const PALETTE = [
 ];
 const HIT_RADIUS = 8;          // canvas-px hit radius for picking points
 
-// state[demoId] = { sampled_frames:[int], selected_frame:int, objects:[{id,label,label_idx,component_name,points:[{x,y,label}]}] }
+// state[demoId] = { sampled_frames:[int], objects:[{id,label,label_idx,component_name,start_frame:int,points:[{x,y,label}]}] }
+// (legacy: demo-level selected_frame replaced by per-object start_frame; UI picks frame for the active row)
 let state         = {};
 let reverseMapping = {};
 let labelToId      = {};
@@ -493,6 +495,18 @@ function refreshDemoCheck(id) {
   if (check) check.textContent = demoIsValid(id) ? '✓' : '';
 }
 
+// Helper: which frame should the canvas + frame strip be showing?
+// Uses the active object's start_frame; falls back to the first sampled frame.
+function activeFrame() {
+  const demo = state[currentDemo];
+  if (!demo) return 0;
+  if (selectedObjIdx !== null && demo.objects[selectedObjIdx]) {
+    const sf = demo.objects[selectedObjIdx].start_frame;
+    if (Number.isInteger(sf)) return sf;
+  }
+  return (demo.sampled_frames && demo.sampled_frames[0]) || 0;
+}
+
 function selectDemo(demoId) {
   if (currentDemo) {
     const prev = document.getElementById(`di-${CSS.escape(currentDemo)}`);
@@ -503,7 +517,11 @@ function selectDemo(demoId) {
   const el = document.getElementById(`di-${CSS.escape(demoId)}`);
   if (el) el.classList.add('active');
   if (!state[demoId]) {
-    state[demoId] = { sampled_frames: [0], selected_frame: 0, objects: [] };
+    state[demoId] = { sampled_frames: [0], objects: [] };
+  }
+  // Auto-select first object if any exist so frame strip shows that object's frame.
+  if (state[demoId].objects && state[demoId].objects.length > 0) {
+    selectedObjIdx = 0;
   }
   loadCurrentFrame();
   renderFrameStrip();
@@ -511,7 +529,7 @@ function selectDemo(demoId) {
 }
 
 function loadCurrentFrame() {
-  const demo = state[currentDemo];
+  const fn = activeFrame();
   const img = document.getElementById('base-img');
   img.onload = () => {
     imgNaturalW = img.naturalWidth;
@@ -526,7 +544,7 @@ function loadCurrentFrame() {
     resetView();
     schedulePredict();
   };
-  img.src = `/api/image/${encodeURIComponent(currentDemo)}/${demo.selected_frame}?t=${Date.now()}`;
+  img.src = `/api/image/${encodeURIComponent(currentDemo)}/${fn}?t=${Date.now()}`;
 }
 
 // ---- SAM2 interactive predict ----
@@ -555,7 +573,7 @@ function runPredict() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       demo_id: currentDemo,
-      frame:   demo.selected_frame,
+      frame:   activeFrame(),
       points, labels, color,
     }),
   }).then(r => {
@@ -581,9 +599,17 @@ function renderFrameStrip() {
     strip.innerHTML = '<span class="strip-label">Frame</span>'; return;
   }
   const demo = state[currentDemo];
-  let html = '<span class="strip-label">Frame</span>';
+  const cur  = activeFrame();
+  let label = 'Frame';
+  if (selectedObjIdx !== null && demo.objects[selectedObjIdx]) {
+    const o = demo.objects[selectedObjIdx];
+    label = `Frame (${o.label || o.id})`;
+  } else {
+    label = 'Frame (select an object)';
+  }
+  let html = `<span class="strip-label">${label}</span>`;
   for (const fn of demo.sampled_frames) {
-    const sel = fn === demo.selected_frame ? ' selected' : '';
+    const sel = fn === cur ? ' selected' : '';
     html += `<div class="frame-thumb${sel}" onclick="selectFrame(${fn})">
                <img src="/api/image/${encodeURIComponent(currentDemo)}/${fn}" alt="" />
                <div class="frame-no">${String(fn).padStart(6,'0')}</div>
@@ -592,22 +618,22 @@ function renderFrameStrip() {
   strip.innerHTML = html;
 }
 
+// Picking a frame now sets the ACTIVE object's start_frame. Other objects'
+// frames are unchanged. If no object is active, no-op (UI prompts the user).
 function selectFrame(fn) {
   if (!currentDemo) return;
   const demo = state[currentDemo];
-  if (demo.selected_frame === fn) return;
-  const hasPts = (demo.objects || []).some(o => (o.points || []).length > 0);
-  if (hasPts) {
-    if (!confirm(`Switch to frame ${fn}? Existing points for this demo will be cleared.`)) return;
-    if (lockedObjects) {
-      // Keep the locked component rows; just drop the points.
-      demo.objects.forEach(o => { o.points = []; });
-    } else {
-      demo.objects = [];
-    }
-    selectedObjIdx = null;
+  if (selectedObjIdx === null || !demo.objects[selectedObjIdx]) {
+    showStatus('Select an object row first, then pick its start frame', 'err');
+    return;
   }
-  demo.selected_frame = fn;
+  const obj = demo.objects[selectedObjIdx];
+  if (obj.start_frame === fn) return;
+  if ((obj.points || []).length > 0) {
+    if (!confirm(`Switch ${obj.label || obj.id} to frame ${fn}? Its existing clicks will be cleared.`)) return;
+    obj.points = [];
+  }
+  obj.start_frame = fn;
   loadCurrentFrame();
   renderFrameStrip();
   renderObjList();
@@ -817,6 +843,7 @@ function renderObjList() {
              style="border-left-color:${color}">
           <div class="card-top">
             <span class="obj-id">ID ${obj.id}</span>
+            <span class="frame-tag" title="start_frame">f=${Number.isInteger(obj.start_frame) ? obj.start_frame : '?'}</span>
           </div>
           <div class="locked-label" style="color:${color}">${escHtml(obj.label || '')}</div>
           <div class="points-list">
@@ -837,6 +864,7 @@ function renderObjList() {
            style="border-left-color:${color}">
         <div class="card-top">
           <span class="obj-id">ID ${obj.id}</span>
+          <span class="frame-tag" title="start_frame">f=${Number.isInteger(obj.start_frame) ? obj.start_frame : '?'}</span>
           <button class="del-btn" onclick="deleteObj(event,${i})" title="Delete object">&#x2715;</button>
         </div>
         <select class="label-select" id="ls-${i}"
@@ -875,7 +903,11 @@ function buildLabelOptions(currentLabel, isOther) {
 
 function selectObj(i) {
   selectedObjIdx = i;
-  renderObjList(); renderCanvas();
+  // Switching active object swaps the canvas + frame strip to its start_frame.
+  loadCurrentFrame();
+  renderFrameStrip();
+  renderObjList();
+  renderCanvas();
   const card = document.getElementById(`oc-${i}`);
   if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   schedulePredict();
@@ -959,8 +991,9 @@ function confirmLabelDialog() {
     let n = 0; while (used.includes(n)) n++;
     newId = String(n);
   }
-  if (!state[currentDemo]) state[currentDemo] = { sampled_frames: [0], selected_frame: 0, objects: [] };
-  state[currentDemo].objects.push({ id: newId, label: label || newId, points: [] });
+  if (!state[currentDemo]) state[currentDemo] = { sampled_frames: [0], objects: [] };
+  const initSf = (state[currentDemo].sampled_frames && state[currentDemo].sampled_frames[0]) || 0;
+  state[currentDemo].objects.push({ id: newId, label: label || newId, start_frame: initSf, points: [] });
   selectObj(state[currentDemo].objects.length - 1);
   renderObjList(); renderCanvas();
 }
@@ -968,15 +1001,37 @@ function confirmLabelDialog() {
 function buildSavePayload() {
   // Format per object: [[x, y, label], ...] where label is 1 (positive) or 0 (negative).
   // Each object must have at least one positive point.
+  // Per-object start frames are emitted under "start_frames" (id -> frame).
+  // Demo-level "start_frame" is kept for back-compat — set to the most-common
+  // per-object frame (or first object's) so legacy readers still pick a sane default.
   const out = {};
   const labelMap = {};
   for (const [demoId, demo] of Object.entries(state)) {
     if (!demo.objects || demo.objects.length === 0) continue;
-    const entry = { start_frame: demo.selected_frame };
+    const startFramesById = {};
     let any = false;
+    const objsWithPts = [];
     for (const obj of demo.objects) {
       const pts = obj.points || [];
       if (!pts.some(p => p.label === 1)) continue;   // need >=1 positive
+      objsWithPts.push(obj);
+    }
+    if (objsWithPts.length === 0) continue;
+    // Pick a back-compat default: mode of per-object start frames.
+    const counts = {};
+    for (const obj of objsWithPts) {
+      const sf = Number.isInteger(obj.start_frame) ? obj.start_frame : 0;
+      counts[sf] = (counts[sf] || 0) + 1;
+    }
+    let defaultSf = 0, best = -1;
+    for (const [sf, n] of Object.entries(counts)) {
+      if (n > best) { best = n; defaultSf = parseInt(sf); }
+    }
+    const entry = { start_frame: defaultSf, start_frames: startFramesById };
+    for (const obj of objsWithPts) {
+      const pts = obj.points || [];
+      const sf = Number.isInteger(obj.start_frame) ? obj.start_frame : defaultSf;
+      startFramesById[obj.id] = sf;
       entry[obj.id] = pts.map(p => [p.x, p.y, p.label]);
       any = true;
       // Capture the user's text label so the server can persist a sidecar
@@ -1185,7 +1240,7 @@ def _load_objects_decl(path):
     return decl, flat
 
 
-def _component_template():
+def _component_template(default_frame=0):
     """Fresh per-demo objects list seeded from COMPONENT_LIST (no points)."""
     return [
         {
@@ -1193,18 +1248,19 @@ def _component_template():
             'label': c['display_label'],
             'label_idx': c['label_idx'],
             'component_name': c['component_name'],
+            'start_frame': default_frame,
             'points': [],
         }
         for c in COMPONENT_LIST
     ]
 
 
-def _apply_locked_schema(demo_objects):
+def _apply_locked_schema(demo_objects, default_frame=0):
     """Reconcile a demo's saved objects list with COMPONENT_LIST.
 
-    Preserves any saved points keyed by component idx, fills in missing
-    components from the template, and drops any saved entries with ids
-    outside the declared component range.
+    Preserves any saved points + per-object start_frame keyed by component idx,
+    fills in missing components from the template, and drops any saved entries
+    with ids outside the declared component range.
     """
     if not COMPONENT_LIST:
         return demo_objects
@@ -1218,6 +1274,7 @@ def _apply_locked_schema(demo_objects):
             'label': c['display_label'],
             'label_idx': c['label_idx'],
             'component_name': c['component_name'],
+            'start_frame': int((prev or {}).get('start_frame', default_frame)),
             'points': (prev or {}).get('points', []),
         })
     return out
@@ -1228,9 +1285,10 @@ def build_initial_state():
     for demo_id, frames in discover_demos(DATA_DIR):
         if not frames:
             continue
+        # Each object now carries its own start_frame. The demo no longer holds
+        # a single selected_frame; the UI picks frames per active object.
         state[demo_id] = {
             "sampled_frames": frames,
-            "selected_frame": frames[0],
             "objects": [],
         }
     # Overlay any existing saved clicks so restarts don't lose progress.
@@ -1243,15 +1301,19 @@ def build_initial_state():
         for demo_id, demo_data in saved.items():
             if demo_id not in state or not isinstance(demo_data, dict):
                 continue
-            sf = demo_data.get("start_frame")
-            if isinstance(sf, int):
-                state[demo_id]["selected_frame"] = sf
-                if sf not in state[demo_id]["sampled_frames"]:
+            # Demo-level fallback frame (legacy schema).
+            default_sf = int(demo_data.get("start_frame", state[demo_id]["sampled_frames"][0]))
+            # NEW: per-object overrides via "start_frames" map (id -> frame).
+            per_obj_frames = demo_data.get("start_frames", {}) or {}
+            # Make sure any referenced frames are exposed in the strip.
+            extra_frames = set([default_sf]) | {int(v) for v in per_obj_frames.values()}
+            for f in extra_frames:
+                if f not in state[demo_id]["sampled_frames"]:
                     state[demo_id]["sampled_frames"] = sorted(
-                        state[demo_id]["sampled_frames"] + [sf]
+                        state[demo_id]["sampled_frames"] + [int(f)]
                     )
             for key, val in demo_data.items():
-                if key == "start_frame":
+                if key in ("start_frame", "start_frames"):
                     continue
                 pts = _parse_saved_clicks(val)
                 if not pts:
@@ -1260,13 +1322,17 @@ def build_initial_state():
                 state[demo_id]["objects"].append({
                     "id": str(key),
                     "label": label,
+                    "start_frame": int(per_obj_frames.get(str(key), default_sf)),
                     "points": pts,
                 })
     # Lock to declared schema: pre-populate components for every demo and
     # reconcile any saved points by component idx.
     if COMPONENT_LIST:
         for demo_id in state:
-            state[demo_id]["objects"] = _apply_locked_schema(state[demo_id]["objects"])
+            default_frame = state[demo_id]["sampled_frames"][0]
+            state[demo_id]["objects"] = _apply_locked_schema(
+                state[demo_id]["objects"], default_frame=default_frame,
+            )
     return state
 
 

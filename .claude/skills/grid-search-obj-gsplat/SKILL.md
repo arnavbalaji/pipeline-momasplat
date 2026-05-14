@@ -37,7 +37,7 @@ The random-subset bootstrap (`generate_obj_configs.py` default mode) draws size-
 | Isolation test for remote | [utility_scripts/isolation_test_remote.sh](../../../utility_scripts/isolation_test_remote.sh) |
 | State directory | `<root>/grid_search_state/<run_suffix>/state.json` |
 | Output dirs | `<root>/filtered_obj_<idx>_<view>_<tag>_<run_suffix>_all_<iou>/` |
-| Default schedule | `[1, 3, 6, 10, 16, 20]` |
+| Default schedule | `[3, 6, 8, 9, 10, 16, 20]` |
 | Default beam widths (3 GPUs, local) | `[6, 6, 3, 3, 3, 3]` (2/GPU rounds 0-1; 1/GPU rounds 2+) |
 | Default beam widths (4 GPUs, local) | `[8, 8, 4, 4, 4, 4]` |
 | Default beam widths (--remote) | `[max-concurrent] * len(SCHEDULE)` (typically 16) |
@@ -223,7 +223,23 @@ These are landmines the first sweep hit; fixes are in code now:
 
 6. **Schedule-final-pass needs explicit COMPLETE** — when a round at `schedule[-1]` passes, advance must set `schedule_idx = len(SCHEDULE)` (out of bounds) to trigger the COMPLETE branch. Otherwise it loops at max size forever, "swap one demo per beam member" until told to stop. Bug fixed 2026-05-07.
 
-7. **Auto-advance past size 1 even with 0 passers** — `PASS_REG > 70` is unreachable for any single demo (best in the drawer sweep was reg=57 standalone). The "must pass to grow" rule, applied literally, would loop at size 1 forever. The orchestrator now ALWAYS advances `schedule_idx 0 → 1` after round 0, regardless of passers — round 0's per-demo reg numbers are still useful as seed-expansion ranking material at size 3. Fixed 2026-05-07.
+7. **No singletons in SCHEDULE** — single-demo rounds never produced useful signal (PASS_REG > 70 unreachable for any single demo on the drawer dataset; best standalone was reg=57). Removed size 1 from SCHEDULE 2026-05-08; the schedule now starts at size 3. Round 0 with 0 passers still auto-advances size 3 → size 6 (size 3 is also inherently noisy); retry-on-failure semantics apply only at size 6+.
+
+8. **Drift cliff: size N → N+2 often fails; N → N+1 often passes.** When extending a passing model, prefer single-demo growth. Concrete: drawer view2 Model A passed at size 8 (s4 reg=238 cam=0.15 pt=2.91); size 10 broke uniformly across 7 candidates (cam>0.96, pt>8.5) even with outlier rejection. Model C passed 1/8 at size 8; size 9 passed 4/8 with same anchor structure. Lesson: insert size-N+1 between schedule entries when rebuilding from a known-good size-N anchor set. SCHEDULE now includes 9 between 8 and 10.
+
+9. **`filter_pose_outliers` wiring** — the yaml params `filter_pose_outliers / pose_outlier_zscore / pose_outlier_min_inliers` flow into `estimate_sim3_from_cameras.py` via `run_object_gsplat.py:375-380`. This wiring was added 2026-05-08; before that the flags were silently dropped, so configs with `filter_pose_outliers: true` ran without rejection. **Critical for `--remote` mode**: the dispatcher ships the repo via `git archive HEAD`, so uncommitted local changes are NOT visible on EC2. Commit pipeline-glue changes before launching `--remote` rounds.
+
+10. **Local sim3 rerun for fast iteration** — sim3 itself takes ~5 s. If only sim3 params change (e.g. flipping outlier rejection on, switching nav_demo, tuning z-score), don't re-run VGGT remotely. Loop `estimate_sim3_from_cameras.py` directly on the existing `sparse_ba/` output. Saves ~25 min per config vs an EC2 round-trip. Pattern:
+    ```bash
+    rm -rf $d/sparse_aligned $d/sim3_results
+    python estimate_sim3_from_cameras.py --model_scene $SCENE --model_object $d/sparse_ba \
+      --out_dir $d/sim3_results --nav_demo demo_70 demo_71 ... --start_end_frame_json $GLOBAL \
+      --filter_pose_outliers --pose_outlier_zscore 1.5 --pose_outlier_min_inliers 6
+    ```
+
+11. **Anchor-mode for complementary models** — to build an alternative model disjoint or nearly-disjoint from an existing one, pass `--anchors demoX,demoY,demoZ` (3 demos from the proven core, e.g. `{32,33,50}` for drawer view2) along with `--exclude-demos <demos owned by other model>`. Combined with `--start-schedule-idx 2`, the planner builds size-6 subsets = 3 anchors + 3 novel from the unused pool. Worked for drawer Model C v2 after the fully-disjoint Model C v1 sweep failed all rounds. The anchor demos are the alignment scaffold; the novel demos add coverage.
+
+12. **`--start-schedule-idx N` skips smaller sizes** — with SCHEDULE = `[3, 6, 8, 9, 10, 16, 20]`, `--start-schedule-idx 1` starts at size 6, `--start-schedule-idx 2` starts at size 8, etc. `plan_round` handles round 0 at any sched_idx: if `--anchors` is set, defers to the anchor + novel-fill path; otherwise samples `target_size` subsets via phase-offset across `view_demos`. Use this when small-size rounds aren't informative (you already know which demos are good — e.g. for disjoint sweeps building on a known anchor set).
 
 ## Remote dispatch mode (`--remote`)
 
@@ -331,3 +347,20 @@ First sweep on `man_drawer_merged_processed`, view1, object 0:
 **Second biggest: blacklist exemption** for demos in passing subsets (rounds 4 → 5 the demos `13, 19, 25, 31` had been wrongly blacklisted; r5 reintroduced them).
 
 For datasets with similar fixed-camera + nav structure, expect the same shape — singletons fail, small subsets pass, jumping past size 6 fails *unless* nav_stride is tightened.
+
+## Empirical findings (drawer dataset, view2, 2026-05-08)
+
+view2 produced three complementary models. Only one nav demo (demo_70, scene-COLMAP frames 23226-23765) had any overlap with the manipulation demos in this view, so all three models share that nav anchor. Strategy: anchor on `{32, 33, 50}` (the proven core that lets Sim3 hold), build complementary sets with disjoint manipulation demos.
+
+| Model | Run suffix | Demos | iou | reg | cam | pt |
+|---|---|---|---:|---:|---:|---:|
+| A (size 8) | `view2_modelA_extend_v1` r0 s4 | `{32,33,37,39,41,44,49,50}` | 0.8 | 238 | 0.152 | 2.914 |
+| B (size 6) | `gridsearch_view2_remote_v1` r2 s13 | `{32,33,45,48,50,60}` | 0.92 | 269 | 0.477 | 2.700 |
+| **C (size 9)** | `view2_modelC_v2` r2 s1 | `{32,33,36,38,40,42,43,47,50}` | 0.92 | 286 | 0.184 | 3.235 |
+
+Process:
+1. **A**: full grid search starting from singletons; passing 6-set found at r2 s9 (`{32,33,37,39,41,50}`, pt=2.35); extended to size 8 with `--anchors` and `--start-schedule-idx 3`. Size-10 extension failed entirely (drift cliff).
+2. **B**: parallel disjoint sweep on the demos A didn't use. Hit a different drift cliff at size 8 — all 0/8 passed. Final: size-6 subset.
+3. **C**: full disjoint sweep (no overlap with A or B) failed every round (0/8 at size 3, 0/8 at size 6) — disjoint demos {34..61} alone don't have enough demo_70 nav overlap. Restart `view2_modelC_v2` with `--anchors demo_32,demo_33,demo_50` + `--exclude-demos <A∪B-specific>` + `--start-schedule-idx 2`: size 6 → 3/8, size 8 → 1/8, size 9 → 4/8. SCHEDULE was extended to include 9 specifically because size 8 → size 10 broke; size 8 → size 9 passed.
+
+Key insight: when "disjoint" sweeps fail uniformly, anchoring on 3 proven demos from existing models is dramatically more reliable than going fully disjoint. The cost is shared demos between models, but the alignment scaffold is what you're paying for.

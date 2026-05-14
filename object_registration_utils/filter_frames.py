@@ -347,7 +347,7 @@ def _prefetch_rgbs(candidates, masks_rgb_dir, center_crop, workers):
     return rgbs
 
 
-def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop, workers=16):
+def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop, workers=16, min_mask_pixels=10000):
     """Apply IoU/bbox/pixel stationary-frame filtering to candidates.
 
     Mask metadata (bbox + pixel count) is prefetched in parallel at half-res
@@ -406,10 +406,10 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
             if last_kept_name is not None:
                 print(f"[filter_frames] SKIP {name}: w={w}, h={h} (w<100 or h<150) | last kept={last_kept_name}")
             continue
-        if pix < 10000:
+        if pix < min_mask_pixels:
             skip_mask_pixels += 1
             if last_kept_name is not None:
-                print(f"[filter_frames] SKIP {name}: mask_pixels={pix} < 10000 | last kept={last_kept_name}")
+                print(f"[filter_frames] SKIP {name}: mask_pixels={pix} < {min_mask_pixels} | last kept={last_kept_name}")
             continue
 
         if prev_bbox is not None:
@@ -482,7 +482,8 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                               nav_intervals=None, man_intervals=None,
                               nav_demos=None, scene_colmap_model=None,
                               skip_median_filter=False, workers=16,
-                              nav_stride=3, vggt_max_frames=400):
+                              nav_stride=3, vggt_max_frames=400,
+                              min_mask_pixels=10000):
     """Filter frames for object reconstruction.
 
     When nav_intervals/man_intervals are provided (metadata path):
@@ -527,10 +528,10 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                   f"{len(nav_cands)} nav candidate(s).")
             nav_names, nav_bboxes = _filter_man_frames(nav_cands, mask_dir, masks_rgb_dir,
                                                        size_threshold, maximum_gap, center_crop,
-                                                       workers=workers)
+                                                       workers=workers, min_mask_pixels=min_mask_pixels)
         man_names, man_bboxes = _filter_man_frames(man_cands, mask_dir, masks_rgb_dir,
                                                     size_threshold, maximum_gap, center_crop,
-                                                    workers=workers)
+                                                    workers=workers, min_mask_pixels=min_mask_pixels)
 
         print(f"[filter_frames] Nav kept: {len(nav_names)}, Man kept after filtering: {len(man_names)}")
 
@@ -558,7 +559,7 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
     else:
         names, filtered_bboxes = _filter_man_frames(
             all_candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop,
-            workers=workers,
+            workers=workers, min_mask_pixels=min_mask_pixels,
         )
 
     return (names, filtered_bboxes) if return_bboxes else names
@@ -629,6 +630,8 @@ def parse_args():
     parser.add_argument("--always-keep", nargs="+", default=None,
                         help="Frame filenames (e.g. '001171.png') that must survive every filter step. "
                              "Used to preserve reference frames through IoU/median/interval filtering.")
+    parser.add_argument("--min-mask-pixels", type=int, default=10000,
+                        help="Minimum mask foreground pixel count to keep a man frame. Default 10000.")
     parser.add_argument("--workers", type=int, default=48,
                         help="Thread-pool workers for parallel mask prefetch. Default: 48 (host has 96 cores; leave headroom for parallel runs).")
     return parser.parse_args()
@@ -684,6 +687,7 @@ def main():
         workers=args.workers,
         nav_stride=args.nav_stride,
         vggt_max_frames=args.vggt_max_frames,
+        min_mask_pixels=args.min_mask_pixels,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 
