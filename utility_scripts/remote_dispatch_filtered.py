@@ -106,15 +106,35 @@ def launch_instance(lt_id, region, batch, tag_name, user_data_path):
         f"{{Key=Name,Value={tag_name}}}"
         f"]"
     )
-    out = aws_run([
-        "ec2", "run-instances",
-        "--launch-template", f"LaunchTemplateId={lt_id},Version=$Latest",
-        "--user-data", f"file://{user_data_path}",
-        "--tag-specifications", spec,
-        "--output", "json",
-    ], region)
-    iid = json.loads(out)["Instances"][0]["InstanceId"]
-    return iid
+    # Retry on transient AWS errors (InsufficientInstanceCapacity, RequestLimitExceeded).
+    # Backoff: 30s, 60s, 120s. Override total attempts via env LAUNCH_MAX_RETRIES.
+    max_attempts = int(os.environ.get("LAUNCH_MAX_RETRIES", "6"))
+    backoff_s = [30, 60, 120, 180, 240, 300]
+    last_err = None
+    for attempt in range(max_attempts):
+        try:
+            out = aws_run([
+                "ec2", "run-instances",
+                "--launch-template", f"LaunchTemplateId={lt_id},Version=$Latest",
+                "--user-data", f"file://{user_data_path}",
+                "--tag-specifications", spec,
+                "--output", "json",
+            ], region)
+            iid = json.loads(out)["Instances"][0]["InstanceId"]
+            return iid
+        except RuntimeError as e:
+            msg = str(e)
+            transient = ("InsufficientInstanceCapacity" in msg
+                         or "RequestLimitExceeded" in msg
+                         or "Throttling" in msg)
+            last_err = e
+            if not transient or attempt == max_attempts - 1:
+                raise
+            delay = backoff_s[min(attempt, len(backoff_s) - 1)]
+            log(f"[launch_instance] transient AWS error (attempt {attempt+1}/{max_attempts}); "
+                f"sleeping {delay}s then retry: {msg.splitlines()[0][:160]}")
+            time.sleep(delay)
+    raise last_err  # unreachable, but mypy-friendly
 
 
 def wait_for_private_ip(iid, region, timeout=300):
@@ -133,8 +153,39 @@ def wait_for_private_ip(iid, region, timeout=300):
     raise TimeoutError(f"private IP never assigned for {iid}")
 
 
-def ssh_run(ssh_key, host, cmd, timeout=60, capture=True):
+def ssh_run(ssh_key, host, cmd, timeout=60, capture=True, log_path=None):
+    """If `log_path` is provided, tees both stdout AND stderr of the remote
+    command to a local file (combined stream) AND prints them, so post-mortems
+    survive instance self-termination. `capture` still toggles whether the
+    return value carries captured output."""
     full = ["ssh", "-i", ssh_key] + SSH_OPTS + [f"ec2-user@{host}", cmd]
+    if log_path is not None:
+        log_path = str(log_path)
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        # Spawn so we can stream + tee at the same time
+        with open(log_path, "ab") as fp:
+            proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                while True:
+                    if proc.stdout is None:
+                        break
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    fp.write(line)
+                    fp.flush()
+                    # Also echo to dispatcher stdout (so live monitor still works)
+                    try:
+                        sys.stdout.write(line.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        rc = proc.returncode if proc.returncode is not None else -1
+        return subprocess.CompletedProcess(full, rc, b"", b"")
     if capture:
         return subprocess.run(full, capture_output=True, text=True, timeout=timeout)
     return subprocess.run(full, timeout=timeout)
@@ -315,9 +366,33 @@ def dispatch_one(pair, args, batch, ud_path):
             f"cd /home/ec2-user/pipeline-momasplat && "
             f"python run_object_gsplat.py --config /data/run/configs/{cfg_path.name}"
         )
-        res = ssh_run(args.ssh_key, ip, remote_cmd, timeout=args.run_timeout, capture=False)
+        # Tee remote stdout+stderr to a local log so we can post-mortem after
+        # the instance self-terminates. Path: <output_root>/remote_pipeline.log
+        remote_log_path = str(output_root) + "/remote_pipeline.log"
+        os.makedirs(os.path.dirname(remote_log_path), exist_ok=True)
+        res = ssh_run(args.ssh_key, ip, remote_cmd, timeout=args.run_timeout,
+                       capture=False, log_path=remote_log_path)
         if res.returncode != 0:
-            raise RuntimeError(f"remote pipeline exit code {res.returncode}")
+            # On failure, also rsync back the per-step pipeline_logs/ so the
+            # actual traceback survives instance termination. Skill lesson #8:
+            # VGGT exits 0 silently on "Reference frame not found" / "No images
+            # found", so the wrapper's "Command failed!" line points at the
+            # NEXT step's log — but the real root cause is in an earlier
+            # pipeline_logs/<NN>_*.log.
+            remote_logs_dir = f"/data/run/{name}/pipeline_logs"
+            local_logs_dir = str(output_root) + "/pipeline_logs"
+            try:
+                os.makedirs(local_logs_dir, exist_ok=True)
+                subprocess.run(
+                    ["rsync", "-a"] + RSYNC_OPTS + ["-e", f"ssh -i {args.ssh_key} " + " ".join(SSH_OPTS),
+                     f"ec2-user@{ip}:{remote_logs_dir}/", local_logs_dir + "/"],
+                    capture_output=True, timeout=60,
+                )
+                log(f"per-step pipeline_logs rsynced to {local_logs_dir}", log_prefix)
+            except Exception as e:
+                log(f"WARN: failed to rsync pipeline_logs on failure: {e}", log_prefix)
+            log(f"remote log saved: {remote_log_path}", log_prefix)
+            raise RuntimeError(f"remote pipeline exit code {res.returncode} (see {remote_log_path} and {local_logs_dir}/)")
 
         # Pull outputs back to local output_root
         log(f"rsync outputs back to {output_root}...", log_prefix)
@@ -359,10 +434,29 @@ def main():
     log(f"batch={batch}  max_concurrent={args.max_concurrent}")
 
     results = []
+    # Submission stagger: launch instances sequentially with a small delay so
+    # AWS doesn't get a burst of N RunInstances calls that trip
+    # InsufficientInstanceCapacity. Pool still runs them concurrently after
+    # they're submitted; the stagger only affects when each task enters the
+    # pool. Default 8s; override via LAUNCH_STAGGER_SEC env var.
+    launch_stagger_sec = float(os.environ.get("LAUNCH_STAGGER_SEC", "8"))
     with cf.ThreadPoolExecutor(max_workers=args.max_concurrent) as ex:
-        futs = {ex.submit(dispatch_one, pair, args, batch, ud_path): pair for pair in pairs}
+        futs = {}
+        for i, pair in enumerate(pairs):
+            if i > 0 and launch_stagger_sec > 0:
+                time.sleep(launch_stagger_sec)
+            log(f"submitting pair {i+1}/{len(pairs)} ({pair['filtered_dir'].split('/')[-1] if 'filtered_dir' in pair else pair.get('name', i)})")
+            futs[ex.submit(dispatch_one, pair, args, batch, ud_path)] = pair
+        # Harvest results without letting one bad dispatch kill the batch — log
+        # the failure with the pair's identity and keep waiting on the others.
         for fut in cf.as_completed(futs):
-            results.append(fut.result())
+            pair = futs[fut]
+            name = pair.get("filtered_dir", str(pair)).split("/")[-1] if "filtered_dir" in pair else "<unknown>"
+            try:
+                results.append(fut.result())
+            except Exception as e:
+                log(f"[{name}] dispatch_one raised: {type(e).__name__}: {e}")
+                results.append({"name": name, "status": "fail", "error": str(e)})
 
     n_ok = sum(1 for r in results if r["status"] == "ok")
     log(f"=== batch {batch}: {n_ok}/{len(results)} ok ===")

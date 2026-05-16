@@ -170,6 +170,10 @@ def main():
         filter_cmd += f" --always-keep {ref_name}"
     if m.get('nav_stride') is not None:
         filter_cmd += f" --nav-stride {int(m['nav_stride'])}"
+    if m.get('nav_last_n') is not None:
+        filter_cmd += f" --nav-last-n {int(m['nav_last_n'])}"
+    if m.get('post_filter_stride') is not None:
+        filter_cmd += f" --post-filter-stride {int(m['post_filter_stride'])}"
     if m.get('vggt_max_frames') is not None:
         filter_cmd += f" --vggt-max-frames {int(m['vggt_max_frames'])}"
     if m.get('maximum_gap') is not None:

@@ -1211,8 +1211,17 @@ def get_state():
 
 
 def _save_payload_from_full_state(full_state):
-    """Convert in-memory full-state (with ref_bbox / points) to point-only
-    save payload, skipping objects with 0 positive points."""
+    """Convert in-memory full-state to save payload.
+
+    For each (demo, object): if the user added/modified clicks (i.e. the
+    in-memory points differ from the centroid auto-derived from the original
+    GSAM bbox), serialize as `[[x, y, label], ...]` points. Otherwise PRESERVE
+    the original bbox 4-flat `[x1, y1, x2, y2]` from the source GSAM JSON so
+    SAM2's per-entry format dispatch (in run_sam_video_parallel.py) uses
+    bbox-mode for that demo. This avoids the long-standing "centroid auto-
+    conversion silently downgrades GSAM bbox" footgun.
+    """
+    orig = _original_raw or {}
     out = {}
     for demo_id, demo in full_state.items():
         objs = demo.get("objects", []) if isinstance(demo, dict) else []
@@ -1220,13 +1229,35 @@ def _save_payload_from_full_state(full_state):
             continue
         entry = {"start_frame": demo.get("start_frame", 0)}
         any_obj = False
+        orig_demo = orig.get(demo_id) if isinstance(orig.get(demo_id), dict) else {}
         for obj in objs:
             pts = obj.get("points") or []
             if not any(int(p.get("label", 0)) == 1 for p in pts):
                 continue
-            entry[obj["id"]] = [
-                [float(p["x"]), float(p["y"]), int(p.get("label", 1))] for p in pts
-            ]
+            obj_id = obj["id"]
+            orig_val = orig_demo.get(obj_id)
+            # Detect "unmodified" entry: exactly 1 positive point, no negatives,
+            # and the point is the centroid of the original GSAM bbox.
+            is_bbox_centroid = False
+            if (
+                isinstance(orig_val, list)
+                and len(orig_val) == 4
+                and all(isinstance(v, (int, float)) for v in orig_val)
+                and len(pts) == 1
+                and int(pts[0].get("label", 1)) == 1
+            ):
+                cx = (orig_val[0] + orig_val[2]) / 2.0
+                cy = (orig_val[1] + orig_val[3]) / 2.0
+                if abs(float(pts[0]["x"]) - cx) < 2 and abs(float(pts[0]["y"]) - cy) < 2:
+                    is_bbox_centroid = True
+            if is_bbox_centroid:
+                # User didn't touch this entry — preserve the GSAM bbox so SAM2
+                # uses box-mode (richer prompt than a single centroid point).
+                entry[obj_id] = list(orig_val)
+            else:
+                entry[obj_id] = [
+                    [float(p["x"]), float(p["y"]), int(p.get("label", 1))] for p in pts
+                ]
             any_obj = True
         if any_obj:
             out[demo_id] = entry

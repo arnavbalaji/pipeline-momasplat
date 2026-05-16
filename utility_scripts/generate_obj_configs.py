@@ -207,6 +207,15 @@ def main():
                  f"    ln -s /path/to/source/metadata.json {metadata_path}")
 
     nav_all, man_all, view_of = load_metadata(metadata_path)
+    # If the unified config explicitly pins params.nav_demo (list of demos),
+    # use it to override the auto-discovered set — restricts obj-gsplat to the
+    # user-specified nav candidates.
+    cfg_nav_override = cfg_params.get("nav_demo")
+    if cfg_nav_override:
+        if isinstance(cfg_nav_override, str):
+            cfg_nav_override = [cfg_nav_override]
+        nav_all = [d for d in cfg_nav_override if d in nav_all]
+        print(f"[gen] params.nav_demo override → nav candidates: {nav_all}")
     skip_set = load_skip_set(root / "skip_demos.json")
     if skip_set:
         print(f"[gen] Excluding {len(skip_set)} skipped demo(s): {sorted(skip_set)}")

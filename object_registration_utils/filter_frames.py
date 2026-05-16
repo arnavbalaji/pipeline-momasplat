@@ -102,12 +102,13 @@ def _load_metadata_normalized(path):
     return md
 
 
-def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, man_demos=None):
+def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, man_demos=None, nav_last_n=None):
     """Return (nav_intervals, man_intervals) as lists of (start, end) tuples.
 
     nav_intervals: full frame range for each demo listed in nav_demos
     man_intervals: manipulation phase (man_start, man_end) for every man demo in metadata.
                    If man_demos is provided, only those demos are included.
+    nav_last_n: if set, restrict each nav demo's interval to its last N frames.
     """
     metadata = _load_metadata_normalized(metadata_json_path)
     start_end = json.load(open(start_end_json_path))
@@ -127,6 +128,10 @@ def build_nav_man_intervals(nav_demos, metadata_json_path, start_end_json_path, 
         prev_end = end
 
     nav_intervals = [nav_ranges[d] for d in nav_demos if d in nav_ranges]
+    if nav_last_n is not None and nav_last_n > 0:
+        # Restrict each nav demo's interval to its last N frames.
+        nav_intervals = [(max(s, e - int(nav_last_n) + 1), e) for (s, e) in nav_intervals]
+        print(f"[filter_frames]   nav_last_n applied: each nav demo restricted to last {nav_last_n} frames")
     all_man = metadata['man']
     if man_demos is not None:
         all_man = [d for d in all_man if d in man_demos]
@@ -477,13 +482,25 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
 # Main filtering entry point
 # ---------------------------------------------------------------------------
 
+def _compute_mask_pixel_area(mask_dir, name, center_crop=False):
+    """Return the count of non-zero pixels in the mask for `name`, or 0 if unreadable."""
+    m = cv2.imread(os.path.join(mask_dir, name), cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        return 0
+    if center_crop:
+        m = apply_center_crop(m)
+    return int((m > 0).sum())
+
+
 def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maximum_gap=60,
                               return_bboxes=False, center_crop=False,
                               nav_intervals=None, man_intervals=None,
                               nav_demos=None, scene_colmap_model=None,
                               skip_median_filter=False, workers=16,
                               nav_stride=3, vggt_max_frames=400,
-                              min_mask_pixels=10000):
+                              min_mask_pixels=10000,
+                              post_filter_stride=1,
+                              nav_min_area_ratio=1.5):
     """Filter frames for object reconstruction.
 
     When nav_intervals/man_intervals are provided (metadata path):
@@ -535,6 +552,34 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
 
         print(f"[filter_frames] Nav kept: {len(nav_names)}, Man kept after filtering: {len(man_names)}")
 
+        # --- Small-object nav filter -------------------------------------------------
+        # Discard nav frames whose object mask is much smaller than the median of the
+        # selected man frames. Without this, faraway nav frames (where the object is
+        # a tiny blob) get into VGGT and contribute weak/noisy tracks. Enabled by
+        # default; set nav_min_area_ratio <= 0 to disable.
+        if nav_min_area_ratio and nav_min_area_ratio > 0 and len(nav_names) and len(man_names):
+            man_areas = np.array([_compute_mask_pixel_area(mask_dir, n, center_crop)
+                                  for n in man_names])
+            man_median_area = float(np.median(man_areas)) if len(man_areas) else 0.0
+            thresh = man_median_area / nav_min_area_ratio
+            print(f"[filter_frames] Small-object nav filter: discard nav frames with "
+                  f"mask area < man_median_area / {nav_min_area_ratio} "
+                  f"= {man_median_area:.0f} / {nav_min_area_ratio} = {thresh:.0f}")
+            kept_pairs, dropped = [], []
+            for n, b in zip(nav_names, nav_bboxes):
+                a = _compute_mask_pixel_area(mask_dir, n, center_crop)
+                if a < thresh:
+                    dropped.append((n, a))
+                else:
+                    kept_pairs.append((n, b))
+            for n, a in dropped:
+                print(f"[filter_frames]   DISCARD small-mask nav {n}: area={a} < thresh={thresh:.0f}")
+            print(f"[filter_frames] Small-object nav filter: discarded "
+                  f"{len(dropped)}/{len(nav_names)} nav frame(s); "
+                  f"kept {len(kept_pairs)}.")
+            nav_names = [n for n, _ in kept_pairs]
+            nav_bboxes = [b for _, b in kept_pairs]
+
         # Cap man-frame count so total stays within VGGT's max budget
         # (ref-frame splice + VGGT's own [:400] truncation can clip the natsort tail
         # otherwise — frame this against vggt_max_frames - len(nav) and uniform-subsample).
@@ -561,6 +606,12 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
             all_candidates, mask_dir, masks_rgb_dir, size_threshold, maximum_gap, center_crop,
             workers=workers, min_mask_pixels=min_mask_pixels,
         )
+
+    if post_filter_stride and post_filter_stride > 1:
+        before = len(names)
+        names = names[::post_filter_stride]
+        filtered_bboxes = filtered_bboxes[::post_filter_stride]
+        print(f"[filter_frames] post_filter_stride={post_filter_stride}: {before} -> {len(names)} frames")
 
     return (names, filtered_bboxes) if return_bboxes else names
 
@@ -615,6 +666,13 @@ def parse_args():
     parser.add_argument("--nav-stride", type=int, default=3,
                         help="Subsample the chosen nav demo's kept frames to every Nth (default: 3 — keep 1/3). "
                              "Set 1 to keep all.")
+    parser.add_argument("--nav-last-n", type=int, default=None,
+                        help="If set, restrict each nav demo's candidate interval to its last N frames "
+                             "before IoU/stride filtering. Useful when only the last portion of a nav clip "
+                             "captures the object well (rest is approach/idle).")
+    parser.add_argument("--post-filter-stride", type=int, default=1,
+                        help="After all IoU/nav/man filtering produces the kept set, take every Nth "
+                             "frame (default 1 = no downsample). Halves VGGT input when set to 2.")
     parser.add_argument("--vggt-max-frames", type=int, default=400,
                         help="Total frame budget for VGGT (default 400 = VGGT's hard cap). After nav frames are "
                              "selected and stride-subsampled, man frames are uniform-subsampled to fit "
@@ -632,6 +690,10 @@ def parse_args():
                              "Used to preserve reference frames through IoU/median/interval filtering.")
     parser.add_argument("--min-mask-pixels", type=int, default=10000,
                         help="Minimum mask foreground pixel count to keep a man frame. Default 10000.")
+    parser.add_argument("--nav-min-area-ratio", type=float, default=1.5,
+                        help="Discard nav frames whose mask pixel area is smaller than "
+                             "(median man-frame area) / RATIO. Default 1.5 (e.g. man median "
+                             "120k => nav threshold 80k). Set <= 0 to disable.")
     parser.add_argument("--workers", type=int, default=48,
                         help="Thread-pool workers for parallel mask prefetch. Default: 48 (host has 96 cores; leave headroom for parallel runs).")
     return parser.parse_args()
@@ -665,6 +727,7 @@ def main():
         nav_intervals, man_intervals = build_nav_man_intervals(
             args.nav_demos, args.metadata_json, args.start_end_json,
             man_demos=args.man_demos,
+            nav_last_n=args.nav_last_n,
         )
         print(f"[filter_frames] Nav intervals: {len(nav_intervals)}, "
               f"Man intervals: {len(man_intervals)}")
@@ -687,7 +750,9 @@ def main():
         workers=args.workers,
         nav_stride=args.nav_stride,
         vggt_max_frames=args.vggt_max_frames,
+        post_filter_stride=args.post_filter_stride,
         min_mask_pixels=args.min_mask_pixels,
+        nav_min_area_ratio=args.nav_min_area_ratio,
     )
     print(f"[filter_frames] Kept {len(filtered_masks)}/{total_candidates} frames.")
 

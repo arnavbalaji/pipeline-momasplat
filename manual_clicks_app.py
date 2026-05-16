@@ -213,6 +213,7 @@ body {
 #canvas-wrap { position: absolute; display: inline-block; transform-origin: 0 0; }
 #base-img { display: block; }
 #mask-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
+#gsam-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
 #overlay-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
 #predict-spinner {
   position: absolute; top: 8px; right: 8px; padding: 3px 9px;
@@ -365,6 +366,7 @@ button.action-btn:hover { opacity: 0.85; }
   <div id="canvas-viewport">
     <div id="canvas-wrap">
       <img id="base-img" src="" alt="" />
+      <img id="gsam-overlay" alt="" />
       <img id="mask-overlay" alt="" />
       <canvas id="overlay-canvas"></canvas>
     </div>
@@ -442,6 +444,9 @@ let clickMode = 1;             // 1 = positive, 0 = negative
 // dragging an existing point
 let dragPoint = null;          // { objIdx, ptIdx }
 
+let gsamBboxes = {};           // {demo_id: {obj_id_str: [x1,y1,x2,y2]}}
+let gsamMaskGen = 0;
+
 fetch('/api/state').then(r => r.json()).then(data => {
   state          = data.state;
   reverseMapping = data.reverse_mapping || {};
@@ -451,6 +456,7 @@ fetch('/api/state').then(r => r.json()).then(data => {
   outputPath     = data.output_path || "";
   lockedObjects  = !!data.locked_objects;
   componentList  = data.component_list || [];
+  gsamBboxes     = data.gsam_bboxes || {};
   if (lockedObjects) {
     document.getElementById('add-obj-btn').style.display = 'none';
     document.getElementById('hint-banner').textContent =
@@ -541,10 +547,38 @@ function loadCurrentFrame() {
     const m = document.getElementById('mask-overlay');
     m.style.display = 'none';
     m.width = imgNaturalW; m.height = imgNaturalH;
+    const g = document.getElementById('gsam-overlay');
+    g.style.display = 'none';
+    g.width = imgNaturalW; g.height = imgNaturalH;
     resetView();
     schedulePredict();
+    loadGsamMask();
   };
   img.src = `/api/image/${encodeURIComponent(currentDemo)}/${fn}?t=${Date.now()}`;
+}
+
+function loadGsamMask() {
+  // Render the SAM2 mask derived from the GSAM bbox, if any, as a faded
+  // yellow overlay underneath the user-edit mask. Only shows on frame 0
+  // (GSAM's seed frame); hidden otherwise so it doesn't mislead.
+  const g = document.getElementById('gsam-overlay');
+  g.style.display = 'none';
+  if (!currentDemo || activeFrame() !== 0) return;
+  const objId = (selectedObjIdx !== null && state[currentDemo]
+                 && state[currentDemo].objects[selectedObjIdx])
+                ? state[currentDemo].objects[selectedObjIdx].id
+                : '0';
+  if (!gsamBboxes[currentDemo] || !gsamBboxes[currentDemo][objId]) return;
+  const gen = ++gsamMaskGen;
+  const url = `/api/gsam_mask/${encodeURIComponent(currentDemo)}/${encodeURIComponent(objId)}?t=${Date.now()}`;
+  const tmp = new Image();
+  tmp.onload = () => {
+    if (gen !== gsamMaskGen) return;
+    g.src = tmp.src;
+    g.style.display = 'block';
+  };
+  tmp.onerror = () => { /* no GSAM mask for this demo/obj */ };
+  tmp.src = url;
 }
 
 // ---- SAM2 interactive predict ----
@@ -683,6 +717,19 @@ function setClickMode(m) {
 function renderCanvas() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!currentDemo || !state[currentDemo]) return;
+  // Draw the original GSAM bbox(es) for this demo as a dashed yellow rectangle.
+  // The frame check matches the GSAM seed frame (0) so we don't mislead on
+  // other frames.
+  if (activeFrame() === 0 && gsamBboxes[currentDemo]) {
+    ctx.save();
+    ctx.strokeStyle = '#ffd700';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 4]);
+    Object.values(gsamBboxes[currentDemo]).forEach(b => {
+      ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+    });
+    ctx.restore();
+  }
   const objs = state[currentDemo].objects;
   objs.forEach((obj, oi) => {
     const color = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
@@ -1146,6 +1193,8 @@ CORS(app)
 
 DATA_DIR           = None
 OUTPUT_CLICKS_JSON = None
+GSAM_CLICKS_JSON   = None
+GSAM_BBOXES        = {}    # {demo_id: {obj_id_str: [x1, y1, x2, y2]}}
 MAPPING            = {}
 REVERSE_MAPPING    = {}
 
@@ -1363,6 +1412,7 @@ def api_state():
         "objects_decl": OBJECTS_DECL,
         "component_list": COMPONENT_LIST,
         "locked_objects": bool(COMPONENT_LIST),
+        "gsam_bboxes": GSAM_BBOXES,
     })
 
 
@@ -1391,8 +1441,42 @@ def _write_label_mapping(mapping):
         json.dump(mapping, f, indent=2)
 
 
+def _restore_unmodified_bboxes(data):
+    """For each (demo, obj_id), if the current entry is exactly the centroid
+    of the original GSAM bbox AND start_frame matches, replace the point list
+    with the bbox 4-flat so SAM2's per-entry format dispatch uses bbox mode.
+    Avoids the long-standing "centroid auto-conversion silently downgrades
+    GSAM bbox" footgun."""
+    if not GSAM_BBOXES or not isinstance(data, dict):
+        return data
+    for demo_id, entry in list(data.items()):
+        if not isinstance(entry, dict):
+            continue
+        bbox_map = GSAM_BBOXES.get(demo_id, {})
+        for obj_id, val in list(entry.items()):
+            if obj_id in ("start_frame", "start_frames"):
+                continue
+            bbox = bbox_map.get(str(obj_id))
+            if not (isinstance(bbox, list) and len(bbox) == 4):
+                continue
+            if not (isinstance(val, list) and len(val) == 1
+                    and isinstance(val[0], list) and len(val[0]) >= 3
+                    and int(val[0][2]) == 1):
+                continue
+            cx = (bbox[0] + bbox[2]) / 2.0
+            cy = (bbox[1] + bbox[3]) / 2.0
+            if abs(float(val[0][0]) - cx) < 2 and abs(float(val[0][1]) - cy) < 2:
+                # start_frame must also be 0 (the GSAM seed frame) to qualify
+                sf = entry.get("start_frames", {}).get(str(obj_id),
+                                                       entry.get("start_frame", 0))
+                if int(sf) == 0:
+                    entry[obj_id] = list(bbox)
+    return data
+
+
 @app.route("/api/save", methods=["POST"])
 def api_save():
+    global _state_cache
     data = request.get_json()
     if data is None:
         return jsonify({"ok": False, "error": "No JSON body"}), 400
@@ -1401,9 +1485,11 @@ def api_save():
         # it out before writing start_clicks.json so the on-disk schema stays
         # what downstream consumers expect.
         label_mapping = data.pop("__label_mapping__", None) if isinstance(data, dict) else None
+        data = _restore_unmodified_bboxes(data)
         _write_output(data)
         if label_mapping:
             _write_label_mapping(label_mapping)
+        _state_cache = None
         return jsonify({"ok": True, "path": OUTPUT_CLICKS_JSON})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -1447,11 +1533,42 @@ def api_predict():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+@app.route("/api/gsam_mask/<demo_id>/<obj_id>")
+def api_gsam_mask(demo_id, obj_id):
+    """Compute SAM2 image-predictor mask from the GSAM bbox for (demo, obj).
+    Always uses frame 0 (GSAM's seed frame). Returns a translucent yellow RGBA PNG."""
+    if demo_id not in GSAM_BBOXES or str(obj_id) not in GSAM_BBOXES[demo_id]:
+        return jsonify({"ok": False, "error": "no GSAM bbox for this demo/obj"}), 404
+    bbox = GSAM_BBOXES[demo_id][str(obj_id)]
+    try:
+        with _predictor_lock:
+            _ensure_image_set(demo_id, 0)
+            masks, scores, _ = PREDICTOR.predict(
+                box=np.array(bbox, dtype=np.float32),
+                multimask_output=False,
+            )
+        mask = masks[0].astype(bool)
+        h, w = mask.shape
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        # Yellow tint, lower opacity than user edits so it sits "underneath"
+        rgba[mask, 0] = 255
+        rgba[mask, 1] = 215
+        rgba[mask, 2] = 0
+        rgba[mask, 3] = 90
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, format="PNG")
+        buf.seek(0)
+        return send_file(buf, mimetype="image/png")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route("/api/quit", methods=["POST"])
 def api_quit():
     req = request.get_json() or {}
     edited_state = req.get("state", {})
     try:
+        edited_state = _restore_unmodified_bboxes(edited_state)
         _write_output(edited_state)
         threading.Timer(0.5, lambda: os._exit(0)).start()
         return jsonify({"ok": True, "output_json": OUTPUT_CLICKS_JSON})
@@ -1481,10 +1598,37 @@ def main():
     parser.add_argument("--sam2_ckpt", default="/home/ec2-user/sam2-momasplat/checkpoints/sam2.1_hiera_large.pt")
     parser.add_argument("--sam2_cfg", default="configs/sam2.1/sam2.1_hiera_l.yaml")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--gsam_clicks_json", default=None,
+                        help="Optional path to gsam_outputs/start_clicks.json "
+                             "(default: sibling ../gsam_outputs/start_clicks.json). "
+                             "Used to overlay GSAM-derived bbox + mask preview.")
     args = parser.parse_args()
 
     DATA_DIR           = args.data_dir
     OUTPUT_CLICKS_JSON = args.output_clicks_json or os.path.join(DATA_DIR, "start_clicks.json")
+
+    global GSAM_CLICKS_JSON, GSAM_BBOXES
+    default_gsam = os.path.join(os.path.dirname(os.path.abspath(DATA_DIR)),
+                                "gsam_outputs", "start_clicks.json")
+    GSAM_CLICKS_JSON = args.gsam_clicks_json or (default_gsam if os.path.exists(default_gsam) else None)
+    if GSAM_CLICKS_JSON and os.path.exists(GSAM_CLICKS_JSON):
+        try:
+            raw = json.load(open(GSAM_CLICKS_JSON))
+            for demo_id, demo_data in raw.items():
+                if not isinstance(demo_data, dict):
+                    continue
+                bboxes = {}
+                for k, v in demo_data.items():
+                    if k in ("start_frame", "start_frames"):
+                        continue
+                    if (isinstance(v, list) and len(v) == 4
+                            and all(isinstance(x, (int, float)) for x in v)):
+                        bboxes[str(k)] = list(v)
+                if bboxes:
+                    GSAM_BBOXES[demo_id] = bboxes
+            print(f"GSAM bboxes : {GSAM_CLICKS_JSON} ({len(GSAM_BBOXES)} demos)")
+        except Exception as e:
+            print(f"[gsam] failed to read {GSAM_CLICKS_JSON}: {e}")
 
     # Mapping resolution order: --mapping_json arg > sidecar label_mapping.json
     # next to start_clicks.json (auto-persisted on save) > empty.

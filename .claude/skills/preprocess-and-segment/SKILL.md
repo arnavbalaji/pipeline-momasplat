@@ -373,6 +373,18 @@ ls <output_dir>/sam2_sanity_check/    # demo_*/demo.gif collages
 - Config path for re-runs
 - Any failed or skipped demos
 
+### 11. Clean up tmux sessions
+
+Once a stage exits (or the user signals "done"), kill the matching tmux sessions so they don't linger:
+
+```bash
+tmux kill-session -t preprocess_<name> 2>/dev/null
+tmux kill-session -t manual_clicks    2>/dev/null   # already shuts itself down via Save & Quit, but kill just in case
+tmux kill-session -t seg_<name>       2>/dev/null
+```
+
+Apply per session as it finishes — don't wait until the end to batch them. The shell already wrote logs to `/tmp/<name>.log` and `<output_dir>/scene_logs/`, so killing the tmux pane loses nothing.
+
 ## Common Issues
 
 | Issue | Fix |

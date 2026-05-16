@@ -19,3 +19,5 @@ tiago_gym/
 *.o
 utility_sripts/
 configs/
+*.png
+*.gif

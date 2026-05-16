@@ -61,19 +61,19 @@ GENERATOR         = REPO_ROOT / "utility_scripts" / "generate_obj_configs.py"
 LAUNCHER          = REPO_ROOT / "utility_scripts" / "launch_obj_gsplat_parallel.sh"
 REMOTE_DISPATCHER = REPO_ROOT / "utility_scripts" / "remote_dispatch_filtered.py"
 
-SCHEDULE     = [3, 6, 10, 20]
+SCHEDULE     = [2, 3, 6]
 # Default beam widths assume 4 GPUs; auto-rescaled at init time based on --gpus.
-BEAM_WIDTHS  = [4, 4, 4, 4]
+BEAM_WIDTHS  = [4, 4, 4]
 
 
 def beam_widths_for(n_gpus: int):
-    """Rounds 0,1 stack 2/GPU; rounds 2+ run 1/GPU."""
-    return [2 * n_gpus if i < 2 else n_gpus for i in range(len(SCHEDULE))]
+    """Try 8 subsets per round across all SCHEDULE steps (user request)."""
+    return [8 for _ in range(len(SCHEDULE))]
 
 PASS_REG          = 70   # legacy raw-count threshold (kept for blacklist logic).
-PASS_REG_PCT      = 0.70 # registered/fed inlier-frame ratio.
+PASS_REG_PCT      = 0.75 # registered/fed inlier-frame ratio.
 PASS_PT_ERR       = 3.0
-PASS_CAM_ERR      = 0.5  # legacy; not used in new pass criterion.
+PASS_CAM_ERR      = 1.5  # reinstated in pass criterion (cam_err_mean upper bound).
 BAD_REG_ROUND0    = 30
 BAD_RATIO_LATER   = 0.8
 
@@ -763,13 +763,17 @@ def _dispatch_remote(cfg_entries, root: Path, run_suffix: str, max_concurrent: i
     ]
     pairs_path.write_text(json.dumps(pairs, indent=2))
     print(f"[grid][remote] pairs.json -> {pairs_path}")
+    # Allow env-var override to throttle EC2 dispatch concurrency below the
+    # planning beam width — useful when AWS capacity is intermittent for the
+    # instance type and we want to serialize launches.
+    dispatch_concurrent = int(os.environ.get("GRID_DISPATCH_CONCURRENT", max_concurrent))
     print(f"[grid][remote] dispatching {len(pairs)} configs to EC2 "
-          f"(max_concurrent={max_concurrent})...")
+          f"(beam={max_concurrent}, dispatch_concurrent={dispatch_concurrent})...")
     cmd = [
         sys.executable, str(REMOTE_DISPATCHER),
         "--root-dir", str(root),
         "--filtered-pairs", str(pairs_path),
-        "--max-concurrent", str(max_concurrent),
+        "--max-concurrent", str(dispatch_concurrent),
     ]
     res = subprocess.run(cmd)
     print(f"[grid][remote] dispatcher exit code: {res.returncode}")
@@ -838,16 +842,16 @@ def _run_remote_round(state, state_dir, root, args, view_demos):
     })
     save_state(state_dir, state)
 
-    # ----- Phase 1: launch filter-only locally -----
+    # ----- Phase 1: launch filter-only locally (per-config) -----
+    # NOTE: do NOT share filter output across configs in a grid round. Filter
+    # IS demo-aware (--man_demos restricts to subset); sharing one config's
+    # filter output to others gives them wrong frames and VGGT silently exits.
     print(f"[grid][remote] === phase 1: local filter ({len(specs)} sessions) ===")
     launch_parallel(specs, stagger_sec=args.stagger_sec)
-
     print(f"[grid][remote] waiting for {len(cfg_entries)} filter run(s)...")
     if not _wait_for_local_filters(cfg_entries, root):
         print(f"[grid][remote] ABORT: filter phase incomplete; not dispatching remote.")
         return False
-
-    # Reap filter tmux sessions
     for c in cfg_entries:
         subprocess.run(["tmux", "kill-session", "-t", c["session"]],
                        capture_output=True)
@@ -959,13 +963,14 @@ def harvest_metrics(config_entry, root: Path):
         # Nothing yet — still in filter or just launched
         config_entry["status"] = "running"
 
-    # Pass / fail: registered-frame inlier ratio > PASS_REG_PCT AND pt_err < PASS_PT_ERR.
-    # cam_err is logged but no longer gates pass.
+    # Pass / fail: registered-frame inlier ratio > PASS_REG_PCT AND pt_err < PASS_PT_ERR
+    # AND cam_err_mean < PASS_CAM_ERR. (cam_err gating restored 2026-05-15.)
     if config_entry["status"] == "completed":
         m = metrics
         config_entry["passed"] = bool(
             (m["reg_pct"] or 0) > PASS_REG_PCT
             and (m["pt_err_mean"] or 1e9) < PASS_PT_ERR
+            and (m["cam_err_mean"] or 1e9) < PASS_CAM_ERR
         )
     else:
         config_entry["passed"] = False
