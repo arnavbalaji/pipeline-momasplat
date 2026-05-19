@@ -176,9 +176,16 @@ def gather_pairs(scene_poses_path, start_stop_json, h5_demo_dir,
         if not os.path.isfile(h5_path):
             skipped.append((demo, "no h5"))
             continue
-        if man_start not in frame_to_c2w:
-            skipped.append((demo, f"no c2w[{man_start}]"))
-            continue
+        # Anchor frame: prefer man_start, else the nearest registered frame
+        # within [man_start, man_end] (this gives a usable anchor when the
+        # scene_poses file is sparse and doesn't contain man_start exactly).
+        anchor_frame = man_start
+        if anchor_frame not in frame_to_c2w:
+            in_window = sorted([f for f in frame_to_c2w if man_start <= f <= man_end])
+            if not in_window:
+                skipped.append((demo, f"no c2w in [man_start={man_start}, man_end={man_end}]"))
+                continue
+            anchor_frame = in_window[0]
 
         with h5py.File(h5_path, "r") as hf:
             obs = hf["obs"]
@@ -190,20 +197,20 @@ def gather_pairs(scene_poses_path, start_stop_json, h5_demo_dir,
             torso_arr = np.asarray(obs["torso"][...], dtype=np.float64)
 
         n_local = len(base_arr)
-        local_man_start = man_start - nav_start
+        local_man_start = anchor_frame - nav_start
         if local_man_start < 0 or local_man_start >= n_local:
-            skipped.append((demo, f"local_man_start {local_man_start} OOB ({n_local})"))
+            skipped.append((demo, f"local_anchor {local_man_start} OOB ({n_local})"))
             continue
 
-        # Anchor at man_start: cam anchor (from R_init, T_init), then back out
-        # base anchor using FK at the joints recorded at man_start.
+        # Anchor at anchor_frame: cam anchor (from R_init, T_init), then back out
+        # base anchor using FK at the joints recorded at anchor_frame.
         joints_anchor = {
             "head_1": float(head_arr[local_man_start, 0]),
             "head_2": float(head_arr[local_man_start, 1]),
             "torso":  float(torso_arr[local_man_start]),
         }
         cam_x, cam_y, cam_yaw = colmap_c2w_to_sim_anchor(
-            frame_to_c2w[man_start], R_init, T_init, scale)
+            frame_to_c2w[anchor_frame], R_init, T_init, scale)
         base_ax, base_ay, base_ayaw = base_anchor_from_cam_anchor(
             (cam_x, cam_y), cam_yaw, joints_anchor, cam_offset_json)
         # Subtract demo-local base[man_start] so the *world* base anchor is

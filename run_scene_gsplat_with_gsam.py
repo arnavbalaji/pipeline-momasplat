@@ -489,7 +489,8 @@ def main():
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "
-            f"--interpolate_to_end --perc 95"
+            f"--interpolate_to_end --perc 95 "
+            f"--interpolate_back 5"
         )
         run_step(
             "interpolation",

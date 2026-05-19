@@ -328,6 +328,7 @@ body {
 }
 #base-img { display: block; }
 #mask-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
+#gsam-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
 #overlay-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
 #predict-spinner {
   position: absolute; top: 8px; right: 8px; padding: 3px 9px;
@@ -480,6 +481,7 @@ button.action-btn:hover { opacity: 0.85; }
     <div id="canvas-wrap">
       <img id="base-img" src="" alt="" />
       <img id="mask-overlay" alt="" />
+      <img id="gsam-overlay" alt="" />
       <canvas id="overlay-canvas"></canvas>
     </div>
     <div id="hint-banner">Select an object on the right (or click "+ Add Object"), then click in the image</div>
@@ -611,10 +613,39 @@ function selectDemo(demoId) {
     const m = document.getElementById('mask-overlay');
     m.style.display = 'none';
     m.width = imgNaturalW; m.height = imgNaturalH;
+    const g = document.getElementById('gsam-overlay');
+    g.style.display = 'none';
+    g.width = imgNaturalW; g.height = imgNaturalH;
     resetView();
+    loadGsamMask();
   };
   img.src = `/api/image/${encodeURIComponent(demoId)}?t=${Date.now()}`;
   renderObjList();
+}
+
+// SAM-from-GSAM yellow mask preview. Shown only when the selected object's
+// original entry was a GSAM bbox; hidden otherwise.
+let gsamMaskGen = 0;
+function loadGsamMask() {
+  const g = document.getElementById('gsam-overlay');
+  g.style.display = 'none';
+  if (!currentDemo || !state[currentDemo]) { console.log('[gsam] no demo'); return; }
+  const objs = state[currentDemo].objects || [];
+  const idx = (selectedObjIdx !== null) ? selectedObjIdx : 0;
+  const obj = objs[idx];
+  if (!obj || !obj.ref_bbox) { console.log('[gsam] no ref_bbox for', currentDemo, idx); return; }
+  const gen = ++gsamMaskGen;
+  const url = `/api/gsam_mask/${encodeURIComponent(currentDemo)}/${encodeURIComponent(obj.id)}?t=${Date.now()}`;
+  console.log('[gsam] fetching', url);
+  const tmp = new Image();
+  tmp.onload = () => {
+    if (gen !== gsamMaskGen) { console.log('[gsam] stale gen'); return; }
+    g.src = tmp.src;
+    g.style.display = 'block';
+    console.log('[gsam] mask shown, size=', tmp.naturalWidth, 'x', tmp.naturalHeight);
+  };
+  tmp.onerror = (e) => { console.error('[gsam] image load failed for', url, e); };
+  tmp.src = url;
 }
 
 // ---- SAM2 interactive predict ----
@@ -707,7 +738,9 @@ function renderCanvas() {
   if (!currentDemo || !state[currentDemo]) return;
   const objs = state[currentDemo].objects;
 
-  // Reference bboxes (faded outlines, drawn under points)
+  // Reference bboxes (faded outlines, drawn under points). The SAM-from-GSAM
+  // mask overlay (yellow translucent) is rendered via <img id="gsam-overlay">
+  // beneath the canvas; this dashed outline is kept subtle as a guide.
   objs.forEach((obj, oi) => {
     if (!obj.ref_bbox) return;
     const color = PALETTE[Math.abs(parseInt(obj.id) || 0) % PALETTE.length];
@@ -909,6 +942,7 @@ function selectObj(i) {
   const card = document.getElementById(`oc-${i}`);
   if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   schedulePredict();
+  loadGsamMask();
 }
 
 function deleteObj(event, i) {
@@ -1298,10 +1332,55 @@ def api_save():
         return jsonify({"ok": False, "error": "No JSON body"}), 400
     try:
         _backup_original()
+        # Apply GSAM-bbox preservation: if client sent the full edit state,
+        # convert unmodified centroid-points back to original 4-flat bboxes so
+        # SAM2 can use box-mode. Falls back to direct write when the payload
+        # isn't in the expected {state: {...}} shape (older clients).
+        if isinstance(data, dict) and isinstance(data.get("state"), dict):
+            save_payload = _save_payload_from_full_state(data["state"])
+        else:
+            save_payload = data
         os.makedirs(os.path.dirname(os.path.abspath(OUTPUT_CLICKS_JSON)), exist_ok=True)
         with open(OUTPUT_CLICKS_JSON, "w") as f:
-            json.dump(data, f, indent=4)
+            json.dump(save_payload, f, indent=4)
         return jsonify({"ok": True, "path": OUTPUT_CLICKS_JSON})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/gsam_mask/<demo_id>/<obj_id>")
+def api_gsam_mask(demo_id, obj_id):
+    """Compute SAM2 image-predictor mask from the GSAM bbox for (demo, obj).
+    Returns a translucent yellow RGBA PNG. Looks up the bbox in the original
+    raw GSAM JSON (`_original_raw`). 404 when no bbox exists for the pair."""
+    raw = _original_raw or {}
+    entry = raw.get(demo_id, {})
+    bbox = entry.get(str(obj_id))
+    is_bbox = (
+        isinstance(bbox, list)
+        and len(bbox) == 4
+        and all(isinstance(v, (int, float)) for v in bbox)
+    )
+    if not is_bbox:
+        return jsonify({"ok": False, "error": "no GSAM bbox for this demo/obj"}), 404
+    try:
+        with _predictor_lock:
+            _ensure_image_set(demo_id)
+            masks, _, _ = PREDICTOR.predict(
+                box=np.array(bbox, dtype=np.float32),
+                multimask_output=False,
+            )
+        mask = masks[0].astype(bool)
+        h, w = mask.shape
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[mask, 0] = 255
+        rgba[mask, 1] = 215
+        rgba[mask, 2] = 0
+        rgba[mask, 3] = 90
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, format="PNG")
+        buf.seek(0)
+        return send_file(buf, mimetype="image/png")
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 

@@ -226,6 +226,50 @@ def _max_no_pad_square_side(cx: int, cy: int, w: int, h: int) -> int:
     return max(side, 0)
 
 
+def step_crop_raw(rgb_dir: Path, rgb_out: Path, mp4_out: Path,
+                  bbox: list, fps: int, py: Path):
+    """Crop every frame with an explicit [x0,y0,x1,y1] bbox (edge-pads if it
+    extends past image bounds). No mask, no overlay — used by --no-segmentation."""
+    n = len(listdir_imgs(rgb_dir))
+    if rgb_out.is_dir() and len(listdir_imgs(rgb_out)) == n:
+        print(f"[crop_raw] present ({n}) (skip)")
+        return
+    x0, y0, x1, y1 = [int(v) for v in bbox]
+    snippet = f"""
+import cv2
+from pathlib import Path
+from natsort import natsorted
+
+rgb_dir = Path(r'{rgb_dir}')
+rgb_out = Path(r'{rgb_out}')
+mp4_out = Path(r'{mp4_out}')
+fps = {fps}
+x0, y0, x1, y1 = {x0}, {y0}, {x1}, {y1}
+W, H = x1 - x0, y1 - y0
+rgb_out.mkdir(parents=True, exist_ok=True)
+
+frames = natsorted(p.name for p in rgb_dir.iterdir()
+                   if p.suffix.lower() in ('.jpg', '.jpeg', '.png'))
+sample = cv2.imread(str(rgb_dir / frames[0]))
+ih, iw = sample.shape[:2]
+pl, pt = max(0, -x0), max(0, -y0)
+pr, pb = max(0, x1 - iw), max(0, y1 - ih)
+sx, sy = x0 + pl, y0 + pt
+print(f'bbox=[{{x0}},{{y0}},{{x1}},{{y1}}] on {{iw}}x{{ih}} pad L={{pl}} T={{pt}} R={{pr}} B={{pb}} -> out {{W}}x{{H}}')
+
+vw = cv2.VideoWriter(str(mp4_out), cv2.VideoWriter_fourcc(*'mp4v'), fps, (W, H))
+for fn in frames:
+    rgb = cv2.imread(str(rgb_dir / fn))
+    rgb_p = cv2.copyMakeBorder(rgb, pt, pb, pl, pr, cv2.BORDER_REPLICATE)
+    rgb_c = rgb_p[sy:sy+H, sx:sx+W]
+    cv2.imwrite(str(rgb_out / (Path(fn).stem + '.jpg')), rgb_c, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    vw.write(rgb_c)
+vw.release()
+print(f'wrote {{len(frames)}} cropped frames to {{rgb_out}}')
+"""
+    run([py, "-c", snippet])
+
+
 def step_crop(out_dir: Path, rgb_dir: Path, mask_dir: Path,
               rgb_out: Path, mask_out: Path, ov_out: Path, mp4_out: Path,
               size: int | None, fps: int, py: Path):
@@ -407,6 +451,14 @@ def main():
                     help="--wandb_name for vggt (default: <video_stem>_<object>_vggt)")
     ap.add_argument("--grounding-model", default=DEFAULTS["grounding_model"],
                     help=f"HF Grounding DINO model id (default {DEFAULTS['grounding_model']})")
+    ap.add_argument("--no-segmentation", action="store_true",
+                    help="skip GSAM/SAM2/masked-rgb entirely; just extract frames, "
+                         "crop with --crop-bbox, and run vggt on the raw cropped frames")
+    ap.add_argument("--crop-bbox", nargs=4, type=int, default=None,
+                    metavar=("X0", "Y0", "X1", "Y1"),
+                    help="explicit crop window in source-image pixels; required with "
+                         "--no-segmentation. Need not be square — will be resized to "
+                         "square by --crop-size if set, otherwise used as-is.")
     ap.add_argument("--manual-clicks", action="store_true",
                     help="skip GSAM; launch manual_clicks_app for the user to "
                          "annotate frame 0 with positive/negative clicks")
@@ -467,38 +519,47 @@ def main():
         sys.exit("no frames extracted from video")
     frame0 = frames[0]
 
-    # 2 + 3a (auto: GSAM, or manual: clicks app)
-    if args.manual_clicks:
-        step_manual_clicks(out_dir, rgb_dir, clicks_root, clicks_path,
-                           obj_slug, sam2_py, args.manual_clicks_app,
-                           args.manual_clicks_port)
+    if args.no_segmentation:
+        if not args.crop_bbox:
+            sys.exit("--no-segmentation requires --crop-bbox X0 Y0 X1 Y1")
+        # No GSAM / SAM2 / masked-rgb. Just crop raw frames and feed to vggt.
+        step_crop_raw(rgb_dir, rgb_cropped, overlay_mp4,
+                      args.crop_bbox, args.fps, sam2_py)
+        vggt_input = rgb_cropped
     else:
-        gsam_json = step_gsam(frame0, args.object_name, gsam_out_dir,
-                              args.grounding_model, sam2_py,
-                              Path(args.gsam_repo), args.gsam_script)
-        step_make_clicks(gsam_json, clicks_path, args.object_name)
+        # 2 + 3a (auto: GSAM, or manual: clicks app)
+        if args.manual_clicks:
+            step_manual_clicks(out_dir, rgb_dir, clicks_root, clicks_path,
+                               obj_slug, sam2_py, args.manual_clicks_app,
+                               args.manual_clicks_port)
+        else:
+            gsam_json = step_gsam(frame0, args.object_name, gsam_out_dir,
+                                  args.grounding_model, sam2_py,
+                                  Path(args.gsam_repo), args.gsam_script)
+            step_make_clicks(gsam_json, clicks_path, args.object_name)
 
-    # 3b
-    step_sam2_video(out_dir, rgb_dir, clicks_root,
-                    sam2_py, Path(args.sam2_repo), args.sam2_video)
+        # 3b
+        step_sam2_video(out_dir, rgb_dir, clicks_root,
+                        sam2_py, Path(args.sam2_repo), args.sam2_video)
 
-    if args.skip_crop:
-        print("--skip-crop set; stopping after segmentation.")
-        return
+        if args.skip_crop:
+            print("--skip-crop set; stopping after segmentation.")
+            return
 
-    # 4 + 5
-    step_crop(out_dir, rgb_dir, mask_dir,
-              rgb_cropped, mask_cropped, overlay_cropped, overlay_mp4,
-              args.crop_size, args.fps, sam2_py)
-    step_masked_rgb(rgb_cropped, mask_cropped, masked_rgb, masked_rgb_mp4,
-                    args.fps, sam2_py)
+        # 4 + 5
+        step_crop(out_dir, rgb_dir, mask_dir,
+                  rgb_cropped, mask_cropped, overlay_cropped, overlay_mp4,
+                  args.crop_size, args.fps, sam2_py)
+        step_masked_rgb(rgb_cropped, mask_cropped, masked_rgb, masked_rgb_mp4,
+                        args.fps, sam2_py)
+        vggt_input = masked_rgb
 
     if args.skip_vggt:
         print("--skip-vggt set; stopping before vggt.")
         return
 
     # 6
-    step_vggt(out_dir, masked_rgb,
+    step_vggt(out_dir, vggt_input,
               sampling_rate=args.vggt_sampling_rate,
               use_ba=(not args.vggt_no_ba),
               max_reproj=args.vggt_max_reproj,

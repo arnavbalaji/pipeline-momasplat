@@ -12,9 +12,15 @@ Drives [run_scene_gsplat_with_gsam.py](../../../run_scene_gsplat_with_gsam.py) (
 3. Polls until `<root>/merged.mp4` exists, then launches **COLMAP only** (`skip: "gsplat interpolation"`).
 4. Polls until `<root>/<colmap_dir>/scene_masks/` is populated, then launches the **gsplat training + interpolation** pass (`skip: "colmap"`). Before invoking `nerfbaselines train`, the driver writes `<colmap_path>/{train,test}_list.txt` filtered by `<root>/skip_demos.json` (controlled by `params.filter_skip_demos`, default true).
 5. After training succeeds, computes the **gsplat-render-depth → metric-depth scale** via [compute_depth_scale_nav.py](../../../compute_depth_scale_nav.py) using nav demos with `obs/tiago_head_depth`, and writes the result back into `params.depth_scale` of [unified_config.yaml](../../../configs/unified_config.yaml). Downstream tools (`reconstruct_scene_object_robot.py`, `render_cam_delta_nvs.py`) consume this value.
-6. Finally, runs **`render_scene_train_set.py`** to render training-set views and orbit/offset novel-view GIFs from the final checkpoint — this is how you visually verify the splat is good.
+6. Runs **`render_scene_train_set.py`** to render training-set views and orbit/offset novel-view GIFs from the final checkpoint — this is how you visually verify the splat is good.
+7. Fits the **Sim3 (sim-world ↔ COLMAP) transform** via [fit_sim3_umeyama_fk.py](../../../fit_sim3_umeyama_fk.py): pairs FK-derived sim-world cam centers (from h5 `obs/base + head_joints + torso` + `cam_offset_json`) with COLMAP cam centers across all man demos, Umeyama with scale fixed at `depth_scale`. Output: `<root>/sim3.json`.
+8. Authors **`generation_config_{task_name}.yaml`** by translating the dataset-level unified_config into the render_cam_delta_nvs.py-compatible flat schema. Object splats are queried (not run here); leave `object_sources: []` with a TODO comment if none exist yet. Everything else (scene_checkpoint, scene_colmap_dir, scene_poses, sim3_json, depth_scale, intrinsics, demos with COLMAP-registered frames, etc.) is derived from unified_config + the produced artifacts.
 
-The two training stages are split deliberately so COLMAP can start as soon as preprocessing finishes `merge_videos.py`, even while segmentation is still running to produce `scene_masks`. The eval stage is unconditional and runs once both training stages finish.
+The two training stages are split deliberately so COLMAP can start as soon as preprocessing finishes `merge_videos.py`, even while segmentation is still running to produce `scene_masks`. The eval/Sim3/gen-config stages chain unconditionally after both training stages finish.
+
+**Autonomy:** This whole pipeline (COLMAP → train → depth_scale → eval renders → Sim3 fit → gen-config) chains automatically. Don't ask "want me to launch training?" after COLMAP finishes — just launch. Don't ask "want me to launch eval renders?" after training — just run. Sim3 and gen-config emit straight after eval. Per [[feedback_autonomy_through_scene_gsplat]], the only user-go-ahead in the up-to-scene-gsplat stretch is the GSAM-verification prompt inside segmentation; everything after that flows.
+
+**Obj-gsplat is NOT in this skill.** Object models are produced externally (separate `run-object-gsplat` or grid-search runs). The skill **queries** for them when authoring the generation config — typically as `<root>/object_gsplat_results_*` dirs paired with `<root>/filtered_obj_*/obj_poses_interpolated_smooth.npz`. If absent, the skill writes the generation config with an empty `object_sources: []` and a TODO comment so the user can fill in the model paths later when obj-gsplat completes.
 
 ## What this is NOT
 
@@ -132,6 +138,23 @@ digraph scene_gsplat {
   collect -> config -> wait1 -> colmap -> wait2 -> gsplat -> depth -> eval -> verify;
 }
 ```
+
+### Pre-training mask preview (run BEFORE Stage 2)
+
+Once COLMAP is done and `<colmap_dir>/colmap/train_list.txt` + `<colmap_dir>/scene_masks/` exist (the symlink case from segmentation also counts), generate side-by-side previews of every COLMAP-registered frame and its object-masked-out counterpart. Wild-gaussians silently trains on whatever mask it's given, so a bad mask file or a resolution mismatch will only show up as a degraded reconstruction many hours later — the preview catches it in seconds.
+
+```bash
+conda run -n gsplat_wg python utility_scripts/preview_scene_masks.py \
+    --colmap_dir <root>/<colmap_dir> \
+    --images_dir <root>/shared_frames_merged \
+    --scene_masks <root>/<colmap_dir>/scene_masks \
+    --out_dir <root>/<colmap_dir>/scene_mask_preview \
+    --workers 16
+```
+
+Outputs: one `<frame>.png` per registered frame (left = original RGB, right = RGB with mask=0 regions blacked out), plus a `missing.txt` listing any frame whose RGB or mask was absent. Spot-check a handful of GIFs/PNGs across viewpoints — every object on the manipulation table should be cleanly blacked out. If a frame's "masked" side still shows the object, the mask isn't aligned with the RGB. If the masked-out region looks too tight (object visible at edges), the SAM2 mask is too loose for that demo — flag to user before training launches. Skip training and re-run segmentation for affected demos.
+
+For very large datasets, pass `--sample 200` (or similar) to render a uniform-stride subset for a quick visual scan instead of all ~700+ frames.
 
 ### Polling rule
 
@@ -289,6 +312,87 @@ Notes on flags:
 - `--save_frames` writes per-frame PNGs alongside each MP4 — useful for stitching custom eval comparisons later.
 
 Per-stage skip support: each output dir is created lazily, so re-running with `--skip_train` after a successful train pass just refreshes the orbit/offset GIFs without redoing the heavy `train_renders/`. There's no per-camera resume — partial GIFs from a killed run get overwritten on the next launch.
+
+### Stage 5: Sim3 transformation fit (fit_sim3_umeyama_fk.py)
+
+Fits the global `(R, T)` between **sim-world** (FK-derived from h5 base + head joints) and **COLMAP** cam centers, with scale fixed at the just-computed `depth_scale`. Output `<root>/sim3.json` is consumed by `render_cam_delta_nvs.py` and other downstream tools.
+
+**Important quirks:**
+- The script expects `--scene_poses` to be an npz with `camtoworld` + `frame_indices`. The interpolation step (`scene_poses_interpolated.npz`) may be too sparse (e.g., only colmap_end of each demo). When that's the case, build a **dense pose npz from the COLMAP sparse model directly** — every registered image gets a cam pose entry. This is the canonical input for the fit; `scene_poses_interpolated.npz` is for downstream interpolation only.
+- The script reads h5 `obs/base + obs/head_joints + obs/torso` per demo. **Nav demos lack these fields and are silently skipped.** Only man demos contribute pairs.
+- Within a man demo, base typically stays static (manipulation is fixed-base), so a demo's per-frame contributions cluster at one cam position. The fit relies primarily on **cross-demo anchor diversity** (different demos at different viewpoint locations).
+- Default `--frame_stride 5` filters which in-window frames are checked; for sparse pose inputs only those whose offset from `il_start` is a multiple of `frame_stride` get picked up. **Use `--frame_stride 1`** so every demo contributes its anchor frame.
+- The script's anchor lookup tries `man_start` first; the codebase falls back to the nearest registered frame in `[man_start, man_end]` when sparse inputs don't include the exact `man_start`.
+
+```bash
+# Extract a dense COLMAP-poses npz first (one-shot helper; lives in utility_scripts/ or inline):
+conda run -n fastvggt python -c "
+import pycolmap, numpy as np
+m = pycolmap.Reconstruction('<root>/<colmap_dir>/colmap/sparse/0')
+fi, c2ws, names = [], [], []
+for img in m.images.values():
+    stem = img.name.replace('.png','')
+    try: f = int(stem)
+    except: continue
+    R = img.cam_from_world.rotation.matrix(); t = img.cam_from_world.translation
+    c2w = np.eye(4); c2w[:3,:3] = R.T; c2w[:3,3] = -R.T @ t
+    fi.append(f); c2ws.append(c2w); names.append(img.name)
+ord_ = np.argsort(fi)
+np.savez('<root>/<colmap_dir>/scene_poses_colmap_dense.npz',
+         camtoworld=np.array([c2ws[i] for i in ord_]),
+         frame_indices=np.array([fi[i] for i in ord_]),
+         image_names=np.array([names[i] for i in ord_]))
+"
+
+# Then fit:
+conda run -n gsplat_wg python fit_sim3_umeyama_fk.py \
+  --scene_poses    <root>/<colmap_dir>/scene_poses_colmap_dense.npz \
+  --start_stop_json <root>/global_start_end_frames.json \
+  --h5_demo_dir    <h5_dir>                             # often <root>'s sibling /mnt/efs/<name>/ \
+  --cam_offset_json /home/ec2-user/3dmoma-action-generation/cam_offsets/cam_offset_26th_feb.json \
+  --delta_scale    <depth_scale from depth_scale.json> \
+  --frame_stride   1 \
+  --out_json       <root>/sim3.json
+```
+
+Expected output: `[iter N] pairs=K demos=K rms=~2 mm` after 2–3 iterations converging. RMS of 1–5 mm is healthy; RMS > 20 mm hints the cam_offset_json is wrong for this rig or the depth_scale is off.
+
+**Save the fit to EFS:** `cp <root>/sim3.json /mnt/efs/<dataset>_processed/sim3.json` so downstream tools that read the EFS canonical path pick it up.
+
+### Stage 6: Generation config authoring
+
+Produce `configs/generation_config_<task_name>.yaml` by translating the unified config into the flat schema `render_cam_delta_nvs.py` expects. **Don't run obj-gsplat from this skill** — query for any existing model outputs and embed them as `object_sources`. If none exist, write the file with an empty list + TODO comment.
+
+Steps:
+
+1. **Discover obj-gsplat models** under `<root>`:
+   ```bash
+   ls -d <root>/object_gsplat_results_*_obj_<idx>_* 2>/dev/null
+   ```
+   For each, the corresponding filter-output dir is `<root>/filtered_obj_<idx>_*_all_<iou>/`. Inside that, the interp poses are at `obj_poses_interpolated_smooth.npz`. The final checkpoint is `ckpts/ckpt_<max_iter>_rank0.pt` (typically `39999` or `59999`).
+
+2. **Pick the demo list** = the **union of demos across all object models' `sparse_ba/demo_names.json`** (the demos VGGT actually registered for at least one obj-gsplat model — i.e., demos with a valid object pose chain). Strip nav demos (those won't have manipulation rollouts). NOT the demos with scene-COLMAP coverage — many scene-registered demos won't have object-pose registration.
+
+3. **Derive the path block** from unified_config:
+   - `scene_checkpoint`: `<input_dir>/gsplat_scene<suffix>/checkpoint-<final_iter>`
+   - `scene_colmap_dir`: `<input_dir>/scene_colmap<suffix>/colmap`
+   - `scene_images_dir`: `<scene_colmap_dir>/masked_train_images` (if not built yet, leave the path and add a TODO to derive from `shared_frames_merged` + `scene_masks`)
+   - `scene_poses`: `<input_dir>/scene_colmap<suffix>/scene_poses_interpolated.npz`
+   - `h5_demo_dir` / `source_h5_dir`: the raw-h5 dir (parent of `input_dir`'s processed_il_data, typically `/mnt/efs/<dataset>/`)
+   - `start_stop_json`: `<input_dir>/global_start_end_frames.json`
+   - `ik_start_end_json`: `<input_dir>/start_end_frames.json`
+   - `intrinsics_json`: `<input_dir>/intrinsics.json` (copy to EFS canonical if needed)
+   - `il_frames_dir`: `<input_dir>/il_frames_padded`
+   - `sim3_json`: `<input_dir>/sim3.json` (or EFS counterpart)
+   - `delta_scale` / `depth_scale`: from `unified_config.params.depth_scale`
+
+4. **Renderer/sampler/IK knobs:** inherit defaults from an existing template (e.g., `generation_config_drawer.yaml`); flag `proj_reject_u_range` / `proj_reject_v_range` / `min_cam_centroid_xy` for workspace-specific tuning.
+
+5. **`cam_offset_json`:** `cam_offset_26th_feb.json` is the default rig calibration; use `cam_offset_mar_12_tuned.json` only if the rig was re-calibrated after Mar 12.
+
+6. **Output dirs:** convention is `<scratch>/<dataset>_data_gen_out` (local) + `/mnt/efs/<dataset>_data_gen_out` (EFS). Make `ik_root_out_dir` = `efs_out_dir`.
+
+Done — the resulting `generation_config_<task_name>.yaml` lives at `configs/`. If `object_sources` is empty, the user can fill it later when obj-gsplat completes externally without re-running scene-gsplat.
 
 ## Monitoring
 

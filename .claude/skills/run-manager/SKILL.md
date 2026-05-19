@@ -138,6 +138,22 @@ The manager should:
 - Don't oversubscribe a GPU with two gsplat trainers — they'll OOM.
 - If only 1 GPU is free, **prioritize scene COLMAP first** (it gates the most downstream work), then scene-train, then obj jobs serialized.
 
+## Autonomy: the ONLY stage that needs user go-ahead is segmentation
+
+When the user authorizes a dataset run, that authorization extends all the way through scene-gsplat (COLMAP → train → depth_scale → eval renders). Chain every stage in this stretch automatically the moment its artifact gate appears — do NOT pause and ask "want me to launch X?" after each one. Per [[feedback_autonomy_through_scene_gsplat]]:
+
+- ✅ organize_input_data → fires automatically
+- ✅ preprocess (videos + h5 + merge_videos + create_dataset) → fires when organize done
+- ⏸ **segmentation** → ONE pause here: at the GSAM-verification prompt (`Have you verified the segmentation masks? [yes/no]:`). User must validate via bbox_editor / manual_clicks_app, then you send `yes` and continue. This is the only checkpoint in the up-to-scene-gsplat stretch.
+- ✅ scene-gsplat:COLMAP → fires when `merged.mp4` exists (don't wait for seg)
+- ✅ scene-gsplat:train → fires when COLMAP done + `scene_masks/` populated
+- ✅ depth_scale calibration → fires when scene-gsplat:train checkpoint lands
+- ✅ scene-gsplat eval renders → fires when training succeeds
+- ❓ obj-gsplat / grid search → resumes the usual decision-points (subset selection, viewpoint sweeps, GPU tradeoffs)
+- ❓ composition / data-gen / IL training → also resumes confirmation flow
+
+Combine with [[feedback_pipeline_chaining]] (until-loop polling for gate artifacts; wakeups don't fire on this host) and [[feedback_proactive_execution]] (chain through patch+kill+regenerate+relaunch once the goal is set). The pattern is: launch → poll for next gate → launch next → repeat, all in the same flow without "checking in" between.
+
 ## Babysitting
 
 After each launch, set up the same `/loop` watchdog described in `feedback_obj_gsplat_monitor.md` (tmux + GPU + log tail) for any long-running stage. Report only state transitions; don't poll the user.

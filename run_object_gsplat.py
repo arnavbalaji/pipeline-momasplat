@@ -163,6 +163,8 @@ def main():
               f"filter will skip scene-pose validation of nav frames.")
     if m.get('center_crop', False):
         filter_cmd += " --center-crop"
+    if m.get('nav_min_area_ratio') is not None:
+        filter_cmd += f" --nav-min-area-ratio {m['nav_min_area_ratio']}"
     if m.get('skip_median_filter', False):
         filter_cmd += " --skip-median-filter"
     if m.get('reference_frame_idx') is not None:
@@ -174,28 +176,31 @@ def main():
         filter_cmd += f" --nav-last-n {int(m['nav_last_n'])}"
     if m.get('post_filter_stride') is not None:
         filter_cmd += f" --post-filter-stride {int(m['post_filter_stride'])}"
+    if m.get('exclude_frames'):
+        excl = m['exclude_frames']
+        excl_str = ' '.join(excl) if isinstance(excl, list) else str(excl)
+        filter_cmd += f" --exclude-frames {excl_str}"
     if m.get('vggt_max_frames') is not None:
         filter_cmd += f" --vggt-max-frames {int(m['vggt_max_frames'])}"
     if m.get('maximum_gap') is not None:
         filter_cmd += f" --maximum-gap {m['maximum_gap']}"
     if m.get('min_mask_pixels') is not None:
         filter_cmd += f" --min-mask-pixels {int(m['min_mask_pixels'])}"
-    if m.get('nav_demo') and 'metadata_json' in p and 'global_json' in m:
-        nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
-        filter_cmd += f" --nav_demos {nav_demos_str}"
+    if 'metadata_json' in p and 'global_json' in m:
         filter_cmd += f" --metadata_json {root}/{p['metadata_json']}"
         filter_cmd += f" --start_end_json {root}/{m['global_json']}"
+        if m.get('nav_demo'):
+            nav_demos_str = ' '.join(m['nav_demo']) if isinstance(m['nav_demo'], list) else m['nav_demo']
+            filter_cmd += f" --nav_demos {nav_demos_str}"
         # Restrict the filter's man-demo set to the same whitelist VGGT uses,
-        # so the post-filter cap (vggt_max_frames) operates on the same demo
-        # universe VGGT will register. Reads from params.demo_names_vggt
-        # (preferred) or paths.demo_names_vggt (legacy).
+        # so the post-filter cap (vggt_max_frames) and per-demo anchors operate
+        # on the same demo universe VGGT will register.
         _demo_names_file = m.get('demo_names_vggt') or p.get('demo_names_vggt')
         if _demo_names_file:
             import json as _json
             _raw = _json.load(open(f"{root}/{_demo_names_file}"))
-            # Accept either flat list or {"demos": [...]} wrapper
             _all_demos = _raw.get("demos", _raw) if isinstance(_raw, dict) else _raw
-            _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
+            _nav = m['nav_demo'] if isinstance(m.get('nav_demo'), list) else ([m['nav_demo']] if m.get('nav_demo') else [])
             _man_demos = [d for d in _all_demos if d not in _nav]
             if _man_demos:
                 filter_cmd += f" --man_demos {' '.join(_man_demos)}"
@@ -294,7 +299,7 @@ def main():
             
                 f"--output_path {obj_model_root}"
             )
-            if "use_ba" in m:
+            if m.get("use_ba"):
                 vggt_cmd += " --use_ba "
 
             if 'global_json' in m:
@@ -325,6 +330,12 @@ def main():
 
             if 'min_conf_thresh' in m:
                 vggt_cmd += f" --min_conf_thresh {m['min_conf_thresh']} "
+
+            if 'abs_conf_thresh' in m:
+                vggt_cmd += f" --abs_conf_thresh {m['abs_conf_thresh']} "
+
+            if 'vggt_max_frames' in m:
+                vggt_cmd += f" --max_frames {int(m['vggt_max_frames'])} "
 
             if 'max_reproj_error' in m:
                 vggt_cmd += f" --max_reproj_error {m['max_reproj_error']} "

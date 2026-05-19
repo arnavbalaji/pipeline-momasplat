@@ -683,11 +683,19 @@ def parse_args():
                              "registration to a known frame per demo. Default on.")
     parser.add_argument("--no-keep-first-frame-per-demo", dest="keep_first_frame_per_demo",
                         action="store_false")
+    parser.add_argument("--keep-last-frame-per-demo", action="store_true", default=True,
+                        help="Force-keep the last frame of each man demo via --always-keep. "
+                             "Anchors VGGT registration to the end of the clip. Default on.")
+    parser.add_argument("--no-keep-last-frame-per-demo", dest="keep_last_frame_per_demo",
+                        action="store_false")
     parser.add_argument("--skip-median-filter", action="store_true", default=False,
                         help="Skip median bbox size filtering for nav frames.")
     parser.add_argument("--always-keep", nargs="+", default=None,
                         help="Frame filenames (e.g. '001171.png') that must survive every filter step. "
                              "Used to preserve reference frames through IoU/median/interval filtering.")
+    parser.add_argument("--exclude-frames", nargs="+", default=None,
+                        help="Frame filenames (e.g. '003376.png') that must be removed from the filtered "
+                             "set, overriding both IoU keep and --always-keep. Use to drop known-bad frames.")
     parser.add_argument("--min-mask-pixels", type=int, default=10000,
                         help="Minimum mask foreground pixel count to keep a man frame. Default 10000.")
     parser.add_argument("--nav-min-area-ratio", type=float, default=1.5,
@@ -723,9 +731,9 @@ def main():
     print(f"[filter_frames] Total candidate frames: {total_candidates}")
 
     nav_intervals, man_intervals = None, None
-    if args.nav_demos and args.metadata_json and args.start_end_json:
+    if (args.nav_demos or args.man_demos) and args.metadata_json and args.start_end_json:
         nav_intervals, man_intervals = build_nav_man_intervals(
-            args.nav_demos, args.metadata_json, args.start_end_json,
+            args.nav_demos or [], args.metadata_json, args.start_end_json,
             man_demos=args.man_demos,
             nav_last_n=args.nav_last_n,
         )
@@ -784,6 +792,26 @@ def main():
         except Exception as e:
             print(f"[filter_frames] keep-first-frame-per-demo skipped ({e}).")
 
+    if args.keep_last_frame_per_demo and args.start_end_json:
+        try:
+            se_full = json.load(open(args.start_end_json))
+            whitelist_demos = list(args.man_demos or [])
+            if not whitelist_demos:
+                if args.metadata_json and os.path.isfile(args.metadata_json):
+                    md = _load_metadata_normalized(args.metadata_json)
+                    whitelist_demos = list(md.get("man", []))
+            last_frames = []
+            for d in whitelist_demos:
+                if d in se_full:
+                    last_frames.append(f"{int(se_full[d][1]):06d}.png")
+            existing = set(args.always_keep or [])
+            new = [f for f in last_frames if f not in existing]
+            args.always_keep = list(args.always_keep or []) + new
+            print(f"[filter_frames] keep-last-frame-per-demo: appending {len(new)} man-demo end "
+                  f"frame(s) to --always-keep.")
+        except Exception as e:
+            print(f"[filter_frames] keep-last-frame-per-demo skipped ({e}).")
+
     if args.always_keep:
         all_present = set(os.listdir(mask_dir))
         kept_set = set(filtered_masks)
@@ -799,6 +827,15 @@ def main():
             added.append(name)
         if added:
             print(f"[filter_frames] --always-keep added {len(added)} frame(s) back: {added}")
+
+    if args.exclude_frames:
+        excl = set(args.exclude_frames)
+        before = len(filtered_masks)
+        paired = [(n, b) for n, b in zip(filtered_masks, filtered_bboxes) if n not in excl]
+        filtered_masks = [n for n, _ in paired]
+        filtered_bboxes = [b for _, b in paired]
+        print(f"[filter_frames] --exclude-frames: dropped {before - len(filtered_masks)} frame(s) "
+              f"from kept set ({sorted(excl)}).")
 
     if args.drop_last_k > 0:
         batch_out = f"{out_dir}_no_last_{args.drop_last_k}"
