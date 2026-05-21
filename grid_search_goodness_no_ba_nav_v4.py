@@ -83,24 +83,47 @@ def run_one(cfg, dst):
     return cfg, dst, False, None
 
 
-def launch_ba_run(model_idx, subset_man, nav_demo, shared_dir, iou=0.94, stride=1, colmap_path='scene_colmap_homo0.96_with_last_man', viewpoint=''):
+def launch_ba_run(model_idx, subset_man, nav_demo, shared_dir, iou=0.94, stride=1, colmap_path='scene_colmap_homo0.96_with_last_man', viewpoint='', reflast=False):
     run_id = f"model{model_idx}_ba"
     # Include viewpoint in suffix to avoid collisions when running per-viewpoint K-searches sequentially
     vp = f"_{viewpoint}" if viewpoint else ""
-    suffix = f"_gridnav{vp}_{run_id}"
+    tag = "_reflast" if reflast else ""
+    suffix = f"_gridnav{vp}_{run_id}{tag}"
     dst = ROOT / f"filtered_obj_0{suffix}_all_{iou}"
+    # Compute per-demo global frame ranges so we can restrict hardlinks to K-grown demos when reflast is on
+    global_se = json.load(open(ROOT / "global_start_end_frames.json"))
+    kept_demos = set(subset_man + [nav_demo])
+    def name_in_kept(fname):
+        n = int(fname.split('.')[0])
+        for d in kept_demos:
+            v = global_se.get(d)
+            if not v: continue
+            if d == nav_demo:
+                if n >= 25500: return True  # nav frames live in the high range
+                continue
+            s = min(v[0], v[2]); e = max(v[1], v[3])
+            if s <= n <= e: return True
+        return False
     if not (dst / "images").exists():
         (dst / "images").mkdir(parents=True, exist_ok=True)
         (dst / "images_cropped").mkdir(parents=True, exist_ok=True)
         for f in (shared_dir / "images").iterdir():
+            if reflast and not name_in_kept(f.name): continue
             tgt = dst / "images" / f.name
             if not tgt.exists(): os.link(f, tgt)
         for f in (shared_dir / "images_cropped").iterdir():
+            if reflast and not name_in_kept(f.name): continue
             tgt = dst / "images_cropped" / f.name
             if not tgt.exists(): os.link(f, tgt)
     demo_names = sorted(set(subset_man + [nav_demo]))
-    json.dump(demo_names, open(ROOT / f"vggt_demo_names_gridnav_{run_id}.json", "w"))
-    cfg = ROOT / f"configs/obj_config_gridnav_{run_id}.yaml"
+    json.dump(demo_names, open(ROOT / f"vggt_demo_names_gridnav{vp}_{run_id}{tag}.json", "w"))
+    cfg = ROOT / f"configs/obj_config_gridnav{vp}_{run_id}{tag}.yaml"
+    # If reflast, pick highest nav-frame number in the dst
+    ref_line = ""
+    if reflast:
+        nav_frames = [int(f.name.split('.')[0]) for f in (dst / "images").iterdir() if int(f.name.split('.')[0]) >= 25500]
+        if nav_frames:
+            ref_line = f"  reference_frame_idx: {max(nav_frames)}\n"
     cfg.write_text(f"""base: base_obj_config.yaml
 paths:
   root_dir: {ROOT}
@@ -111,12 +134,13 @@ paths:
 params:
   object_index: 0
   iou_threshold: {iou}
-  skip: filter gsplat
+  skip: filter
   use_ba: true
   suffix: {suffix}
   center_crop: true
   max_reproj_error: 50
-  demo_names_vggt: vggt_demo_names_gridnav_{run_id}.json
+  max_steps: 60000
+  demo_names_vggt: vggt_demo_names_gridnav{vp}_{run_id}{tag}.json
   global_json: global_start_end_frames.json
   nav_demo: ['{nav_demo}']
   wandb_project: remote_control_v4_obj_gsplat_trained
@@ -124,7 +148,7 @@ params:
   post_filter_stride: {stride}
   abs_conf_thresh: 1.02
   filter_pose_outliers: true
-env:
+{ref_line}env:
   cuda_devices: '{BA_GPU}'
 """)
     sess = f"gridnav_model{model_idx}_ba"
@@ -185,6 +209,7 @@ def main():
     p.add_argument("--colmap-path", default="scene_colmap_homo0.96_with_last_man")
     p.add_argument("--viewpoint", default="", help="Label included in BA output suffix (e.g. 'view2') to avoid cross-viewpoint dir collisions.")
     p.add_argument("--run-prefix", default="", help="Prefix added to per-subset run_ids to bypass cached dirs from prior sweeps.")
+    p.add_argument("--reflast", action="store_true", help="Enable reflast: restrict BA dir to K-grown demos only and set reference_frame_idx to highest nav frame.")
     args = p.parse_args()
     HISTORY = Path(args.history)
     FRAME_COUNTS = json.load(open(args.frame_counts))
@@ -210,12 +235,20 @@ def main():
     for h in history:
         for d in h.get("added", []):
             used.add(d)
-        # Per-model seeds get used-up too so future models don't reuse them
+        # Also reserve prior models' seed demos so they can't be ADDED in new models
+        # (matches the per-model in-loop logic). Seed reuse across models still works
+        # because --per-model-seeds bypasses `used` at the per-model seed selection.
         for d in h.get("seed_man", []):
             used.add(d)
     start_model = len(history)
-    for m in range(start_model, num_models):
-        seed = per_model_seeds[m]
+    # When --per-model-seeds is given, seeds index from 0 = first new model (offset by start_model).
+    # When --seed (shared) is given, every model uses the same seed regardless of offset.
+    for m in range(start_model, start_model + num_models):
+        seed_idx = m - start_model if args.per_model_seeds else m
+        # Guard: in shared-seed mode, m may now exceed args.num_models — clamp.
+        if seed_idx >= len(per_model_seeds):
+            seed_idx = len(per_model_seeds) - 1
+        seed = per_model_seeds[seed_idx]
         seed_frames = sum(FRAME_COUNTS[d] for d in seed) + args.nav_frame_count
         print(f"\n### model {m} seed={seed} seed_frames={seed_frames}/{args.budget} ###")
         if seed_frames > args.budget:
@@ -249,16 +282,17 @@ def main():
             cur_man += FRAME_COUNTS[best_c]
             print(f"=== m{m}.s{s} best={best_c} pct={best_score:.4f} man={seed+added} frames={cur_man} ===")
         used |= set(added)
-        # When using per-model seeds, also reserve this model's seed so future models don't grab it
-        if args.per_model_seeds:
-            used |= set(seed)
+        # Each model's full subset (seed + added) is reserved so later models
+        # can't ADD these demos. Seed reuse across models is still allowed via
+        # --per-model-seeds (seeds bypass the `used` check at K-greedy start).
+        used |= set(seed)
         history.append({"model": m, "seed_man": seed, "nav": args.nav_demo,
                         "added": added, "frames": cur_man})
         json.dump(history, open(HISTORY, "w"), indent=2)
         print(f"\n*** Model {m} final: man={sorted(seed+added)} nav={args.nav_demo} ({cur_man}f) ***")
         launch_ba_run(m, sorted(seed + added), args.nav_demo, shared,
                       args.iou_threshold, args.post_filter_stride, args.colmap_path,
-                      viewpoint=args.viewpoint)
+                      viewpoint=args.viewpoint, reflast=args.reflast)
 
 
 if __name__ == "__main__":

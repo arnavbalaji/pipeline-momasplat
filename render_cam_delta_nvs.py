@@ -378,6 +378,15 @@ def process_demo(demo_name, common_frames, scene_pose_dict, obj_pose_dict,
                                 [cv2.IMWRITE_JPEG_QUALITY, 90])
                     cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_depth_viz.jpg"), depth_viz,
                                 [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    # scene only (gsplat scene)
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_scene.jpg"), scene_bgr,
+                                [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    # object only — RGBA: BGR + alpha as 4th channel (premultiplied by alpha)
+                    obj_bgr = obj_rgb[:, :, ::-1] if obj_rgb.shape[-1] == 3 else obj_rgb[:, :, [2,1,0]]
+                    obj_alpha_2d = (obj_alpha_arr[..., 0] * 255).astype(np.uint8) \
+                        if obj_alpha_arr.ndim == 3 else (obj_alpha_arr * 255).astype(np.uint8)
+                    obj_rgba = np.dstack([obj_bgr, obj_alpha_2d])
+                    cv2.imwrite(os.path.join(delta_frames_dir, f"{local_idx_png:06d}_object.png"), obj_rgba)
 
                 # --- Save raw composed depth as .npy ---
                 if save_depth_npy and frame_idx in sampled_set and depth_maps_dir is not None:
