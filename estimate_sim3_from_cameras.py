@@ -114,6 +114,16 @@ def parse_args():
     parser.add_argument("--exclude_frames", nargs="*", default=[],
                         help="Explicit frame filenames to drop from sim3 (e.g. '001131.png 001133.png'). "
                              "Applied BEFORE the initial fit, so the result is fitted only on the surviving poses.")
+    parser.add_argument("--ransac", action='store_true',
+                        help="Use RANSAC (with scale prior) for the initial Sim(3) estimate instead of "
+                             "the global Umeyama closed-form. Helps when subsets of nav cams produce "
+                             "different scale modes (e.g. apex-cluster degeneracy).")
+    parser.add_argument("--ransac_scale_min", type=float, default=0.5)
+    parser.add_argument("--ransac_scale_max", type=float, default=30.0)
+    parser.add_argument("--ransac_res_thresh", type=float, default=0.20,
+                        help="Per-cam residual threshold for RANSAC inlier counting (meters; default 0.20).")
+    parser.add_argument("--ransac_trials", type=int, default=8000)
+    parser.add_argument("--ransac_subset_size", type=int, default=5)
     return parser.parse_args()
 
 def write_aligned_colmap_model(args, sim3_path: str, logger):
@@ -451,9 +461,59 @@ def select_best_nav_demo(nav_demos, all_common, start_end_frames, use_all_frames
     return best_interval
 
 
-def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger):
-    """Closed-form Umeyama init followed by Huber-robust non-linear refinement. Returns (s, R, t)."""
-    s_init, R_init, t_init = estimate_sim3_closed_form(pts_obj, pts_scene)
+def estimate_sim3_ransac(src_pts, tgt_pts, scale_min=0.5, scale_max=30.0,
+                          res_thresh=0.20, n_trials=8000, subset_size=5,
+                          seed=42, logger=None):
+    """RANSAC over Sim(3) hypotheses with scale prior. Returns (s, R, t, inlier_mask)."""
+    import random as _random
+    n = len(src_pts)
+    if n < subset_size:
+        if logger: logger.warning(f"RANSAC: only {n} pts < subset_size {subset_size}, falling back to Umeyama")
+        s, R, t = estimate_sim3_closed_form(src_pts, tgt_pts)
+        return s, R, t, np.ones(n, dtype=bool)
+    rng = _random.Random(seed)
+    best = (-1, None, None, None)
+    for _ in range(n_trials):
+        idx = rng.sample(range(n), subset_size)
+        try:
+            s, R, t = estimate_sim3_closed_form(src_pts[idx], tgt_pts[idx])
+        except Exception:
+            continue
+        if s <= 0 or s < scale_min or s > scale_max:
+            continue
+        pred = (s * src_pts) @ R.T + t
+        res = np.linalg.norm(pred - tgt_pts, axis=1)
+        n_in = int((res < res_thresh).sum())
+        if n_in > best[0]:
+            best = (n_in, s, R, t)
+    if best[0] < 0:
+        if logger: logger.warning(f"RANSAC: no consensus in scale [{scale_min}, {scale_max}]; falling back to Umeyama")
+        s, R, t = estimate_sim3_closed_form(src_pts, tgt_pts)
+        return s, R, t, np.ones(n, dtype=bool)
+    n_in, s, R, t = best
+    pred = (s * src_pts) @ R.T + t
+    res = np.linalg.norm(pred - tgt_pts, axis=1)
+    mask = res < res_thresh
+    if logger:
+        logger.info(f"[RANSAC] subsets={n_trials} scale_range=[{scale_min},{scale_max}] "
+                    f"res_thresh={res_thresh}m -> best scale={s:.4f} inliers={n_in}/{n}")
+    return s, R, t, mask
+
+
+def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger,
+                         use_ransac=False, ransac_kwargs=None):
+    """Closed-form Umeyama (or RANSAC) init followed by Huber-robust non-linear refinement. Returns (s, R, t)."""
+    if use_ransac:
+        kw = ransac_kwargs or {}
+        s_init, R_init, t_init, mask = estimate_sim3_ransac(pts_obj, pts_scene, logger=logger, **kw)
+        # Refit on RANSAC inliers for a tighter starting estimate
+        if int(mask.sum()) >= 4 and int(mask.sum()) < len(mask):
+            s_refit, R_refit, t_refit = estimate_sim3_closed_form(pts_obj[mask], pts_scene[mask])
+            if s_refit > 0:
+                s_init, R_init, t_init = s_refit, R_refit, t_refit
+                logger.info(f"[RANSAC refit] scale={s_init:.6f} inliers used={int(mask.sum())}")
+    else:
+        s_init, R_init, t_init = estimate_sim3_closed_form(pts_obj, pts_scene)
     logger.info(f"[Step 1] Closed-form sim3: s={s_init:.6f}, R[0]={R_init[0,:3]}")
     if s_init <= 0:
         logger.warning(f"Closed-form returned non-positive scale ({s_init:.6f}); using median-distance ratio fallback.")
@@ -464,8 +524,16 @@ def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger):
         _, R_init, t_init = estimate_sim3_closed_form(pts_obj / s_init, pts_scene)
         t_init = np.mean(pts_scene, axis=0) - s_init * R_init @ np.mean(pts_obj, axis=0)
         logger.info(f"[Step 1 fallback] scale={s_init:.6f}")
+    # If RANSAC inlier mask available, restrict refinement to inliers only —
+    # the outlier frames (which RANSAC rejected) shouldn't influence the Huber
+    # loss anymore. This prevents the apex-cluster minimum from re-pulling scale.
+    if use_ransac and 'mask' in dir() and int(mask.sum()) >= 4 and int(mask.sum()) < len(mask):
+        _po, _ro, _ps, _rs = pts_obj[mask], rot_obj[mask], pts_scene[mask], rot_scene[mask]
+        logger.info(f"[RANSAC refinement] restricting Huber refinement to {int(mask.sum())} inliers")
+    else:
+        _po, _ro, _ps, _rs = pts_obj, rot_obj, pts_scene, rot_scene
     try:
-        s, R, t = refine_sim3_scipy(pts_obj, rot_obj, pts_scene, rot_scene, s_init, R_init, t_init, logger)
+        s, R, t = refine_sim3_scipy(_po, _ro, _ps, _rs, s_init, R_init, t_init, logger)
     except ValueError as e:
         if "`x0` is infeasible" in str(e):
             logger.error(f"Optimizer rejected initial guess (s={s_init:.2e}). Check initial data quality.")
@@ -643,7 +711,11 @@ def main():
         sys.exit(1)
     logger.info(f"Found {len(pts_scene)} common camera poses and {len(X_obj_pts)} 3D point pairs.")
 
-    s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger)
+    _ransac_kw = dict(scale_min=args.ransac_scale_min, scale_max=args.ransac_scale_max,
+                      res_thresh=args.ransac_res_thresh, n_trials=args.ransac_trials,
+                      subset_size=args.ransac_subset_size)
+    s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger,
+                                   use_ransac=args.ransac, ransac_kwargs=_ransac_kw)
 
     if args.filter_pose_outliers:
         # Compute per-pose camera-center residual on the initial fit.
@@ -686,7 +758,11 @@ def main():
                 logger.warning(f"  could not refilter 3D point pairs ({e}); reusing all.")
             # Refit on inliers
             logger.info(f"  refitting on {len(pts_scene)} inliers ...")
-            s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger)
+            _ransac_kw = dict(scale_min=args.ransac_scale_min, scale_max=args.ransac_scale_max,
+                      res_thresh=args.ransac_res_thresh, n_trials=args.ransac_trials,
+                      subset_size=args.ransac_subset_size)
+    s, R, t = run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger,
+                                   use_ransac=args.ransac, ransac_kwargs=_ransac_kw)
 
     pts_transformed, pos_err = log_alignment_metrics(s, R, t, pts_obj, pts_scene, X_obj_pts, X_scene_pts, logger)
     rot_obj_scene_cw = np.einsum("nij,jk->nik", rot_obj, R.T)

@@ -94,29 +94,33 @@ Less common (mention only if asked):
 
 ## Authoring the config
 
-**All dataset-level changes go through [configs/unified_config.yaml](../../../configs/unified_config.yaml)** — that's the single source of truth driving both `run_segmentation_parallel.py` and `run_scene_gsplat_with_gsam.py`. Edit `data.input_dir`, `data.nav_demos_for_colmap`, `params.opt_cam`, `params.center_crop_colmap`, `params.filter_skip_demos`, etc. directly there. No per-dataset thin configs that duplicate these knobs.
+**Each task/dataset gets its own unified config: `configs/unified_config_<task>.yaml`** (e.g. `unified_config_airfryer.yaml`, `unified_config_drawer.yaml`). That file is the single source of truth driving both `run_segmentation_parallel.py` and `run_scene_gsplat_with_gsam.py` for that task. Edit `data.input_dir`, `data.nav_demos_for_colmap`, `params.opt_cam`, `params.center_crop_colmap`, `params.filter_skip_demos`, etc. there. **Do not edit `configs/unified_config.yaml`** — treat it as a legacy template or a per-task starting point; copying it to `unified_config_<task>.yaml` is the right move when starting a new dataset.
+
+Per-task isolation matters because `selected_obj_gsplat`, `reference_frames`, `class_name`, `objects`, `nav_demos_for_colmap`, and `depth_scale` are all dataset-specific — clobbering them when switching tasks loses prior obj-gsplat selections and forces re-running grid searches. Keeping `unified_config_<task>.yaml` per task makes round-tripping between datasets a no-op.
 
 `nav_demo` is auto-derived from `<input_dir>/metadata.json` (entries with `task_type == "nav"`) and filtered against `<input_dir>/skip_demos.json` by the driver — only override `data.nav_demo` if metadata.json is missing or wrong. Use `data.nav_demos_for_colmap` to feed only a COLMAP-specific subset to add_frames (the dataset-wide nav classification still flows through unchanged).
 
-For stage-specific runs of scene-gsplat, write a small thin config under `<input_dir>/configs/` that `base_config:`s the unified one and only sets `params.skip`:
+For stage-specific runs of scene-gsplat, write a small thin config under `<input_dir>/configs/` that `base_config:`s the task's unified config and only sets `params.skip`:
 
 ```yaml
 # <input_dir>/configs/scene_<name>_colmap.yaml
-base_config: "/home/ec2-user/pipeline-momasplat/configs/unified_config.yaml"
+base_config: "/home/ec2-user/pipeline-momasplat/configs/unified_config_<task>.yaml"
 params:
   skip: "gsplat interpolation"
 ```
 
 ```yaml
 # <input_dir>/configs/scene_<name>_gsplat.yaml
-base_config: "/home/ec2-user/pipeline-momasplat/configs/unified_config.yaml"
+base_config: "/home/ec2-user/pipeline-momasplat/configs/unified_config_<task>.yaml"
 params:
   skip: "colmap"
 ```
 
-Two thin files per dataset, both inheriting everything else from the unified config; only `params.skip` differs. Don't put `data.input_dir` / `nav_demo` / etc. in the thin configs — those are owned by the unified config.
+Two thin files per dataset, both inheriting everything else from the per-task unified config; only `params.skip` differs. Don't put `data.input_dir` / `nav_demo` / etc. in the thin configs — those are owned by the per-task unified config.
 
 `base_config:` is resolved relative to the thin file's own directory, so the absolute path above lets the thin file live anywhere.
+
+**Depth-scale persistence:** after `compute_depth_scale_nav.py` produces `<root>/depth_scale.json`, write the value into `params.depth_scale` of **`unified_config_<task>.yaml`** (not the global `unified_config.yaml`). Downstream tools (`reconstruct_scene_object_robot.py`, `render_cam_delta_nvs.py`) take a `--config` argument — point them at the per-task unified config too.
 
 ## Workflow
 

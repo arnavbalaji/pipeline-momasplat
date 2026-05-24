@@ -61,21 +61,22 @@ GENERATOR         = REPO_ROOT / "utility_scripts" / "generate_obj_configs.py"
 LAUNCHER          = REPO_ROOT / "utility_scripts" / "launch_obj_gsplat_parallel.sh"
 REMOTE_DISPATCHER = REPO_ROOT / "utility_scripts" / "remote_dispatch_filtered.py"
 
-SCHEDULE     = [2, 3, 6]
+SCHEDULE     = [3, 6, 9, 12, 15]
 # Default beam widths assume 4 GPUs; auto-rescaled at init time based on --gpus.
 BEAM_WIDTHS  = [4, 4, 4]
 
 
 def beam_widths_for(n_gpus: int):
-    """Try 8 subsets per round across all SCHEDULE steps (user request)."""
-    return [8 for _ in range(len(SCHEDULE))]
+    """2 subsets per GPU at small sizes (rounds 0-1); 1/GPU at larger sizes to avoid VGGT OOM."""
+    return [2 * n_gpus, 2 * n_gpus] + [n_gpus] * max(0, len(SCHEDULE) - 2)
 
 PASS_REG          = 70   # legacy raw-count threshold (kept for blacklist logic).
 PASS_REG_PCT      = 0.75 # registered/fed inlier-frame ratio.
-PASS_PT_ERR       = 3.0
-PASS_CAM_ERR      = 1.5  # reinstated in pass criterion (cam_err_mean upper bound).
+PASS_PT_ERR       = 5.0
+PASS_CAM_ERR      = 0.5  # reinstated in pass criterion (cam_err_mean upper bound).
+PASS_GOODNESS     = 0.8  # pct_above_1_1 minimum (from goodness.json); user-set stop criterion.
 BAD_REG_ROUND0    = 30
-BAD_RATIO_LATER   = 0.8
+BAD_RATIO_LATER   = 0.65
 
 # ---------------- metric parsing (compatible with summarize_sweep.py) ----------------
 
@@ -416,6 +417,34 @@ def plan_round(state, view_demos):
     # is 3. If `--anchors` is set, defer to the anchor+novel path below.
     # Otherwise, sample `target_size` subsets via phase-offset across view_demos
     # for diversity across the beam.
+    if next_round == 0 and state.get("anchors_override"):
+        # Round 0 with explicit anchors: build subsets = anchors + (size - len(anchors)) novel
+        anchors_list = sorted(state["anchors_override"], key=lambda d: int(d.split("_")[1]))
+        anchor_set = set(anchors_list)
+        pool = [d for d in view_demos if d not in anchor_set and d not in blacklist]
+        n_novel = max(0, target_size - len(anchors_list))
+        subsets, seen = [], set()
+        for i in range(beam_width):
+            if n_novel > 0 and n_novel > len(pool):
+                break
+            if n_novel == 0:
+                novel = []
+            else:
+                offset = (i * max(1, n_novel)) % max(1, len(pool))
+                rotated = pool[offset:] + pool[:offset]
+                novel = rotated[:n_novel]
+            chosen = sorted(anchors_list + novel, key=lambda d: int(d.split("_")[1]))
+            if frozenset(chosen) in seen:
+                continue
+            seen.add(frozenset(chosen))
+            ids = [int(d.split("_")[1]) for d in chosen]
+            head = "_".join(str(x) for x in ids[:2])
+            tail = ids[-1]
+            tag = f"r0_n{target_size}_a{anchors_list[0].split('_')[1]}_d{head}_to_{tail}_s{i}"
+            tag = re.sub(r"[^a-zA-Z0-9_]", "_", tag)[:60]
+            subsets.append({"demos": chosen, "tag": tag, "parent_name": None})
+        return subsets
+
     if next_round == 0 and not state.get("anchors_override"):
         pool = [d for d in view_demos if d not in blacklist]
         if len(pool) < target_size:
@@ -967,10 +996,21 @@ def harvest_metrics(config_entry, root: Path):
     # AND cam_err_mean < PASS_CAM_ERR. (cam_err gating restored 2026-05-15.)
     if config_entry["status"] == "completed":
         m = metrics
+        # Read goodness.json if present (pct_above_1_1 is the user's stop signal).
+        goodness = None
+        gpath = Path(config_entry["output_root"]) / "goodness.json"
+        if gpath.exists():
+            try:
+                goodness = float(json.loads(gpath.read_text()).get("pct_above_1_1", 0.0))
+                m["goodness"] = goodness
+            except Exception:
+                pass
+        config_entry["metrics"] = m
         config_entry["passed"] = bool(
             (m["reg_pct"] or 0) > PASS_REG_PCT
             and (m["pt_err_mean"] or 1e9) < PASS_PT_ERR
             and (m["cam_err_mean"] or 1e9) < PASS_CAM_ERR
+            and (goodness if goodness is not None else 0.0) >= PASS_GOODNESS
         )
     else:
         config_entry["passed"] = False

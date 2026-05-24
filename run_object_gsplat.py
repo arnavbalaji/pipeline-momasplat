@@ -397,6 +397,19 @@ def main():
                 sim3_cmd += f" --pose_outlier_zscore {float(m['pose_outlier_zscore'])}"
             if m.get('pose_outlier_min_inliers') is not None:
                 sim3_cmd += f" --pose_outlier_min_inliers {int(m['pose_outlier_min_inliers'])}"
+        # RANSAC sim3 (default: enabled). Set `sim3_ransac: false` to disable.
+        if m.get('sim3_ransac', True):
+            sim3_cmd += " --ransac"
+            if m.get('ransac_scale_min') is not None:
+                sim3_cmd += f" --ransac_scale_min {float(m['ransac_scale_min'])}"
+            if m.get('ransac_scale_max') is not None:
+                sim3_cmd += f" --ransac_scale_max {float(m['ransac_scale_max'])}"
+            if m.get('ransac_res_thresh') is not None:
+                sim3_cmd += f" --ransac_res_thresh {float(m['ransac_res_thresh'])}"
+            if m.get('ransac_trials') is not None:
+                sim3_cmd += f" --ransac_trials {int(m['ransac_trials'])}"
+            if m.get('ransac_subset_size') is not None:
+                sim3_cmd += f" --ransac_subset_size {int(m['ransac_subset_size'])}"
 
         run_command(
             sim3_cmd,
