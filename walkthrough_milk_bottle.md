@@ -11,7 +11,10 @@ make 4 augmented rollouts per manipulation demo.
 - **nav demos** (`demo_4–7`) → wide camera coverage → static **scene** splat
 - **man demos** (`demo_0–3`, view 1) → object views + EE/base trajectory → **object** splat + the rollouts we augment
 
-Paths: `RAW=/mnt/efs/milk_bottle_raw`, `OUT=/mnt/efs/milk_bottle_processed`.
+Paths are placeholders — point them wherever your data lives:
+`RAW=/path/to/milk_bottle_raw` (raw demos), `OUT=/path/to/milk_bottle_processed` (outputs).
+
+Sample raw demos (4 man + 4 nav, codebase-ready): [Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
 
 ## Environments
 
@@ -129,8 +132,8 @@ ik_overwrite:    false
 
 # output:
 save_h5:     true
-out_dir:     /home/ec2-user/milk_bottle_data_gen_phase0
-efs_out_dir: /mnt/efs/milk_bottle_data_gen_phase0      # results mirrored here; resume reads from here
+out_dir:     /path/to/local/milk_bottle_data_gen_phase0    # local scratch
+efs_out_dir: /path/to/shared/milk_bottle_data_gen_phase0   # optional shared/NFS mirror; resume reads from here
 ```
 
 ### Run
