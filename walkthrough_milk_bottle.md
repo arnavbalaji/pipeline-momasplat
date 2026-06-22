@@ -310,3 +310,128 @@ pooling the `h5_saved/` outputs.
 - **Nav demos build the world, man demos build the object and the trajectory.**
 - **Reconstruct once, re-render many** — every IK-valid viewpoint is a new training rollout.
 - Each stage has a cheap sanity render; use them before the expensive generation step.
+
+---
+
+## Running on your own (custom) data — expected input format
+
+Everything above starts from **one input directory of raw teleop HDF5 demos**. To run the
+pipeline on a new task, you only need to produce that directory in the format below; the
+rest of the pipeline (Step 0 onward) is task-agnostic.
+
+### Directory layout
+
+```
+my_task_raw/
+  demo_0.h5
+  demo_1.h5
+  ...
+  demo_N.h5
+```
+
+- One `.h5` per recorded demonstration. Files are globbed by name (`demo_*.h5`) and sorted
+  naturally, so keep the `demo_<int>.h5` naming.
+- A demo can contain **both a navigation phase and a manipulation phase** — the split is
+  detected automatically from the action stream (see "Phase segmentation" below). You do
+  not pre-cut demos.
+
+### Per-demo HDF5 schema
+
+Each `demo_*.h5` is a flat file with an `obs/` group. `T` = number of timesteps (every
+dataset's first axis). The pipeline reads:
+
+| Dataset | Shape | dtype | Required? | Used for |
+|---|---|---|---|---|
+| `actions` | `(T, 10)` | float64 | **required** | phase segmentation; rebased into augmented rollouts |
+| `obs/tiago_head_image` | `(T, 1080, 1920, 3)` | uint8 | **required** | per-frame RGB → videos → COLMAP → splat training. Defines `T`. |
+| `obs/left` | `(T, 8)` | float64 | **required** | left end-effector pose (xyz + quat), rebased on base move |
+| `obs/right` | `(T, 8)` | float64 | **required** | right end-effector pose |
+| `obs/base` | `(T, 3)` | float64 | required for IK | base `(x, y, yaw)` in world; needed by OmniGibson IK / rebase |
+| `obs/head_joints` | `(T, 2)` | float64 | required for IK | head pan/tilt; head re-targeting during sampling |
+| `obs/torso` | `(T,)` | float64 | required for IK | torso lift |
+| `obs/left_arm_joints` / `obs/right_arm_joints` | `(T, 7)` | float64 | required for IK | arm joint states for IK seed |
+| `obs/left_gripper_joint` / `obs/right_gripper_joint` | `(T, 2)` | float64 | optional | gripper state |
+| `obs/base_velocity` | `(T, 3)` | float64 | optional | recorded; carried through |
+| `obs/tiago_head_depth` | `(T, 540, 960, 1)` | int16 | optional | depth compositing if present |
+| `dones` | `(T,)` | bool | optional | carried through |
+| `rewards` | `(T,)` | int64 | optional | carried through |
+
+> Minimum to get through reconstruction (Steps 0–4): `actions` + `obs/tiago_head_image`.
+> To also generate robot-composited rollouts with IK (Step 5) you need the full
+> proprioception set (`obs/base`, `obs/left`, `obs/right`, `obs/head_joints`, `obs/torso`,
+> `obs/*_arm_joints`). Any extra datasets you store are sliced/copied through untouched.
+
+### Action convention (the 10-D `actions` vector)
+
+Phase segmentation (`data/get_IL_frames_parallel.py::find_manipulation_indices_fast`) reads
+specific columns, so these must match:
+
+- **cols 0–2** — navigation base motion. The last frame (≤ manip start) where any of these
+  is non-zero becomes `nav_end`.
+- **col 3** — base movement magnitude; the **first** frame where `|actions[:,3]| > 1e-3`
+  becomes the manipulation start (`idx_start`).
+- **last col (9)** — gripper / termination flag; the last frame from `idx_start` where it
+  is `0` becomes `idx_end`.
+
+If a demo has no detectable manipulation, it degrades to the last frame. You can override
+the nav/man boundary explicitly by setting an `man_start_index` **attribute** on the file
+(`f.attrs['man_start_index']`), which takes precedence over the heuristic.
+
+### Classifying demos: nav vs man
+
+Which demos serve as **navigation** (scene coverage) vs **manipulation** (object + rollouts)
+is recorded in a `metadata.json` next to the processed data:
+
+```json
+{ "nav": ["demo_47", "demo_48", ...], "man": ["demo_0", "demo_1", ...] }
+```
+
+Scene configs also accept a `nav_demo:` key (single name or list). For an example, see
+`/mnt/efs/man_merged_3viewpoints_processed/metadata.json` (13 nav, 118 man across 3
+viewpoints).
+
+### Merged / multi-viewpoint datasets
+
+When you combine several capture sessions (e.g. one per camera viewpoint) into one input
+dir, a `meta.json` records where each renamed demo came from:
+
+```json
+{ "demo_0": { "source_folder": "/abs/path/view1_processed", "original_demo": "demo_0" } }
+```
+
+This is how `man_merged_3viewpoints` is built (view1 = `demo_0–46` man / `demo_47–57` nav,
+viewpoint2 = `demo_58–94`, viewpoint3 = `demo_95+`). **Important per-viewpoint rule:** the
+object reconstruction (Step 3, VGGT) cannot fit a coherent model across heterogeneous
+viewpoints — run **one object config per viewpoint** and list the resulting models under
+`object_sources:` in the generation config.
+
+### What the pipeline produces from your input
+
+Running Step 0 (`data/generate_initial_video_parallel.sh my_task_raw OUT`) turns the above
+into:
+
+- `OUT/videos/demo_*.mp4`, `OUT/merged.mp4` — frames as video
+- `OUT/il_frames_padded/demo_*/` — extracted frames
+- `OUT/start_end_frames.json` — per-demo `[idx_start, idx_end, nav_end]` (local indices)
+- `OUT/global_start_end_frames.json` — per-demo `[man_start, man_end, nav_end, demo_end]`
+  (absolute frame offsets inside `merged.mp4`)
+- `OUT/original_il_data/`, `OUT/processed_il_data/` — sliced/preprocessed demos
+
+From there, follow Steps 1–5 exactly as in the milk-bottle walkthrough above, pointing the
+scene/object/segmentation/generation configs at `OUT` and your `class_name`.
+
+### Quick self-check before running
+
+```bash
+python - <<'PY'
+import h5py, glob
+need = {"actions","obs/tiago_head_image","obs/left","obs/right",
+        "obs/base","obs/head_joints","obs/torso"}
+for p in sorted(glob.glob("my_task_raw/*.h5")):
+    with h5py.File(p,"r") as f:
+        ks=set(); f.visititems(lambda n,o: ks.add(n) if isinstance(o,h5py.Dataset) else None)
+        miss = need - ks
+        T = f["obs/tiago_head_image"].shape[0] if "obs/tiago_head_image" in f else "?"
+        print(p.split("/")[-1], "T=",T, "OK" if not miss else f"MISSING {sorted(miss)}")
+PY
+```
