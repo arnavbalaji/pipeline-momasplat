@@ -70,7 +70,7 @@ def call_ik_pipeline(cfg, demo_names):
 
 def _call_unified_ik(cfg, demo_names):
     script_path = os.path.join(IK_BASE_DIR, "sample_and_ik_unified.py")
-    config_path = cfg.get("ik_unified_config") or cfg.get("_config_path", "")
+    config_path = cfg.get("ik_unified_config") or cfg.get("__config_path__", "")
     cfg = dict(cfg)
     cfg["_demo_names_for_log"] = demo_names
 

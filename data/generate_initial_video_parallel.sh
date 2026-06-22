@@ -133,7 +133,7 @@ echo "Running get_colmap_start_frames.py..."
 python3 "$SCRIPT_DIR/data/get_colmap_start_frames.py" \
     --hdf5_path "$INPUT_DIR" \
     --start_end_frame_json "$LOCAL_SE_FRAMES_JSON" \
-    --output_json "$GLOBAL_SE_FRAMES_JSON" \
+    --output_json_path "$GLOBAL_SE_FRAMES_JSON" \
     --videos_path "$VIDEOS_DIR"
 
 echo "Running merge_videos.py..."
