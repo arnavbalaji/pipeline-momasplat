@@ -6,8 +6,7 @@ paths:
 env:
   cuda_devices: "0"
   colmap_env: "colmap-env"
-  nerf_env: "gsplat_wg"
-  interp_env: "gsplat_wg"
+  nerf_env: "gsplat_wg"      # also runs the pose-interpolation step
 
 params:
   method: "wild-gaussians"

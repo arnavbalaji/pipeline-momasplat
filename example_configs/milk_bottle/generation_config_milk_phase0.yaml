@@ -65,6 +65,9 @@ efs_out_dir:     /path/to/shared/milk_bottle_data_gen_phase0    # optional share
 ik_root_out_dir: /path/to/shared/milk_bottle_data_gen_phase0
 
 # ---- IK: unified variant ----
+# Must point to THIS file: the unified IK subprocess re-reads it as its own --config.
+# (Set it explicitly — the auto-default is unreliable.)
+ik_unified_config: /path/to/generation_config_milk_phase0.yaml
 render_robot:    true
 ik_variant:      unified      # in-process OmniGibson (no RPC server)
 ik_conda_env:    behavior

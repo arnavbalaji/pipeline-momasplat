@@ -4,6 +4,9 @@
 #  utility_scripts/generate_obj_configs.py — one config per viewpoint.)
 base: base_obj_config.yaml
 
+env:
+  conda_env: gsplat_wg     # override base's stale "gsplat3"; trainer/interp run here
+
 paths:
   root_dir: /path/to/milk_bottle_processed
   metadata_json: metadata.json
@@ -14,7 +17,7 @@ paths:
 params:
   object_index: 0
   iou_threshold: 0.94
-  skip: ""                       # filter | crop | vggt | sim3 | gsplat
+  skip: ""                       # filter | vggt | sim3 | gsplat  (cropping is gated by center_crop, not skip)
   use_ba: true
   center_crop: true
   nav_demo: ["demo_4","demo_5","demo_6","demo_7"]   # nav demos excluded from object frames

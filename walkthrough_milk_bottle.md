@@ -43,8 +43,9 @@ expected HDF5 schema see [data_format.md](data_format.md).
 bash data/generate_initial_video_parallel.sh "$RAW" "$OUT"
 ```
 Out: `videos/`, `merged.mp4`, `il_frames_padded/`, `start_end_frames.json`,
-`global_start_end_frames.json`, `original_il_data/`, `processed_il_data/`. Record the split
-in `metadata.json`: `{"man":[demo_0..3], "nav":[demo_4..7]}`.
+`global_start_end_frames.json`, `original_il_data/`, `processed_il_data/`. You also supply a
+`metadata.json` marking the nav/man split — `{"man":[demo_0..3], "nav":[demo_4..7]}` — next to
+the data (the Drive trial set includes one); it is an input, not produced by this step.
 
 ## Step 1 — Segmentation
 GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
@@ -62,26 +63,30 @@ the wide baseline COLMAP needs; scene masks keep the robot/bottle out of the sta
 # config: input_dir, nav_demo, method: wild-gaussians
 python run_scene_gsplat_with_gsam.py --config example_configs/milk_bottle/scene_milk.yaml
 ```
-Out: `scene_colmap/colmap/`, scene `checkpoint-*`, `scene_poses_interpolated*.npz`.
-Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --orbit_frames 30 --skip_train`.
+Out: `scene_colmap/colmap/`, `scene_colmap/scene_poses_interpolated.npz`, and the training dir
+`gsplat_scene/` (nerfbaselines writes `checkpoint-*` inside it).
+Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --out_dir … --orbit_frames 30 --skip_train`.
 
 ## Step 3 — Object reconstruction
 Reconstruct the bottle as its own splat, Sim3-aligned into the scene frame, with a per-frame
 object pose track. Manipulation frames see the bottle from many angles. Sub-stages via
-`skip`: `filter | crop | vggt | sim3 | gsplat | interpolation`.
+`skip`: `filter | vggt | sim3 | gsplat` (cropping is gated by `center_crop`, not `skip`;
+interpolation always runs after gsplat).
 ```bash
 # config: object_index, iou_threshold, nav_demo (excluded), skip
 python run_object_gsplat.py --config example_configs/milk_bottle/object_milk_idx0.yaml
 ```
 Out: `object_gsplat_results_*/ckpts/ckpt_*.pt`, `filtered_obj_0_*/obj_poses_interpolated_smooth.npz`.
-Check: `render_object_train_set.py --turntable --orbit_360 --white_bg` (add `--orbit_axis
-camera_up` if it spins in place).
+Check: `render_object_train_set.py --ckpt … --data_dir … --out_dir … --turntable --orbit_360 --white_bg`
+(the orbit axis is auto-computed from the training cameras — there's no CLI override).
 
 ## Step 4 — Verify composite (optional)
 Render scene + object along the original path to confirm the bottle's scale/placement before
 the expensive generation step.
 ```bash
-python test_composed_novel_view_synthesis.py --config example_configs/milk_bottle/composed_nvs_milk.yaml --demo_names demo_0 demo_1
+CUDA_HOME=/usr/local/cuda-12.4 PATH=/usr/local/cuda-12.4/bin:$PATH \
+  conda run --no-capture-output -n gsplat_wg python test_composed_novel_view_synthesis.py \
+    --config example_configs/milk_bottle/composed_nvs_milk.yaml --demo_names demo_0 demo_1
 ```
 
 ---
@@ -91,10 +96,10 @@ python test_composed_novel_view_synthesis.py --config example_configs/milk_bottl
 `render_cam_delta_nvs.py` with the unified IK variant runs the whole loop per manipulation
 demo:
 
-1. **Sample** `num_samples` new robot base + camera deltas around the original pose (object
-   fixed, robot views it from new spots).
+1. **Sample** new robot base + camera deltas around the original pose (object fixed, robot
+   views it from new spots), drawing until `num_samples` valid ones are accepted.
 2. **IK-validate** each candidate in OmniGibson — is the same grasp reachable from that base,
-   and is the object still in frame? Unreachable / out-of-frame samples are dropped.
+   and is the object still in frame? Unreachable / out-of-frame samples are dropped (and redrawn).
 3. **Render** scene + object + robot at each accepted pose.
 4. **Rebase** the recorded EE poses and actions into the new base frame and **write an HDF5
    rollout** per accepted sample.
@@ -109,6 +114,7 @@ excluded from `demo_names`.
 scene_checkpoint / scene_colmap_dir / scene_poses
 object_sources: [{object_ckpt, object_data_dir, object_poses}, ...]   # one entry per object model
 start_stop_json: $OUT/global_start_end_frames.json
+sim3_json:       $OUT/sim3.json      # REQUIRED (run aborts if missing)
 
 # what to generate:
 demo_names:  ["demo_0","demo_1","demo_2","demo_3"]   # manipulation demos only
@@ -126,10 +132,12 @@ min_cam_centroid_xy:  0.2
 proj_reject_u_range / proj_reject_v_range   # keep object inside frame
 
 # robot / IK:
-render_robot:    true
-ik_variant:      unified     # in-process OmniGibson (no RPC server)
-ik_conda_env:    behavior
-ik_overwrite:    false
+render_robot:      true
+ik_variant:        unified     # in-process OmniGibson (no RPC server)
+ik_unified_config: <this file>  # set to the config's own path (unified IK re-reads it)
+ik_conda_env:      behavior     # the IK subprocess env (separate from the render env)
+cam_offset_json:   $OUT/cam_offsets/cam_offset.json
+ik_overwrite:      false
 
 # output:
 save_h5:     true
@@ -146,12 +154,16 @@ CUDA_HOME=/usr/local/cuda-12.4 PATH=/usr/local/cuda-12.4/bin:$PATH \
     --save_h5 --source_h5_dir $OUT/original_il_data
 ```
 
-### Output (`out_dir`, mirrored to `efs_out_dir`)
+### Output
 
-- `h5_saved/demo_*_pose_*.h5` — the augmented rollouts: rebased `obs/{left,right,tiago_head_image,…}`,
-  `actions`, `actions_original`. **This is the training data.**
-- `videos/demo_*/…delta_I.mp4` — re-rendered scene+object+robot clips
-- `cam_deltas/…` + robot renderings from the IK step
+Written to `out_dir`; on completion the whole run is copied to `efs_out_dir` and the local
+`out_dir` is removed (so `efs_out_dir` is the final home, not just a mirror).
+
+- `h5_saved/demo_<demo>_pose_<dx_dy_dz_yaw>.h5` — the augmented rollouts: rebased
+  `obs/{left,right,tiago_head_image,…}`, `actions`, and `actions_original` (the latter only
+  when the base yaw changed). **This is the training data.**
+- `videos/<demo>/<demo>_<dx_dy_dz_yaw>*.mp4` — re-rendered scene+object+robot clips
+- `cam_deltas/<demo>/cam_deltas.npy` + robot renderings (`rendered_robot/<demo>/…`) from the IK step
 
 ### Scaling up
 
