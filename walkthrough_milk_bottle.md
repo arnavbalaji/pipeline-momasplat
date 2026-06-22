@@ -22,13 +22,13 @@ Example configs for every step below: [example_configs/milk_bottle/](example_con
 Render + IK env: [installation_instructions/conda_env.md](installation_instructions/conda_env.md)
 (merged `gsplat_wg_og` = gsplat + OmniGibson). COLMAP env:
 [installation_instructions/conda_env_colmap.md](installation_instructions/conda_env_colmap.md).
-Segmentation (`gsam2`/`sam2`) and VGGT (`fastvggt`) are set up separately.
+Segmentation (`gsam2`/`sam2`) and VGGT (`fastvggt`) have their own docs too.
 
 | Stage | Env | Install |
 |---|---|---|
 | COLMAP (Step 2) | `colmap-env` | [conda_env_colmap.md](installation_instructions/conda_env_colmap.md) |
-| Segmentation (Step 1) | `gsam2`, `sam2` | separately |
-| VGGT (Step 3) | `fastvggt` | separately |
+| Segmentation (Step 1) | `gsam2`, `sam2` | [conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md) |
+| VGGT (Step 3) | `fastvggt` | [conda_env_vggt.md](installation_instructions/conda_env_vggt.md) |
 | Splat render (Steps 2–5) | `gsplat_wg` / `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
 | OmniGibson IK (Step 5) | `behavior` / `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
 
