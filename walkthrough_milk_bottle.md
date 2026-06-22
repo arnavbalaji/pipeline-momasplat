@@ -15,7 +15,7 @@ Paths are placeholders — point them wherever your data lives:
 `RAW=/path/to/milk_bottle_raw` (raw demos), `OUT=/path/to/milk_bottle_processed` (outputs).
 
 Sample raw demos (4 man + 4 nav, codebase-ready): [Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
-Example configs for every step below: [configs/milk_bottle_example/](configs/milk_bottle_example/) (edit the `/path/to/...` placeholders).
+Example configs for every step below: [example_configs/milk_bottle/](example_configs/milk_bottle/) (edit the `/path/to/...` placeholders).
 
 ## Environments
 
@@ -50,7 +50,7 @@ in `metadata.json`: `{"man":[demo_0..3], "nav":[demo_4..7]}`.
 GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
 masks (robot/bottle/hands) so the scene splat ignores moving pixels.
 ```bash
-python run_segmentation_parallel.py --config configs/milk_bottle_example/segmentation_milk.yaml
+python run_segmentation_parallel.py --config example_configs/milk_bottle/segmentation_milk.yaml
 ```
 Out: `il_frames_padded/demo_*/masks_0/`, `{scene_colmap}/scene_masks/`. Has a manual
 click-verify gate before SAM2 propagates the mask through the clip.
@@ -60,7 +60,7 @@ COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses.
 the wide baseline COLMAP needs; scene masks keep the robot/bottle out of the static model.
 ```bash
 # config: input_dir, nav_demo, method: wild-gaussians
-python run_scene_gsplat_with_gsam.py --config configs/milk_bottle_example/scene_milk.yaml
+python run_scene_gsplat_with_gsam.py --config example_configs/milk_bottle/scene_milk.yaml
 ```
 Out: `scene_colmap/colmap/`, scene `checkpoint-*`, `scene_poses_interpolated*.npz`.
 Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --orbit_frames 30 --skip_train`.
@@ -71,7 +71,7 @@ object pose track. Manipulation frames see the bottle from many angles. Sub-stag
 `skip`: `filter | crop | vggt | sim3 | gsplat | interpolation`.
 ```bash
 # config: object_index, iou_threshold, nav_demo (excluded), skip
-python run_object_gsplat.py --config configs/milk_bottle_example/object_milk_idx0.yaml
+python run_object_gsplat.py --config example_configs/milk_bottle/object_milk_idx0.yaml
 ```
 Out: `object_gsplat_results_*/ckpts/ckpt_*.pt`, `filtered_obj_0_*/obj_poses_interpolated_smooth.npz`.
 Check: `render_object_train_set.py --turntable --orbit_360 --white_bg` (add `--orbit_axis
@@ -81,7 +81,7 @@ camera_up` if it spins in place).
 Render scene + object along the original path to confirm the bottle's scale/placement before
 the expensive generation step.
 ```bash
-python test_composed_novel_view_synthesis.py --config configs/milk_bottle_example/composed_nvs_milk.yaml --demo_names demo_0 demo_1
+python test_composed_novel_view_synthesis.py --config example_configs/milk_bottle/composed_nvs_milk.yaml --demo_names demo_0 demo_1
 ```
 
 ---
@@ -142,7 +142,7 @@ efs_out_dir: /path/to/shared/milk_bottle_data_gen_phase0   # optional shared/NFS
 ```bash
 CUDA_HOME=/usr/local/cuda-12.4 PATH=/usr/local/cuda-12.4/bin:$PATH \
   conda run --no-capture-output -n gsplat_wg python render_cam_delta_nvs.py \
-    --config configs/milk_bottle_example/generation_config_milk_phase0.yaml \
+    --config example_configs/milk_bottle/generation_config_milk_phase0.yaml \
     --save_h5 --source_h5_dir $OUT/original_il_data
 ```
 
