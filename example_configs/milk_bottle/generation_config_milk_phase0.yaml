@@ -1,0 +1,80 @@
+# Step 5 — Data generation (milk-bottle example). Single config for render_cam_delta_nvs.py
+# with the unified IK variant (it doubles as the unified sampler's --config).
+# Replace /path/to/... with your own locations.
+
+# ----------------------------- scene / objects -----------------------------
+scene_checkpoint: /path/to/milk_bottle_processed/gsplat_scene/checkpoint-70000
+scene_colmap_dir: /path/to/milk_bottle_processed/scene_colmap/colmap
+scene_images_dir: /path/to/milk_bottle_processed/scene_colmap/frames
+scene_poses:      /path/to/milk_bottle_processed/scene_colmap/scene_poses_interpolated.npz
+
+object_sources:        # one entry per object model (a single object → one entry)
+  - object_ckpt:     /path/to/milk_bottle_processed/object_gsplat_results_iou_0.94_obj_0/ckpts/ckpt_59999_rank0.pt
+    object_data_dir: /path/to/milk_bottle_processed/filtered_obj_0_all_0.94/
+    object_poses:    /path/to/milk_bottle_processed/filtered_obj_0_all_0.94/obj_poses_interpolated_smooth.npz
+
+# ---------------------------- demo / data paths ----------------------------
+h5_demo_dir:       /path/to/milk_bottle_raw
+source_h5_dir:     /path/to/milk_bottle_raw
+start_stop_json:   /path/to/milk_bottle_processed/global_start_end_frames.json
+ik_start_end_json: /path/to/milk_bottle_processed/start_end_frames.json
+intrinsics_json:   /path/to/milk_bottle_processed/intrinsics.json
+il_frames_dir:     /path/to/milk_bottle_processed/il_frames_padded
+sim3_json:         /path/to/milk_bottle_processed/sim3.json
+delta_scale:       6.934      # scene-specific; see sim3.json
+depth_scale:       6.934
+
+# ------------------------------ renderer knobs -----------------------------
+obj_alpha:   1.0
+robot_alpha: 1.0
+fps:         5
+save_videos: true
+save_frames: false
+save_h5:     true
+overwrite_h5: true
+calib_cx:    960
+calib_cy:    540
+
+# what to generate
+demo_names:  ["demo_0","demo_1","demo_2","demo_3"]   # manipulation demos only
+num_samples: 4                                        # augmented rollouts per demo
+seed:        0
+
+# ------------------------------- sampler knobs -----------------------------
+distribution:         uniform
+uniform_range:        0.6
+yaw_clip_deg:         30.0
+use_centroids:        true
+image_w:              1920
+image_h:              1080
+base_yaw_perturb_deg: 10.0
+centroid_perturb_m:   0.1
+min_cam_centroid_xy:  0.2
+head_retarget_mode:   "off"
+proj_reject_u_range: [700, 1400]    # keep object inside frame; tune per scene
+proj_reject_v_range: [200, 700]
+
+# anchor plumbing
+disable_anchor_placement: false
+cam_extrinsics_json:      null
+cam_offset_json:          /path/to/milk_bottle_processed/cam_offsets/cam_offset.json
+
+# ---------------------------- output directories ---------------------------
+out_dir:         /path/to/local/milk_bottle_data_gen_phase0     # local scratch
+efs_out_dir:     /path/to/shared/milk_bottle_data_gen_phase0    # optional shared/NFS mirror; resume reads from here
+ik_root_out_dir: /path/to/shared/milk_bottle_data_gen_phase0
+
+# ---- IK: unified variant ----
+render_robot:    true
+ik_variant:      unified      # in-process OmniGibson (no RPC server)
+ik_conda_env:    behavior
+ik_overwrite:    false
+ik_single_frame: false
+
+# -------------------------- centroid compute helpers -----------------------
+conda_bin:          /home/ec2-user/miniconda3/bin/conda
+gsplat_env:         gsplat_wg
+gsplat_cuda_device: "0"
+cuda_home:          /usr/local/cuda-12.4
+recompute_centroids: true
+real_scene:         true

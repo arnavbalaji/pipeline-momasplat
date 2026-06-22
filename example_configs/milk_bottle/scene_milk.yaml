@@ -1,0 +1,23 @@
+# Step 2 — Scene reconstruction (milk-bottle example). Schema mirrors configs/scene_pipeline_conf.yaml.
+# Replace /path/to/... with your own locations.
+paths:
+  epic_fields_code_dir: /path/to/epic-fields-code
+
+env:
+  cuda_devices: "0"
+  colmap_env: "colmap-env"
+  nerf_env: "gsplat_wg"
+  interp_env: "gsplat_wg"
+
+params:
+  method: "wild-gaussians"
+  center_crop_colmap: false
+  parallel: true
+  skip: ""                  # "" = colmap + gsplat + interpolation
+  # homo_overlap: 0.95      # homography filter; adds _homo{val} suffix to the colmap dir
+
+data:
+  input_dir: /path/to/milk_bottle_processed
+  nav_demo: "demo_4"        # a navigation demo for the COLMAP epic-fields step
+  # colmap_dir_name: scene_colmap
+  # gsplat_output_dir: /path/to/milk_bottle_processed/gsplat_scene

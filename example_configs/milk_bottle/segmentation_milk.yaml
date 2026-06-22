@@ -1,0 +1,17 @@
+# Step 1 — Segmentation (milk-bottle example). Schema mirrors configs/segmentation_conf.yaml.
+# Replace /path/to/... with your own locations.
+env:
+  cuda_devices: "0"
+  gsam_env: "gsam2"
+  sam2_env: "sam2"
+
+params:
+  center_crop_colmap: false
+  skip: ""          # "" = gsam + sam2 + postprocessing; or skip "gsam" / "sam2"
+
+data:
+  input_dir: /path/to/milk_bottle_processed
+  class_name: "milk bottle"     # GSAM text prompt
+  num_objects: 1
+  # gsam_data_dir: /path/to/milk_bottle_processed/il_frames_padded   # defaults to {input_dir}/il_frames_padded
+  # colmap_dir_name: scene_colmap                                     # used to derive scene_masks output path

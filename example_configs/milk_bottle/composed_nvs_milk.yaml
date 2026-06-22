@@ -1,0 +1,20 @@
+# Step 4 — Composed scene+object NVS sanity check (milk-bottle example).
+# Used by test_composed_novel_view_synthesis.py. Replace /path/to/... with your own locations.
+scene_checkpoint: /path/to/milk_bottle_processed/gsplat_scene/checkpoint-70000
+scene_colmap_dir: /path/to/milk_bottle_processed/scene_colmap/colmap
+scene_images_dir: /path/to/milk_bottle_processed/scene_colmap/frames
+
+object_ckpt:      /path/to/milk_bottle_processed/object_gsplat_results_iou_0.94_obj_0/ckpts/ckpt_59999_rank0.pt
+object_data_dir:  /path/to/milk_bottle_processed/filtered_obj_0_all_0.94/
+object_poses:     /path/to/milk_bottle_processed/filtered_obj_0_all_0.94/obj_poses_interpolated_smooth.npz
+
+start_stop_json:  /path/to/milk_bottle_processed/global_start_end_frames.json
+out_dir:          /path/to/milk_bottle_processed/composed_nvs_check
+
+demo_names: ["demo_0","demo_1"]
+orbit_frames: 30
+orbit_angle:  15.0
+offset_frames: 30
+fps: 5
+# reconstruction: true        # also render along the original camera path
+# log_wandb: false
