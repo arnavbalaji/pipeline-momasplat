@@ -2,7 +2,7 @@
 
 Pipeline for reconstructing static scenes and dynamic objects using Gaussian Splatting, then compositing them for novel-view synthesis.
 
-> New here? Read [walkthrough_milk_bottle.md](walkthrough_milk_bottle.md) for a narrated end-to-end run (4 nav + 4 manipulation demos) that explains what each stage does and why.
+> New here? Read [walkthrough_milk_bottle.md](walkthrough_milk_bottle.md) for an end-to-end run (reconstruction + generation). Expected input data format: [data_format.md](data_format.md).
 
 ## Pipeline Overview
 
