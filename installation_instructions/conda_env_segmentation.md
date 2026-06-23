@@ -3,44 +3,61 @@
 The segmentation stage (**Step 1**, `run_segmentation_parallel.py`) uses **two** conda envs
 and **two** external repos:
 
-- **`gsam2`** — [Grounded-SAM-2](https://github.com/IDEA-Research/Grounded-SAM-2): turns the
-  `class_name` text prompt into an initial box/mask (GroundingDINO 1.5 + SAM2).
-- **`sam2`** — [SAM 2](https://github.com/facebookresearch/sam2): propagates the click/box
-  through each demo video and does mask post-processing.
+- **`gsam2`** — [Grounded-SAM-2](https://github.com/IDEA-Research/Grounded-SAM-2): runs the
+  `grounded_sam2_gd1.5_demo.py` driver to turn the `class_name` text prompt into initial
+  masks (GroundingDINO 1.5 + SAM2).
+- **`sam2`** — the [`sam2-momasplat`](https://github.com/SateeshKumar21/sam2-momasplat) fork
+  of [SAM 2](https://github.com/facebookresearch/sam2): propagates masks through each demo
+  video and does post-processing. The fork bundles the pipeline's parallel scripts.
 
-> **Note on grounding.** Unlike the other env docs, these two envs are **not installed on
-> this machine** — `run_segmentation_parallel.py` hardcodes their repo paths at the top of
-> the file (edit them for your setup):
-> ```python
-> GSAM_SCRIPT   = ".../Grounded-SAM-2/grounded_sam2_gd1.5_demo.py"
-> GSAM_WORK_DIR = ".../Grounded-SAM-2"
-> SAM2_WORK_DIR = ".../sam2"
-> ```
-> The env *names* come from the config (`env.gsam_env`, `env.sam2_env`). The steps below are
-> the upstream install recipes plus the project-specific scripts the pipeline calls; adjust
-> versions to your CUDA.
+## How the pipeline invokes them
+
+Repo, script, and env names are **config-driven** (defaults preserve prior behavior):
+
+```python
+# run_segmentation_parallel.py
+DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
+DEFAULT_GSAM_SCRIPT = "grounded_sam2_gd1.5_demo.py"
+DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
+GSAM_WORK_DIR = env_cfg.get('gsam_repo', DEFAULT_GSAM_REPO)
+GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
+SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
+```
+
+- **GSAM step** (cwd = `GSAM_WORK_DIR`, env = `gsam_env`):
+  `python3 <gsam_repo>/grounded_sam2_gd1.5_demo.py --data_dir <il_frames_padded> --class_name "<class>" --output_dir <out>`
+  (multi-object: `--class_names_json` + `--mapping_json` instead of `--class_name`).
+- **SAM2 step** (cwd = `SAM2_WORK_DIR`, env = `sam2_env`):
+  `python3 notebooks/run_sam_video_parallel.py …`, then `generate_masked_rgb_parallel.py`.
+
+Set these in the segmentation config:
+```yaml
+env:
+  gsam_env:  "gsam2"
+  sam2_env:  "sam2"
+  # optional repo overrides (else the DEFAULT_* paths above are used):
+  # gsam_repo:   /path/to/Grounded-SAM-2
+  # gsam_script: grounded_sam2_gd1.5_demo.py
+  # sam2_repo:   /home/ec2-user/sam2-momasplat
+```
 
 ---
 
-## `sam2` env (SAM 2)
+## `sam2` env (sam2-momasplat fork)
+
+Default location `sam2_repo = /home/ec2-user/sam2-momasplat`. The fork is private — clone
+over SSH. It already contains the pipeline's `notebooks/run_sam_video_parallel.py` and
+`generate_masked_rgb_parallel.py` (these are *not* in upstream SAM2).
 
 ```bash
-git clone https://github.com/facebookresearch/sam2.git   # -> SAM2_WORK_DIR
-cd sam2
+git clone git@github.com:SateeshKumar21/sam2-momasplat.git /home/ec2-user/sam2-momasplat
+cd /home/ec2-user/sam2-momasplat
 conda create -n sam2 python=3.10 -y
 conda run -n sam2 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 conda run -n sam2 pip install -e .
-# extra deps used by the pipeline's parallel scripts
 conda run -n sam2 pip install opencv-python pillow numpy tqdm natsort
-# checkpoints
-cd checkpoints && ./download_ckpts.sh && cd ..
+cd checkpoints && ./download_ckpts.sh && cd ..   # SAM2 weights
 ```
-
-**Project-specific scripts** the pipeline expects to live *inside* `SAM2_WORK_DIR` (they are
-not part of upstream SAM2 — copy them in from this project / the original machine):
-- `notebooks/run_sam_video_parallel.py` — SAM2 video propagation across demos
-- `generate_masked_rgb_parallel.py` — writes `masked_rgb_*` from masks
-- (the pipeline also calls `segmentation_utils/sam2_sanity_check.py` from *this* repo)
 
 Verify:
 ```bash
@@ -51,25 +68,30 @@ conda run -n sam2 python -c "import torch, sam2; print('sam2 OK', torch.cuda.is_
 
 ## `gsam2` env (Grounded-SAM-2)
 
+Default location `gsam_repo = /data/sateesh/gsam2/Grounded-SAM-2`. Clone upstream and add the
+driver the pipeline calls.
+
 ```bash
-git clone https://github.com/IDEA-Research/Grounded-SAM-2.git   # -> GSAM_WORK_DIR
+git clone https://github.com/IDEA-Research/Grounded-SAM-2.git   # -> gsam_repo
 cd Grounded-SAM-2
 conda create -n gsam2 python=3.10 -y
 conda run -n gsam2 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-# SAM2 (vendored) + Grounding DINO deps, per the repo README
 conda run -n gsam2 pip install -e .
 conda run -n gsam2 pip install --no-build-isolation -e grounding_dino
 conda run -n gsam2 pip install opencv-python supervision pycocotools transformers addict yapf timm dds-cloudapi-sdk
 # download SAM2 + GroundingDINO checkpoints per the repo's checkpoints/ + gdino_checkpoints/ scripts
 ```
 
-The pipeline calls `grounded_sam2_gd1.5_demo.py` (the **GroundingDINO 1.5** variant), which
-uses the DDS cloud API — set your token:
+The pipeline calls **`grounded_sam2_gd1.5_demo.py`** with `--data_dir / --class_name /
+--output_dir` (and `--class_names_json / --mapping_json` for multi-object). The stock
+upstream demo doesn't take those flags, so this is a project-customized driver — place it at
+`<gsam_repo>/grounded_sam2_gd1.5_demo.py` (or point `env.gsam_script` at your version). It
+uses **GroundingDINO 1.5** via the DDS cloud API:
+
 ```bash
 export DDS_API_TOKEN=<your_token>   # required by the gd1.5 demo
 ```
-(If you prefer a fully local model, switch `GSAM_SCRIPT` to the repo's local
-`grounded_sam2_local_demo.py` / HF variant and download those weights instead.)
+(For a fully local model, swap `gsam_script` for a local GroundingDINO variant + weights.)
 
 Verify:
 ```bash
@@ -78,25 +100,12 @@ conda run -n gsam2 python -c "import torch, sam2, groundingdino; print('gsam2 OK
 
 ---
 
-## Wiring it into the pipeline
-
-In your segmentation config (e.g. `example_configs/milk_bottle/segmentation_milk.yaml`):
-```yaml
-env:
-  gsam_env: "gsam2"
-  sam2_env: "sam2"
-```
-and set `GSAM_SCRIPT` / `GSAM_WORK_DIR` / `SAM2_WORK_DIR` at the top of
-`run_segmentation_parallel.py` to your clones. Then Step 1 runs GSAM (text prompt → initial
-masks), a manual click-verify gate, SAM2 propagation, and mask post-processing.
-
----
-
 ## Known pitfalls
 
 | Issue | Cause | Fix |
 |-------|-------|-----|
-| `FileNotFoundError` on `run_sam_video_parallel.py` / `generate_masked_rgb_parallel.py` | project scripts not present in `SAM2_WORK_DIR` | copy them into the sam2 clone (they're not upstream) |
+| `Permission denied (publickey)` cloning `sam2-momasplat` | private repo | use the SSH URL with a key on your GitHub account |
+| `grounded_sam2_gd1.5_demo.py: unrecognized arguments` | stock upstream demo, not the customized driver | install the project's `grounded_sam2_gd1.5_demo.py` into `gsam_repo` |
 | gd1.5 demo auth error | missing `DDS_API_TOKEN` | export the token, or switch to a local GroundingDINO variant |
 | GroundingDINO build fails | needs CUDA + `--no-build-isolation` | install torch first, then `pip install --no-build-isolation -e grounding_dino` |
-| wrong repo paths | `GSAM_*`/`SAM2_WORK_DIR` constants point at another machine | edit the constants at the top of `run_segmentation_parallel.py` |
+| wrong repo path | defaults point at another machine (`/data/sateesh/...`) | set `env.gsam_repo` / `env.sam2_repo` in the config |
