@@ -82,18 +82,35 @@ conda run -n gsam2 pip install opencv-python supervision pycocotools transformer
 # download SAM2 + GroundingDINO checkpoints per the repo's checkpoints/ + gdino_checkpoints/ scripts
 ```
 
-The pipeline calls **`grounded_sam2_gd1.5_demo.py`** with `--data_dir / --class_name /
---output_dir` (and `--class_names_json / --mapping_json` for multi-object). The stock
-upstream demo doesn't take those flags, so this is a project-customized driver — place it at
-`<gsam_repo>/grounded_sam2_gd1.5_demo.py` (or point `env.gsam_script` at your version). It
-uses **GroundingDINO 1.5** via the DDS cloud API:
+There are two GSAM drivers, selected via `env.gsam_script`:
 
-```bash
-export DDS_API_TOKEN=<your_token>   # required by the gd1.5 demo
+**A. Local driver (recommended) — `grounded_sam2_local_multiclass.py` (in this repo).**
+A fully-local Grounded-SAM-2 driver shipped in pipeline-momasplat, CLI-compatible with
+`run_segmentation_parallel.py` (`--data_dir`, `--class_name` *or* `--class_names_json`,
+`--mapping_json` (accepted, ignored), `--output_dir`, `--start_frame`). For each `demo_*/rgb/`
+it runs **local GroundingDINO (SwinT-OGC) + SAM2.1-hiera-large** on the first frame, picks the
+best box per class, and writes `<output_dir>/start_clicks.json` + per-demo annotated previews.
+**No DDS token / cloud API.** Point the config at it (an absolute `gsam_script` overrides the
+`gsam_repo` join):
+```yaml
+env:
+  gsam_script: /home/ec2-user/pipeline-momasplat/grounded_sam2_local_multiclass.py
 ```
-(For a fully local model, swap `gsam_script` for a local GroundingDINO variant + weights.)
+It still imports `sam2` + `grounding_dino` and loads checkpoints from the Grounded-SAM-2 repo
+— it hardcodes `GSAM_REPO = "/data/sateesh/gsam2/Grounded-SAM-2"` at the top (and the
+`sam2.1_hiera_large.pt` + `groundingdino_swint_ogc.pth` weights under it). **Edit that
+constant to your clone**, and run it in an env that has those packages (the `gsam2` env above).
 
-Verify:
+**B. Cloud driver — `grounded_sam2_gd1.5_demo.py` (default).**
+The default `gsam_script`. Uses **GroundingDINO 1.5** via the DDS cloud API; the
+project-customized version takes `--data_dir / --class_name / --output_dir`
+(`--class_names_json / --mapping_json` for multi-object). Stock upstream doesn't take those
+flags, so place the customized variant at `<gsam_repo>/grounded_sam2_gd1.5_demo.py`. Needs:
+```bash
+export DDS_API_TOKEN=<your_token>
+```
+
+Verify the env:
 ```bash
 conda run -n gsam2 python -c "import torch, sam2, groundingdino; print('gsam2 OK', torch.cuda.is_available())"
 ```
