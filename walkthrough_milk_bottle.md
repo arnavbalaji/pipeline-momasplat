@@ -107,10 +107,13 @@ Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --out_dir �
 
 > **wild-gaussians backend.** By default nerfbaselines builds its own conda env for
 > wild-gaussians on first train. If that build fails (e.g. the CUDA-11.8 `simple_knn` /
-> `diff_gaussian_rasterization` ext won't compile on your host), install wild-gaussians into
-> `nerf_env` (`pip install -e /path/to/wild-gaussians --no-deps --no-build-isolation` — the env
-> already has the CUDA exts) and set `params.nerfbaselines_backend: python`, which runs the
-> method in `nerf_env` (adds `--backend python`) instead of building a backend env.
+> `diff_gaussian_rasterization` ext won't compile on your host), run the method in `nerf_env`
+> instead: set `params.nerfbaselines_backend: python` (adds `--backend python`).
+> This requires `nerf_env` to have **wild-gaussians + the gaussian-splatting CUDA exts**
+> (`gsplat`, `diff_gaussian_rasterization`, `simple_knn`, `fused_ssim`). `gsplat_wg` /
+> `gsplat_wg_og` already have the exts, so just add the package:
+> `pip install -e /path/to/wild-gaussians --no-deps --no-build-isolation`. On an env that
+> *lacks* those exts, build them first — `--no-deps` deliberately skips them.
 
 ## Step 3 — Object reconstruction
 Reconstruct the bottle as its own splat, Sim3-aligned into the scene frame, with a per-frame
