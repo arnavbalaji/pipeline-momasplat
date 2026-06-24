@@ -56,6 +56,13 @@ python run_segmentation_parallel.py --config example_configs/milk_bottle/segment
 Out: `il_frames_padded/demo_*/masks_0/`, `{scene_colmap}/scene_masks/`. Has a manual
 click-verify gate before SAM2 propagates the mask through the clip.
 
+**GSAM driver** (set via `env.gsam_script`): the **local** driver
+`grounded_sam2_local_multiclass.py` (recommended — local GroundingDINO + SAM2, **no API
+token**; auto-locates the Grounded-SAM-2 repo) or the default **cloud** `gd1.5` driver
+(set `env.dds_api_token` / `dds_api_token_file` in the config — the token is exported as
+`$DDS_API_TOKEN`, not hand-edited into the script). Both need the Grounded-SAM-2 repo cloned —
+see [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
+
 ## Step 2 — Scene reconstruction
 COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses. Nav demos give
 the wide baseline COLMAP needs; scene masks keep the robot/bottle out of the static model.
