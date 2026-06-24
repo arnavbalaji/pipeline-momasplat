@@ -14,10 +14,10 @@ This environment merges the gsplat/WildGaussians rendering stack with OmniGibson
 
 - CUDA 12.4 available (`nvcc --version`)
 - Miniconda installed
-- Access to the following repos already cloned:
-  - `/home/ec2-user/object-gsplat` — https://github.com/SateeshKumar21/object-gsplat
-  - `/home/ec2-user/wild-gaussians` — https://github.com/SateeshKumar21/wild-gaussians
-  - `/home/ec2-user/BEHAVIOR-1K`
+- GitHub (SSH) access to the forks used below — they are cloned in the steps:
+  - `/home/ec2-user/object-gsplat` — https://github.com/SateeshKumar21/object-gsplat (cloned in Step 6)
+  - `/home/ec2-user/wild-gaussians` — https://github.com/SateeshKumar21/wild-gaussians (cloned in Step 6)
+  - `/home/ec2-user/BEHAVIOR-1K` — present (used by Step 4's `setup.sh`)
 
 ---
 
@@ -165,6 +165,12 @@ Set the shared build env vars once:
 ```bash
 export ENVROOT=/home/ec2-user/miniconda3/envs/gsplat_wg_og
 export CUSPARSELT_LIB=$ENVROOT/lib/python3.10/site-packages/nvidia/cusparselt/lib
+```
+
+### Clone the object-gsplat fork
+
+```bash
+git clone git@github.com:SateeshKumar21/object-gsplat.git /home/ec2-user/object-gsplat
 ```
 
 ### GLM path fix for gsplat
