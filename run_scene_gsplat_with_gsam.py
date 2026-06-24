@@ -465,12 +465,12 @@ def main():
             f"--logger wandb,tensorboard "
             f"--save-iters 5000::5000"
         )
-        # Optional backend override. With "python", nerfbaselines runs the method
-        # in the current (nerf_env) interpreter instead of building its own conda
-        # backend env — required on hosts where that build fails (e.g. the
-        # wild-gaussians CUDA-11.8 ext build). The nerf_env must have the method
-        # package + its CUDA extensions installed.
-        nb_backend = cfg['params'].get('nerfbaselines_backend')
+        # Backend selection. Defaults to "python": nerfbaselines runs the method in
+        # the current (nerf_env) interpreter instead of building its own conda backend
+        # env, which fails on hosts where the wild-gaussians CUDA-11.8 ext build won't
+        # compile. The nerf_env must have the method package + its CUDA extensions.
+        # Set params.nerfbaselines_backend to "conda"/"docker" (or null) to opt out.
+        nb_backend = cfg['params'].get('nerfbaselines_backend', 'python')
         if nb_backend:
             train_cmd += f" --backend {nb_backend}"
         if num_iterations is not None:

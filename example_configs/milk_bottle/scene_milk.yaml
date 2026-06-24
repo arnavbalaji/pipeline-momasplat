@@ -14,6 +14,7 @@ params:
   center_crop_colmap: false
   parallel: true
   skip: ""                  # "" = colmap + gsplat + interpolation
+  # nerfbaselines_backend: python   # default; runs wild-gaussians in nerf_env. Set "conda" to let nerfbaselines build its own env.
   # homo_overlap: 0.95      # homography filter; adds _homo{val} suffix to the colmap dir
 
 data:
