@@ -74,6 +74,13 @@ Out: `scene_colmap/colmap/`, `scene_colmap/scene_poses_interpolated.npz`, and th
 `gsplat_scene/` (nerfbaselines writes `checkpoint-*` inside it).
 Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --out_dir … --orbit_frames 30 --skip_train`.
 
+> **wild-gaussians backend.** By default nerfbaselines builds its own conda env for
+> wild-gaussians on first train. If that build fails (e.g. the CUDA-11.8 `simple_knn` /
+> `diff_gaussian_rasterization` ext won't compile on your host), install wild-gaussians into
+> `nerf_env` (`pip install -e /path/to/wild-gaussians --no-deps --no-build-isolation` — the env
+> already has the CUDA exts) and set `params.nerfbaselines_backend: python`, which runs the
+> method in `nerf_env` (adds `--backend python`) instead of building a backend env.
+
 ## Step 3 — Object reconstruction
 Reconstruct the bottle as its own splat, Sim3-aligned into the scene frame, with a per-frame
 object pose track. Manipulation frames see the bottle from many angles. Sub-stages via
