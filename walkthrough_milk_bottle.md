@@ -4,18 +4,26 @@ End-to-end run of the pipeline on one task, covering both halves: **reconstructi
 the scene and object in 3D) and **generation** (re-render the robot from new IK-valid
 poses to produce augmented training rollouts). Per-script reference: [documentation.md](documentation.md).
 
-We don't train on the 8 raw demos directly. We reconstruct the scene and object once, then
+We don't train on the raw demos directly. We reconstruct the scene and object once, then
 re-render the task from new robot/camera poses — each re-render is a fresh rollout. Here we
 make 4 augmented rollouts per manipulation demo.
 
-- **nav demos** (`demo_4–7`) → wide camera coverage → static **scene** splat
-- **man demos** (`demo_0–3`, view 1) → object views + EE/base trajectory → **object** splat + the rollouts we augment
+This example uses a **12-demo** set (numbered sequentially, manipulation first):
+
+- **man demos** (`demo_0–7`) → object views + EE/base trajectory → **object** splat + the rollouts we augment
+- **nav demos** (`demo_8–11`) → wide camera coverage → static **scene** splat (`demo_11` is the primary `nav_demo` used by the scene/object configs)
 
 Paths are placeholders — point them wherever your data lives:
 `RAW=/path/to/milk_bottle_raw` (raw demos), `OUT=/path/to/milk_bottle_processed` (outputs).
 
-Sample raw demos (4 man + 4 nav, codebase-ready): [Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
+Sample dataset (codebase-ready, 8 man + 4 nav + `metadata.json`/`meta.json`/`skip_demos.json`):
+[Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
 Example configs for every step below: [example_configs/milk_bottle/](example_configs/milk_bottle/) (edit the `/path/to/...` placeholders).
+
+> **Dropping bad demos.** Put a `skip_demos.json` next to the data —
+> `{"skip": ["demo_0", "demo_7"], "reason": "..."}` — and the pipeline excludes those demos
+> from scene train/test, object reconstruction, and generation (`reason` is free-text, ignored
+> by the code). Used here to drop demos with known segmentation inconsistencies.
 
 ## Environments
 
@@ -44,8 +52,9 @@ bash data/generate_initial_video_parallel.sh "$RAW" "$OUT"
 ```
 Out: `videos/`, `merged.mp4`, `il_frames_padded/`, `start_end_frames.json`,
 `global_start_end_frames.json`, `original_il_data/`, `processed_il_data/`. You also supply a
-`metadata.json` marking the nav/man split — `{"man":[demo_0..3], "nav":[demo_4..7]}` — next to
+`metadata.json` marking the nav/man split — `{"man":[demo_0..7], "nav":[demo_8..11]}` — next to
 the data (the Drive trial set includes one); it is an input, not produced by this step.
+Optionally add `skip_demos.json` here too (see the note above) to drop bad demos.
 
 ## Step 1 — Segmentation
 GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
@@ -131,7 +140,7 @@ start_stop_json: $OUT/global_start_end_frames.json
 sim3_json:       $OUT/sim3.json      # REQUIRED (run aborts if missing)
 
 # what to generate:
-demo_names:  ["demo_0","demo_1","demo_2","demo_3"]   # manipulation demos only
+demo_names:  ["demo_1","demo_2","demo_3","demo_4","demo_5","demo_6"]   # manipulation demos (demo_0/7 dropped via skip_demos)
 num_samples: 4                                        # augmented rollouts per demo
 seed:        0
 delta_scale: 6.934                                    # scene-specific; from sim3.json
