@@ -65,12 +65,34 @@ python run_segmentation_parallel.py --config example_configs/milk_bottle/segment
 Out: `il_frames_padded/demo_*/masks_0/`, `{scene_colmap}/scene_masks/`. Has a manual
 click-verify gate before SAM2 propagates the mask through the clip.
 
-**GSAM driver** (set via `env.gsam_script`): the **local** driver
-`grounded_sam2_local_multiclass.py` (recommended — local GroundingDINO + SAM2, **no API
-token**; auto-locates the Grounded-SAM-2 repo) or the default **cloud** `gd1.5` driver
-(set `env.dds_api_token` / `dds_api_token_file` in the config — the token is exported as
-`$DDS_API_TOKEN`, not hand-edited into the script). Both need the Grounded-SAM-2 repo cloned —
-see [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
+### GSAM driver — two options (set via `env.gsam_script`)
+
+GSAM produces the initial detection (`start_clicks.json`); SAM2 then propagates it. You pick
+one of two detectors:
+
+**Option A — local (recommended, no API).** `grounded_sam2_local_multiclass.py` (in this repo).
+Runs **local GroundingDINO (SwinT-OGC) + SAM2** on the first frame; no cloud, no token;
+auto-locates the Grounded-SAM-2 repo. Point the config at it:
+```yaml
+env:
+  gsam_script: /home/ec2-user/pipeline-momasplat/grounded_sam2_local_multiclass.py
+```
+
+**Option B — cloud (DINO-X / GroundingDINO-1.5).** The default `grounded_sam2_gd1.5_demo.py`
+driver calls the **DDS cloud API**, so you must **set up DINO-X first**: create an account and
+get an API token from the DeepDataSpace / DINO-X platform (`dds-cloudapi-sdk` is installed in
+the `gsam2` env). **Add the token in the segmentation config** (not hand-edited into the
+script) — the pipeline exports it to the GSAM subprocess as `$DDS_API_TOKEN`:
+```yaml
+env:
+  # inline:
+  dds_api_token: "<your DINO-X / DDS token>"
+  # or from a file:
+  # dds_api_token_file: ~/.dds_api_token
+```
+
+Both options need the Grounded-SAM-2 repo cloned (packages + checkpoints) — see
+[installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
 ## Step 2 — Scene reconstruction
 COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses. Nav demos give
