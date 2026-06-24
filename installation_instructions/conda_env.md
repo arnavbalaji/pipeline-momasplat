@@ -198,6 +198,18 @@ conda run -n gsplat_wg_og \
 
 ### Install WildGaussians (editable)
 
+Clone the fork first (with `--recurse-submodules` — the `diff-gaussian-rasterization` and
+`simple-knn` CUDA exts below live in its submodules):
+
+```bash
+git clone --recurse-submodules git@github.com:SateeshKumar21/wild-gaussians.git \
+    /home/ec2-user/wild-gaussians
+# (already cloned? make sure submodules are present:)
+# git -C /home/ec2-user/wild-gaussians submodule update --init --recursive
+```
+
+Then install it editable:
+
 ```bash
 conda run -n gsplat_wg_og \
     env PATH="$ENVROOT/bin:$PATH" \
