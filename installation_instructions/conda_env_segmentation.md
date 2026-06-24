@@ -107,10 +107,17 @@ cwd = the gsam repo, the pipeline case needs no config. It still needs that repo
 The default `gsam_script`. Uses **GroundingDINO 1.5** via the DDS cloud API; the
 project-customized version takes `--data_dir / --class_name / --output_dir`
 (`--class_names_json / --mapping_json` for multi-object). Stock upstream doesn't take those
-flags, so place the customized variant at `<gsam_repo>/grounded_sam2_gd1.5_demo.py`. Needs:
-```bash
-export DDS_API_TOKEN=<your_token>
+flags, so place the customized variant at `<gsam_repo>/grounded_sam2_gd1.5_demo.py`.
+
+It needs a DDS API token. **Set it in the segmentation config** (not hand-edited into the
+script) — `run_segmentation_parallel.py` reads it and exports `DDS_API_TOKEN` to the GSAM
+subprocess:
+```yaml
+env:
+  dds_api_token: "<your_token>"            # inline, or:
+  # dds_api_token_file: ~/.dds_api_token   # read the token from a file instead
 ```
+(The driver then reads `os.environ["DDS_API_TOKEN"]`. The local driver in A ignores this.)
 
 Verify the env:
 ```bash
@@ -125,6 +132,6 @@ conda run -n gsam2 python -c "import torch, sam2, groundingdino; print('gsam2 OK
 |-------|-------|-----|
 | `Permission denied (publickey)` cloning `sam2-momasplat` | private repo | use the SSH URL with a key on your GitHub account |
 | `grounded_sam2_gd1.5_demo.py: unrecognized arguments` | stock upstream demo, not the customized driver | install the project's `grounded_sam2_gd1.5_demo.py` into `gsam_repo` |
-| gd1.5 demo auth error | missing `DDS_API_TOKEN` | export the token, or switch to a local GroundingDINO variant |
+| gd1.5 demo auth error | DDS token not set | set `env.dds_api_token` (or `env.dds_api_token_file`) in the config, or use the local driver (A) |
 | GroundingDINO build fails | needs CUDA + `--no-build-isolation` | install torch first, then `pip install --no-build-isolation -e grounding_dino` |
 | wrong repo path | defaults point at another machine (`/data/sateesh/...`) | set `env.gsam_repo` / `env.sam2_repo` in the config |

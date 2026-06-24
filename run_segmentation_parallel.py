@@ -256,6 +256,17 @@ def main():
     GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
     SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
 
+    # DDS API token for the cloud gd1.5 GSAM driver: read from the config (inline
+    # value or a token file) and pass to the GSAM subprocess as $DDS_API_TOKEN,
+    # so it never has to be hand-edited into the gsam script. No-op (None) for the
+    # local driver, which uses no API.
+    dds_api_token = env_cfg.get('dds_api_token')
+    if not dds_api_token and env_cfg.get('dds_api_token_file'):
+        _tok_path = os.path.expanduser(env_cfg['dds_api_token_file'])
+        if os.path.isfile(_tok_path):
+            dds_api_token = open(_tok_path).read().strip()
+    gsam_extra_env = {"DDS_API_TOKEN": dds_api_token} if dds_api_token else None
+
     input_dir          = os.path.abspath(data_cfg['input_dir'])
 
     # Pick up EFS staging info written by the preprocessing shell + register an
@@ -529,6 +540,7 @@ def main():
                 env_name=env_cfg['gsam_env'],
                 work_dir=GSAM_WORK_DIR,
                 cuda_visible=env_cfg['cuda_devices'],
+                extra_env_vars=gsam_extra_env,
             )
             _wandb_log_clicks_table(start_clicks_json)
         else:
@@ -546,6 +558,7 @@ def main():
                 env_name=env_cfg['gsam_env'],
                 work_dir=GSAM_WORK_DIR,
                 cuda_visible=env_cfg['cuda_devices'],
+                extra_env_vars=gsam_extra_env,
             )
             _wandb_log_clicks_table(start_clicks_json)
 
