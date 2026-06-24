@@ -17,8 +17,16 @@ env. Grounded in the env actually installed on this machine.
 
 - Miniconda installed
 - CUDA available for the torch 2.3.1 build (cu121)
-- The FastVGGT repo cloned (this is `vggt_script_dir` in `configs/base_obj_config.yaml`):
-  `/home/ec2-user/FastVGGT` — https://github.com/mystorm16/FastVGGT
+- The **pipeline FastVGGT fork** cloned (this is `vggt_script_dir` in your object config):
+  `/home/ec2-user/Fastvggt` — https://github.com/SateeshKumar21/Fastvggt
+  > **Use the fork, not upstream `mystorm16/FastVGGT`.** Only the fork's
+  > `eval/eval_custom_colmap.py` accepts the args `run_object_gsplat.py` passes
+  > (`--wandb_name`, `--demo_names_json`, `--use_center_crop`, `--start_end_frames`,
+  > `--intrinsics_json`, `--min_conf_thresh`, `--reference_frame_idx`) and ships
+  > `vggt/dependency/np_to_pycolmap.py`. Upstream lacks both and the VGGT stage fails.
+  > ```bash
+  > git clone git@github.com:SateeshKumar21/Fastvggt.git /home/ec2-user/Fastvggt
+  > ```
 
 ---
 
@@ -33,7 +41,7 @@ conda create -n fastvggt python=3.10 -y
 The FastVGGT repo ships a pinned `requirements.txt`:
 
 ```bash
-cd /home/ec2-user/FastVGGT
+cd /home/ec2-user/Fastvggt
 conda run -n fastvggt pip install -r requirements.txt
 ```
 
@@ -51,11 +59,11 @@ This installs (pinned): `torch==2.3.1`, `torchvision==0.18.1`, `numpy==1.26.1`,
 ## Step 3 — Download the VGGT checkpoint
 
 The structure step needs the VGGT weights (~5 GB). Place them where the FastVGGT runner
-expects (`FastVGGT/ckpt/`):
+expects (`Fastvggt/ckpt/`):
 
 ```bash
-mkdir -p /home/ec2-user/FastVGGT/ckpt
-cd /home/ec2-user/FastVGGT/ckpt
+mkdir -p /home/ec2-user/Fastvggt/ckpt
+cd /home/ec2-user/Fastvggt/ckpt
 wget https://huggingface.co/facebook/VGGT_tracker_fixed/resolve/main/model_tracker_fixed_e20.pt
 ```
 
@@ -94,5 +102,5 @@ at your FastVGGT checkout.
 |-------|-------|-----|
 | `numpy` 2.x pulled in | a dep upgraded numpy | `pip install "numpy<2"` (FastVGGT needs 1.26.x) |
 | torch is CPU-only | wheel resolved without CUDA | reinstall from the cu121 index (Step 2 note) |
-| VGGT ckpt not found | weights missing / wrong path | re-download into `FastVGGT/ckpt/` (Step 3) |
+| VGGT ckpt not found | weights missing / wrong path | re-download into `Fastvggt/ckpt/` (Step 3) |
 | `pycolmap` model read errors | version skew | keep `pycolmap==3.10.0` in this env (distinct from `colmap-env`'s 4.0.4) |
