@@ -96,10 +96,12 @@ best box per class, and writes `<output_dir>/start_clicks.json` + per-demo annot
 env:
   gsam_script: /home/ec2-user/pipeline-momasplat/grounded_sam2_local_multiclass.py
 ```
-It still imports `sam2` + `grounding_dino` and loads checkpoints from the Grounded-SAM-2 repo
-— it hardcodes `GSAM_REPO = "/data/sateesh/gsam2/Grounded-SAM-2"` at the top (and the
-`sam2.1_hiera_large.pt` + `groundingdino_swint_ogc.pth` weights under it). **Edit that
-constant to your clone**, and run it in an env that has those packages (the `gsam2` env above).
+It still imports `sam2` + `grounding_dino` and loads checkpoints from the Grounded-SAM-2 repo,
+but the repo location is **auto-resolved** (no path to hand-edit): `--gsam_repo` → `$GSAM_REPO`
+→ current dir → known locations (`~/Grounded-SAM-2`, `/home/ec2-user/Grounded-SAM-2`,
+`/data/sateesh/gsam2/Grounded-SAM-2`). Since `run_segmentation_parallel.py` runs it with
+cwd = the gsam repo, the pipeline case needs no config. It still needs that repo's
+`sam2.1_hiera_large.pt` + `groundingdino_swint_ogc.pth` weights and the `gsam2` env's packages.
 
 **B. Cloud driver — `grounded_sam2_gd1.5_demo.py` (default).**
 The default `gsam_script`. Uses **GroundingDINO 1.5** via the DDS cloud API; the

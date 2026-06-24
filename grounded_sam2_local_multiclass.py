@@ -27,19 +27,42 @@ import torch
 import supervision as sv
 from torchvision.ops import box_convert
 
-GSAM_REPO = "/data/sateesh/gsam2/Grounded-SAM-2"
-sys.path.insert(0, GSAM_REPO)
-os.chdir(GSAM_REPO)
-
-from sam2.build_sam import build_sam2
-from sam2.sam2_image_predictor import SAM2ImagePredictor
-from grounding_dino.groundingdino.util.inference import load_model, load_image, predict
+# ---------------------------------------------------------------------------
+# Grounded-SAM-2 repo location (for the sam2 + grounding_dino packages and the
+# model checkpoints). Resolved automatically — no need to hand-edit a path here.
+# Order: --gsam_repo > $GSAM_REPO > current dir > the known locations below.
+# (run_segmentation_parallel.py invokes this with cwd = the gsam repo, so the
+# cwd check covers the pipeline case with zero config.)
+# ---------------------------------------------------------------------------
+GSAM_REPO_CANDIDATES = [
+    os.environ.get("GSAM_REPO"),
+    os.path.expanduser("~/Grounded-SAM-2"),
+    "/home/ec2-user/Grounded-SAM-2",
+    "/data/sateesh/gsam2/Grounded-SAM-2",
+]
 
 SAM2_CFG  = "configs/sam2.1/sam2.1_hiera_l.yaml"
 SAM2_CKPT = "checkpoints/sam2.1_hiera_large.pt"
 GD_CFG    = "grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py"
 GD_CKPT   = "gdino_checkpoints/groundingdino_swint_ogc.pth"
 BOX_THR, TEXT_THR = 0.30, 0.25
+
+
+def _looks_like_gsam_repo(path):
+    return bool(path) and os.path.isdir(os.path.join(path, "grounding_dino", "groundingdino")) \
+        and os.path.isdir(os.path.join(path, "sam2"))
+
+
+def resolve_gsam_repo(cli_path=None):
+    """Locate the Grounded-SAM-2 checkout without hand-editing this file."""
+    for c in [cli_path, os.getcwd(), *GSAM_REPO_CANDIDATES]:
+        if _looks_like_gsam_repo(c):
+            return os.path.abspath(c)
+    checked = ", ".join(str(c) for c in [cli_path, os.getcwd(), *GSAM_REPO_CANDIDATES] if c)
+    raise SystemExit(
+        "Could not locate the Grounded-SAM-2 repo. Pass --gsam_repo, set $GSAM_REPO, "
+        f"or run from the repo dir. Checked: {checked}"
+    )
 
 
 def best_box_per_class(labels, confidences, boxes_xyxy, class_names):
@@ -64,6 +87,7 @@ def main():
     ap.add_argument("--mapping_json", help="ignored, accepted for compat")
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--start_frame", type=int, default=0)
+    ap.add_argument("--gsam_repo", help="Grounded-SAM-2 repo dir (else $GSAM_REPO / cwd / known paths)")
     args = ap.parse_args()
 
     if args.class_names_json:
@@ -76,12 +100,25 @@ def main():
 
     text_prompt = " ".join(c.strip().lower().rstrip(".") + "." for c in class_names)
     print(f"[gsam2-multi] classes={class_names!r} prompt={text_prompt!r}")
-    print(f"[gsam2-multi] data_dir={args.data_dir} output_dir={args.output_dir}")
 
-    out_dir = Path(args.output_dir)
+    # Resolve absolute IO paths BEFORE chdir-ing into the gsam repo.
+    data_dir = os.path.abspath(args.data_dir)
+    out_dir = Path(os.path.abspath(args.output_dir))
+    print(f"[gsam2-multi] data_dir={data_dir} output_dir={out_dir}")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     viz_dir = out_dir / "viz"
     viz_dir.mkdir(parents=True, exist_ok=True)
+
+    # Locate the gsam repo, then import its packages (relative cfg/ckpt paths
+    # below resolve against it once we chdir).
+    gsam_repo = resolve_gsam_repo(args.gsam_repo)
+    print(f"[gsam2-multi] gsam_repo={gsam_repo}")
+    sys.path.insert(0, gsam_repo)
+    os.chdir(gsam_repo)
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    from grounding_dino.groundingdino.util.inference import load_model, load_image, predict
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[gsam2-multi] loading SAM2 + GroundingDINO on {device}")
@@ -89,7 +126,7 @@ def main():
     sam2_pred = SAM2ImagePredictor(sam2_model)
     gd = load_model(model_config_path=GD_CFG, model_checkpoint_path=GD_CKPT, device=device)
 
-    demo_dirs = sorted(d for d in glob.glob(os.path.join(args.data_dir, "demo_*")) if os.path.isdir(d))
+    demo_dirs = sorted(d for d in glob.glob(os.path.join(data_dir, "demo_*")) if os.path.isdir(d))
     start_clicks = {}
     skipped = []
     for ddir in demo_dirs:
