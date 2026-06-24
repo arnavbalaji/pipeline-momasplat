@@ -20,11 +20,6 @@ Sample dataset (codebase-ready, 8 man + 4 nav + `metadata.json`/`meta.json`/`ski
 [Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
 Example configs for every step below: [example_configs/milk_bottle/](example_configs/milk_bottle/) (edit the `/path/to/...` placeholders).
 
-> **Dropping bad demos.** Put a `skip_demos.json` next to the data —
-> `{"skip": ["demo_0", "demo_7"], "reason": "..."}` — and the pipeline excludes those demos
-> from scene train/test, object reconstruction, and generation (`reason` is free-text, ignored
-> by the code). Used here to drop demos with known segmentation inconsistencies.
-
 ## Environments
 
 Render + IK env: [installation_instructions/conda_env.md](installation_instructions/conda_env.md)
@@ -54,7 +49,11 @@ Out: `videos/`, `merged.mp4`, `il_frames_padded/`, `start_end_frames.json`,
 `global_start_end_frames.json`, `original_il_data/`, `processed_il_data/`. You also supply a
 `metadata.json` marking the nav/man split — `{"man":[demo_0..7], "nav":[demo_8..11]}` — next to
 the data (the Drive trial set includes one); it is an input, not produced by this step.
-Optionally add `skip_demos.json` here too (see the note above) to drop bad demos.
+
+To drop bad demos, optionally add a `skip_demos.json` next to the data —
+`{"skip": ["demo_0", "demo_7"], "reason": "..."}` (`reason` is free-text, ignored by the code).
+Listed demos are excluded from scene train/test, object reconstruction, and generation. The
+trial set uses it to drop two demos with known segmentation inconsistencies.
 
 ## Step 1 — Segmentation
 GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
