@@ -37,8 +37,8 @@ Segmentation (`gsam2`/`sam2`) and VGGT (`fastvggt`) have their own docs too.
 | COLMAP (Step 2) | `colmap-env` | [conda_env_colmap.md](installation_instructions/conda_env_colmap.md) |
 | Segmentation (Step 1) | `gsam2`, `sam2` | [conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md) |
 | VGGT (Step 3) | `fastvggt` | [conda_env_vggt.md](installation_instructions/conda_env_vggt.md) |
-| Splat render (Steps 2–5) | `gsplat_wg` / `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
-| OmniGibson IK (Step 5) | `behavior` / `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
+| Splat render (Steps 2–5) | `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
+| OmniGibson IK (Step 5) | `gsplat_wg_og` | [conda_env.md](installation_instructions/conda_env.md) |
 
 ---
 
@@ -65,33 +65,18 @@ python run_segmentation_parallel.py --config example_configs/milk_bottle/segment
 Out: `il_frames_padded/demo_*/masks_0/`, `{scene_colmap}/scene_masks/`. Has a manual
 click-verify gate before SAM2 propagates the mask through the clip.
 
-### GSAM driver — two options (set via `env.gsam_script`)
+### GSAM driver (set via `env.gsam_script`)
 
-GSAM produces the initial detection (`start_clicks.json`); SAM2 then propagates it. You pick
-one of two detectors:
-
-**Option A — local (recommended, no API).** `grounded_sam2_local_multiclass.py` (in this repo).
-Runs **local GroundingDINO (SwinT-OGC) + SAM2** on the first frame; no cloud, no token;
-auto-locates the Grounded-SAM-2 repo. Point the config at it:
+GSAM produces the initial detection (`start_clicks.json`); SAM2 then propagates it. The driver
+is `grounded_sam2_local_multiclass.py` (in this repo): it runs **local GroundingDINO (SwinT-OGC)
++ SAM2** on the first frame — no cloud, no API token; it auto-locates the Grounded-SAM-2 repo.
+Point the config at it:
 ```yaml
 env:
-  gsam_script: /home/ec2-user/pipeline-momasplat/grounded_sam2_local_multiclass.py
+  gsam_script: /path/to/pipeline-momasplat/grounded_sam2_local_multiclass.py
 ```
 
-**Option B — cloud (DINO-X / GroundingDINO-1.5).** The default `grounded_sam2_gd1.5_demo.py`
-driver calls the **DDS cloud API**, so you must **set up DINO-X first**: create an account and
-get an API token from the DeepDataSpace / DINO-X platform (`dds-cloudapi-sdk` is installed in
-the `gsam2` env). **Add the token in the segmentation config** (not hand-edited into the
-script) — the pipeline exports it to the GSAM subprocess as `$DDS_API_TOKEN`:
-```yaml
-env:
-  # inline:
-  dds_api_token: "<your DINO-X / DDS token>"
-  # or from a file:
-  # dds_api_token_file: ~/.dds_api_token
-```
-
-Both options need the Grounded-SAM-2 repo cloned (packages + checkpoints) — see
+It needs the Grounded-SAM-2 repo cloned (packages + checkpoints) — see
 [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
 ## Step 2 — Scene reconstruction
@@ -106,14 +91,14 @@ Out: `scene_colmap/colmap/`, `scene_colmap/scene_poses_interpolated.npz`, and th
 Check: `render_scene_train_set.py --colmap_dir … --checkpoint … --out_dir … --orbit_frames 30 --skip_train`.
 
 > **wild-gaussians backend.** The training runs in the **scene-gsplat conda env** — the
-> config's `env.nerf_env`, which is `gsplat_wg` here (named "nerf" only because the trainer is
+> config's `env.nerf_env`, which is `gsplat_wg_og` here (named "nerf" only because the trainer is
 > *nerfbaselines*; the method is Gaussian splatting). By default nerfbaselines builds its *own*
 > separate conda env for wild-gaussians on first train. If that build fails (e.g. the CUDA-11.8
 > `simple_knn` / `diff_gaussian_rasterization` ext won't compile on your host), run the method
-> directly in `gsplat_wg` instead: set `params.nerfbaselines_backend: python` (adds
-> `--backend python`). That requires `gsplat_wg` to have **wild-gaussians + the
+> directly in `gsplat_wg_og` instead: set `params.nerfbaselines_backend: python` (adds
+> `--backend python`). That requires `gsplat_wg_og` to have **wild-gaussians + the
 > gaussian-splatting CUDA exts** (`gsplat`, `diff_gaussian_rasterization`, `simple_knn`,
-> `fused_ssim`). `gsplat_wg` / `gsplat_wg_og` already have the exts, so just add the package:
+> `fused_ssim`). `gsplat_wg_og` already has the exts (conda_env.md installs them), so just add the package:
 > `pip install -e /path/to/wild-gaussians --no-deps --no-build-isolation`. On an env that
 > *lacks* those exts, build them first — `--no-deps` deliberately skips them.
 
@@ -135,7 +120,7 @@ Render scene + object along the original path to confirm the bottle's scale/plac
 the expensive generation step.
 ```bash
 CUDA_HOME=/usr/local/cuda-12.4 PATH=/usr/local/cuda-12.4/bin:$PATH \
-  conda run --no-capture-output -n gsplat_wg python test_composed_novel_view_synthesis.py \
+  conda run --no-capture-output -n gsplat_wg_og python test_composed_novel_view_synthesis.py \
     --config example_configs/milk_bottle/composed_nvs_milk.yaml --demo_names demo_0 demo_1
 ```
 
@@ -185,7 +170,7 @@ proj_reject_u_range / proj_reject_v_range   # keep object inside frame
 render_robot:      true
 ik_variant:        unified     # in-process OmniGibson (no RPC server)
 ik_unified_config: <this file>  # set to the config's own path (unified IK re-reads it)
-ik_conda_env:      behavior     # the IK subprocess env (separate from the render env)
+ik_conda_env:      gsplat_wg_og  # merged env includes OmniGibson, so IK runs here too
 cam_offset_json:   $OUT/cam_offsets/cam_offset.json
 ik_overwrite:      false
 
@@ -199,7 +184,7 @@ efs_out_dir: /path/to/shared/milk_bottle_data_gen_phase0   # optional shared/NFS
 
 ```bash
 CUDA_HOME=/usr/local/cuda-12.4 PATH=/usr/local/cuda-12.4/bin:$PATH \
-  conda run --no-capture-output -n gsplat_wg python render_cam_delta_nvs.py \
+  conda run --no-capture-output -n gsplat_wg_og python render_cam_delta_nvs.py \
     --config example_configs/milk_bottle/generation_config_milk_phase0.yaml \
     --save_h5 --source_h5_dir $OUT/original_il_data
 ```

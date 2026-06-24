@@ -15,8 +15,8 @@ This environment merges the gsplat/WildGaussians rendering stack with OmniGibson
 - CUDA 12.4 available (`nvcc --version`)
 - Miniconda installed
 - GitHub (SSH) access to the forks used below — they are cloned in the steps:
-  - `/home/ec2-user/object-gsplat` — https://github.com/SateeshKumar21/object-gsplat (cloned in Step 6)
-  - `/home/ec2-user/wild-gaussians` — https://github.com/SateeshKumar21/wild-gaussians (cloned in Step 6)
+  - `$OBJ_GSPLAT_DIR` — https://github.com/SateeshKumar21/object-gsplat (cloned in Step 6)
+  - `$WG_DIR` — https://github.com/SateeshKumar21/wild-gaussians (cloned in Step 6)
   - `/home/ec2-user/BEHAVIOR-1K` — present (used by Step 4's `setup.sh`)
 
 ---
@@ -160,17 +160,21 @@ All CUDA extensions must be compiled against torch 2.6.0. Use `--no-build-isolat
 > ```
 > Then pass `CUDA_HOME` and prepend the env's `bin/` to PATH in every build command below (as shown).
 
-Set the shared build env vars once:
+Set the shared build env vars once. `ENVROOT` is your conda env's prefix and
+`OBJ_GSPLAT_DIR` / `WG_DIR` are wherever you want the forks cloned — adjust all three to your
+machine (the `/home/ec2-user/...` values are just examples):
 
 ```bash
-export ENVROOT=/home/ec2-user/miniconda3/envs/gsplat_wg_og
+export ENVROOT=/home/ec2-user/miniconda3/envs/gsplat_wg_og   # or: $(conda info --base)/envs/gsplat_wg_og
 export CUSPARSELT_LIB=$ENVROOT/lib/python3.10/site-packages/nvidia/cusparselt/lib
+export OBJ_GSPLAT_DIR=$HOME/object-gsplat     # clone target for the object-gsplat fork
+export WG_DIR=$HOME/wild-gaussians            # clone target for the wild-gaussians fork
 ```
 
 ### Clone the object-gsplat fork
 
 ```bash
-git clone git@github.com:SateeshKumar21/object-gsplat.git /home/ec2-user/object-gsplat
+git clone git@github.com:SateeshKumar21/object-gsplat.git $OBJ_GSPLAT_DIR
 ```
 
 ### GLM path fix for gsplat
@@ -178,9 +182,9 @@ git clone git@github.com:SateeshKumar21/object-gsplat.git /home/ec2-user/object-
 The gsplat build looks for GLM at `gsplat/cuda/csrc/third_party/glm/glm/`:
 
 ```bash
-mkdir -p /home/ec2-user/object-gsplat/gsplat/cuda/csrc/third_party/glm
-ln -sf /home/ec2-user/miniconda3/envs/gsplat_wg_og/include/glm \
-    /home/ec2-user/object-gsplat/gsplat/cuda/csrc/third_party/glm/glm
+mkdir -p $OBJ_GSPLAT_DIR/gsplat/cuda/csrc/third_party/glm
+ln -sf $ENVROOT/include/glm \
+    $OBJ_GSPLAT_DIR/gsplat/cuda/csrc/third_party/glm/glm
 ```
 
 ### Install gsplat (editable)
@@ -190,15 +194,14 @@ conda run -n gsplat_wg_og \
     env PATH="$ENVROOT/bin:$PATH" \
     CUDA_HOME="$ENVROOT" \
     LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
-    pip install -e /home/ec2-user/object-gsplat --no-build-isolation
+    pip install -e $OBJ_GSPLAT_DIR --no-build-isolation
 ```
 
 > **Tip:** If pip fails with `No such file or directory: .../bin/isympy`, the sympy entry-point is broken. Fix it:
 > ```bash
-> rm -f /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
-> printf '#!/home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/python\nimport sympy\n' \
->     > /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
-> chmod +x /home/ec2-user/miniconda3/envs/gsplat_wg_og/bin/isympy
+> rm -f $ENVROOT/bin/isympy
+> printf '#!'"$ENVROOT"'/bin/python\nimport sympy\n' > $ENVROOT/bin/isympy
+> chmod +x $ENVROOT/bin/isympy
 > ```
 > Then retry the gsplat install.
 
@@ -209,9 +212,9 @@ Clone the fork first (with `--recurse-submodules` — the `diff-gaussian-rasteri
 
 ```bash
 git clone --recurse-submodules git@github.com:SateeshKumar21/wild-gaussians.git \
-    /home/ec2-user/wild-gaussians
+    $WG_DIR
 # (already cloned? make sure submodules are present:)
-# git -C /home/ec2-user/wild-gaussians submodule update --init --recursive
+# git -C $WG_DIR submodule update --init --recursive
 ```
 
 Then install it editable:
@@ -221,7 +224,7 @@ conda run -n gsplat_wg_og \
     env PATH="$ENVROOT/bin:$PATH" \
     CUDA_HOME="$ENVROOT" \
     LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
-    pip install -e /home/ec2-user/wild-gaussians --no-build-isolation
+    pip install -e $WG_DIR --no-build-isolation
 ```
 
 ### Install diff-gaussian-rasterization and simple-knn
@@ -233,14 +236,14 @@ conda run -n gsplat_wg_og \
     env PATH="$ENVROOT/bin:$PATH" \
     CUDA_HOME="$ENVROOT" \
     LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
-    pip install /home/ec2-user/wild-gaussians/submodules/diff-gaussian-rasterization \
+    pip install $WG_DIR/submodules/diff-gaussian-rasterization \
     --no-build-isolation
 
 conda run -n gsplat_wg_og \
     env PATH="$ENVROOT/bin:$PATH" \
     CUDA_HOME="$ENVROOT" \
     LD_LIBRARY_PATH="$ENVROOT/lib:$CUSPARSELT_LIB:$LD_LIBRARY_PATH" \
-    pip install /home/ec2-user/wild-gaussians/submodules/simple-knn \
+    pip install $WG_DIR/submodules/simple-knn \
     --no-build-isolation
 ```
 

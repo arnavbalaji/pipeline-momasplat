@@ -5,7 +5,7 @@
 base: base_obj_config.yaml
 
 env:
-  conda_env: gsplat_wg     # override base's stale "gsplat3"; trainer/interp run here
+  conda_env: gsplat_wg_og  # merged render+OmniGibson env (conda_env.md); trainer/interp run here
 
 paths:
   root_dir: /path/to/milk_bottle_processed

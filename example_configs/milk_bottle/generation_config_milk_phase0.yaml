@@ -70,13 +70,13 @@ ik_root_out_dir: /path/to/shared/milk_bottle_data_gen_phase0
 ik_unified_config: /path/to/generation_config_milk_phase0.yaml
 render_robot:    true
 ik_variant:      unified      # in-process OmniGibson (no RPC server)
-ik_conda_env:    behavior
+ik_conda_env:    gsplat_wg_og  # merged env includes OmniGibson, so IK runs here too
 ik_overwrite:    false
 ik_single_frame: false
 
 # -------------------------- centroid compute helpers -----------------------
 conda_bin:          /home/ec2-user/miniconda3/bin/conda
-gsplat_env:         gsplat_wg
+gsplat_env:         gsplat_wg_og
 gsplat_cuda_device: "0"
 cuda_home:          /usr/local/cuda-12.4
 recompute_centroids: true

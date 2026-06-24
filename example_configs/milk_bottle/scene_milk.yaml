@@ -6,7 +6,7 @@ paths:
 env:
   cuda_devices: "0"
   colmap_env: "colmap-env"
-  nerf_env: "gsplat_wg"      # also runs the pose-interpolation step
+  nerf_env: "gsplat_wg_og"   # merged render+OmniGibson env (conda_env.md); also runs pose-interpolation
 
 params:
   method: "wild-gaussians"

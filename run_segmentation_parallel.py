@@ -16,7 +16,9 @@ PIPELINE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Defaults preserved for back-compat with configs that don't set these env keys.
 DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
-DEFAULT_GSAM_SCRIPT = "grounded_sam2_gd1.5_demo.py"
+# Local multiclass driver (local GroundingDINO, no cloud API). Absolute so it
+# resolves regardless of GSAM_WORK_DIR (os.path.join keeps the absolute path).
+DEFAULT_GSAM_SCRIPT = os.path.join(PIPELINE_DIR, "grounded_sam2_local_multiclass.py")
 DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
 
 def _skip_demos_path(input_dir):
@@ -256,16 +258,8 @@ def main():
     GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
     SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
 
-    # DDS API token for the cloud gd1.5 GSAM driver: read from the config (inline
-    # value or a token file) and pass to the GSAM subprocess as $DDS_API_TOKEN,
-    # so it never has to be hand-edited into the gsam script. No-op (None) for the
-    # local driver, which uses no API.
-    dds_api_token = env_cfg.get('dds_api_token')
-    if not dds_api_token and env_cfg.get('dds_api_token_file'):
-        _tok_path = os.path.expanduser(env_cfg['dds_api_token_file'])
-        if os.path.isfile(_tok_path):
-            dds_api_token = open(_tok_path).read().strip()
-    gsam_extra_env = {"DDS_API_TOKEN": dds_api_token} if dds_api_token else None
+    # The local GSAM driver uses no cloud API, so no extra subprocess env is needed.
+    gsam_extra_env = None
 
     input_dir          = os.path.abspath(data_cfg['input_dir'])
 

@@ -4,12 +4,8 @@ env:
   cuda_devices: "0"
   gsam_env: "gsam2"
   sam2_env: "sam2"
-  # GSAM driver: default is the cloud gd1.5 demo (needs a DDS token below).
-  # For the fully-local driver (no token), point gsam_script at it:
-  # gsam_script: /home/ec2-user/pipeline-momasplat/grounded_sam2_local_multiclass.py
-  # DDS API token for the cloud gd1.5 driver (exported as $DDS_API_TOKEN):
-  # dds_api_token: "<your_token>"
-  # dds_api_token_file: ~/.dds_api_token
+  # GSAM driver: the fully-local multiclass driver (local GroundingDINO, no cloud API).
+  gsam_script: /path/to/pipeline-momasplat/grounded_sam2_local_multiclass.py
 
 params:
   center_crop_colmap: false
