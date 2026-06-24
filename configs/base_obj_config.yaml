@@ -1,0 +1,33 @@
+# Base object-reconstruction config — shared defaults inherited by per-object configs
+# via `base: ../../configs/base_obj_config.yaml` (e.g. example_configs/milk_bottle/object_milk_idx0.yaml).
+# Per-object configs override the dataset-specific keys (root_dir, nav_demo, object_index, ...).
+# Replace /path/to/... with your clone locations.
+
+# Environment and GPU.
+env:
+  cuda_devices: "0"
+  conda_env:  gsplat_wg_og   # crop + gsplat trainer + interpolate (old rmbrualla pycolmap / SceneManager + gsplat)
+  filter_env: fastvggt       # filter_frames needs modern pycolmap.Reconstruction (gsplat_wg_og's is old);
+                             # VGGT + Sim3 + alignment-viz are hardcoded to run in the `fastvggt` env too.
+
+# Where each stage's script lives (run as cwd; the commands use repo-relative paths).
+script_dirs:
+  rename_script_dir:      /path/to/pipeline-momasplat                            # filter_frames.py, *crop*_with_mask.py
+  sim3_script_dir:        /path/to/pipeline-momasplat                            # estimate_sim3_from_cameras.py, sim3_utils/plot_sparse_model.py
+  trainer_script_dir:     /path/to/object-gsplat/examples                        # simple_trainer.py
+  interpolate_script_dir: /path/to/pipeline-momasplat/object_registration_utils  # interpolate_poses_smooth.py
+  vggt_script_dir:        /path/to/Fastvggt                                      # SateeshKumar21/Fastvggt fork (customized eval + np_to_pycolmap)
+
+# Base-level path defaults (per-object configs set root_dir / colmap_path / il_frames_subdir / metadata_json).
+paths:
+  sim3_output_subpath: sim3_results
+  aligned_subfolder:   colmap_object_aligned_sim3_pose_only
+  object_result_dir:   object_gsplat_results
+
+# Base-level param defaults (per-object configs set object_index / iou_threshold / nav_demo / skip / ...).
+params:
+  data_factor: 1
+  max_steps:   60000
+  global_json: global_start_end_frames.json
+  use_ba:      true
+  skip:        ""           # "" = filter + vggt + sim3 + gsplat + interpolate
