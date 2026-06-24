@@ -64,6 +64,15 @@ Verify:
 conda run -n sam2 python -c "import torch, sam2; print('sam2 OK', torch.cuda.is_available())"
 ```
 
+> **This must be its own env from the fork — do not reuse `gsam2` for the SAM2 step.**
+> The pipeline's frames are PNG (`000000.png`); only the **fork's** `sam2/utils/misc.py`
+> loader accepts `.png`, while stock SAM2 (e.g. the one bundled in Grounded-SAM-2 / `gsam2`)
+> is JPG-only and fails with `RuntimeError: no images found in .../rgb`.
+>
+> The fork's `notebooks/run_sam_video_parallel.py` hardcodes a SAM2 checkpoint path; it now
+> reads `$SAM2_CHECKPOINT` (falling back to the Grounded-SAM-2 copy), so you can reuse one
+> download: `export SAM2_CHECKPOINT=/home/ec2-user/Grounded-SAM-2/checkpoints/sam2.1_hiera_large.pt`.
+
 ---
 
 ## `gsam2` env (Grounded-SAM-2)
@@ -78,9 +87,17 @@ conda create -n gsam2 python=3.10 -y
 conda run -n gsam2 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 conda run -n gsam2 pip install -e .
 conda run -n gsam2 pip install --no-build-isolation -e grounding_dino
-conda run -n gsam2 pip install opencv-python supervision pycocotools transformers addict yapf timm dds-cloudapi-sdk
-# download SAM2 + GroundingDINO checkpoints per the repo's checkpoints/ + gdino_checkpoints/ scripts
+conda run -n gsam2 pip install opencv-python supervision pycocotools "transformers==4.44.2" addict yapf timm dds-cloudapi-sdk natsort
+# download SAM2 + GroundingDINO checkpoints (cd checkpoints && bash download_ckpts.sh; cd ../gdino_checkpoints && bash download_ckpts.sh)
 ```
+
+> **Verified gotchas (from an actual run):**
+> - **Pin `transformers<5`** (e.g. `4.44.2`). GroundingDINO breaks on `transformers` 5.x with
+>   `AttributeError: 'BertModel' object has no attribute 'get_head_mask'`.
+> - When building `grounding_dino`, run `pip` **inside** the env — don't override `PATH`
+>   (e.g. `env PATH=/cuda/bin:$PATH`) as that drops the env's bin and falls back to base
+>   python (no torch). Use `conda run -n gsam2 bash -c 'export CUDA_HOME=...; export PATH=$CUDA_HOME/bin:$PATH; pip install --no-build-isolation -e grounding_dino'`.
+> - `natsort` is needed by the SAM2 video-propagation script.
 
 There are two GSAM drivers, selected via `env.gsam_script`:
 

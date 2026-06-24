@@ -104,7 +104,11 @@ def main():
     # Resolve absolute IO paths BEFORE chdir-ing into the gsam repo.
     data_dir = os.path.abspath(args.data_dir)
     out_dir = Path(os.path.abspath(args.output_dir))
-    print(f"[gsam2-multi] data_dir={data_dir} output_dir={out_dir}")
+    # start_clicks.json must land in data_dir — that's where
+    # run_segmentation_parallel.py reads it from (gsam_data_dir/start_clicks.json),
+    # while --output_dir holds the annotated previews.
+    clicks_dir = Path(data_dir)
+    print(f"[gsam2-multi] data_dir={data_dir} output_dir={out_dir} (clicks -> {clicks_dir}/start_clicks.json)")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     viz_dir = out_dir / "viz"
@@ -193,7 +197,7 @@ def main():
 
         print(f"  {demo}: {sorted(per_class.keys())} found")
 
-    out_json = out_dir / "start_clicks.json"
+    out_json = clicks_dir / "start_clicks.json"
     with open(out_json, "w") as f:
         json.dump(start_clicks, f, indent=2)
     print(f"[gsam2-multi] wrote {out_json} ({len(start_clicks)} demos, {len(skipped)} skipped)")

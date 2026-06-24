@@ -92,6 +92,14 @@ conda run -n gsplat_wg_og pip install \
     "git+https://github.com/rmbrualla/pycolmap@cc7ea4b7301720ac29287dbe450952511b32125e"
 ```
 
+Install the **`ffmpeg` binary** (data prep's `merge_videos.py` shells out to it; without it
+Step 0 fails at the merge with `FileNotFoundError: 'ffmpeg'`). `imageio-ffmpeg` above is the
+Python wheel, not the CLI binary:
+
+```bash
+conda install -n gsplat_wg_og -c conda-forge ffmpeg -y
+```
+
 ---
 
 ## Step 4 — Install BEHAVIOR-1K (OmniGibson + BDDL + JoyLo + Eval + Primitives)
