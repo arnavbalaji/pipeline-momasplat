@@ -50,11 +50,6 @@ Out: `videos/`, `merged.mp4`, `il_frames_padded/`, `start_end_frames.json`,
 `metadata.json` marking the nav/man split — `{"man":[demo_0..7], "nav":[demo_8..11]}` — next to
 the data (the Drive trial set includes one); it is an input, not produced by this step.
 
-To drop bad demos, optionally add a `skip_demos.json` next to the data —
-`{"skip": ["demo_0", "demo_7"], "reason": "..."}` (`reason` is free-text, ignored by the code).
-Listed demos are excluded from scene train/test, object reconstruction, and generation. The
-trial set uses it to drop two demos with known segmentation inconsistencies.
-
 ## Step 1 — Segmentation
 GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
 masks (robot/bottle/hands) so the scene splat ignores moving pixels.
