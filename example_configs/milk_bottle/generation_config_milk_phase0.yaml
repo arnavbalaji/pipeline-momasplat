@@ -36,7 +36,7 @@ calib_cx:    960
 calib_cy:    540
 
 # what to generate
-demo_names:  ["demo_0","demo_1","demo_2","demo_3"]   # manipulation demos only
+demo_names:  ["demo_1","demo_2","demo_3","demo_4","demo_5","demo_6"]   # manipulation demos (demo_0/7 dropped via skip_demos)
 num_samples: 4                                        # augmented rollouts per demo
 seed:        0
 

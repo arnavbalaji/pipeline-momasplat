@@ -20,7 +20,7 @@ params:
   skip: ""                       # filter | vggt | sim3 | gsplat  (cropping is gated by center_crop, not skip)
   use_ba: true
   center_crop: true
-  nav_demo: ["demo_4","demo_5","demo_6","demo_7"]   # nav demos excluded from object frames
+  nav_demo: ["demo_8","demo_9","demo_10","demo_11"]   # nav demos (excluded from object frames)
   suffix: ""                     # distinguishes viewpoint variants in the output dir name
   max_reproj_error: 50
   # reference_frame_idx: "000123.png"   # VGGT reference frame (a man-phase PNG); omit to auto-pick

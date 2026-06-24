@@ -11,7 +11,7 @@ object_poses:     /path/to/milk_bottle_processed/filtered_obj_0_all_0.94/obj_pos
 start_stop_json:  /path/to/milk_bottle_processed/global_start_end_frames.json
 out_dir:          /path/to/milk_bottle_processed/composed_nvs_check
 
-demo_names: ["demo_0","demo_1"]
+demo_names: ["demo_1","demo_2"]
 orbit_frames: 30
 orbit_angle:  15.0
 offset_frames: 30

@@ -10,6 +10,7 @@ env:
 
 params:
   method: "wild-gaussians"
+  wandb_project_name: "milk_bottle"   # scene-gsplat wandb project (else logs to wandb 'uncategorized')
   center_crop_colmap: false
   parallel: true
   skip: ""                  # "" = colmap + gsplat + interpolation
@@ -17,6 +18,6 @@ params:
 
 data:
   input_dir: /path/to/milk_bottle_processed
-  nav_demo: "demo_4"        # a navigation demo for the COLMAP epic-fields step
+  nav_demo: "demo_11"       # primary navigation demo (man_merged_3viewpoints/demo_58)
   # colmap_dir_name: scene_colmap
   # gsplat_output_dir: /path/to/milk_bottle_processed/gsplat_scene
