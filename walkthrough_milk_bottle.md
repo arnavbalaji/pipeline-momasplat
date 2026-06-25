@@ -86,9 +86,9 @@ cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Driv
 # segmentation config: params.skip: "gsam"   (clicks pre-validated; GSAM + gate skipped)
 ```
 
-If GSAM mis-detects on some demos, correct just those with `bbox_editor_app.py` and re-run
-SAM2 for them — see the **mask verification / fixing** section in
-[conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
+If GSAM mis-detects on some demos, re-click those with `bbox_editor_app.py` (live SAM2 preview)
+and re-run SAM2 for just those demos in point-prompt mode (`run_sam_video_parallel.py
+--overwrite`), then rebuild masks with `overwrite_sam2: true`.
 
 ## Step 2 — Scene reconstruction
 COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses. Nav demos give
