@@ -126,6 +126,37 @@ conda run -n gsam2 python -c "import torch, sam2, groundingdino; print('gsam2 OK
 
 ---
 
+## Mask verification / fixing tools
+
+To inspect or correct masks after segmentation (e.g. GSAM mis-detected on a few demos):
+
+- **`sam2_sanity_check.py`** (`segmentation_utils/`) — writes per-demo collage GIFs
+  (scene_mask | combined_mask | masked_rgb) so you can eyeball each demo. Runs over the
+  `merged_demos_*` dirs:
+  ```bash
+  python segmentation_utils/sam2_sanity_check.py --root_dir <il_frames_padded> \
+      --num_objects N --global_start_end_json <…>/global_start_end_frames.json \
+      --out_dir <…>/sam2_sanity_check --colmap_path scene_colmap
+  ```
+
+- **`bbox_editor_app.py`** / **`manual_clicks_app.py`** — Flask web apps (port 7860) to
+  re-click the SAM2 start points with a live mask preview. **Install `flask` + `flask_cors`
+  into the `sam2` env first** (`conda run -n sam2 pip install flask flask_cors`), and pass the
+  SAM2 checkpoint (`--sam2_ckpt <Grounded-SAM-2>/checkpoints/sam2.1_hiera_large.pt`).
+  `bbox_editor_app` loads the existing `start_clicks.json` (shows GSAM's box as reference) and
+  writes only the demos you edit; `manual_clicks_app` annotates from scratch.
+
+**Fixing a demo's mask end-to-end:**
+1. `python bbox_editor_app.py --data_dir <il_frames_padded> --clicks_json <il_frames_padded>/start_clicks.json --output_clicks_json <il_frames_padded>/start_clicks_edited.json --sam2_ckpt <Grounded-SAM-2>/checkpoints/sam2.1_hiera_large.pt --port 7860` → correct the points, save.
+2. Make a clicks JSON with only the corrected demos, then re-propagate just those:
+   `python notebooks/run_sam_video_parallel.py --root_dir <il_frames_padded> --clicks_json <subset>.json --num_objects N --gpu_ids 0 --overwrite` (point-prompt mode; demos absent from the JSON are skipped).
+3. Rebuild masked_rgb + merged_demos: re-run `run_segmentation_parallel.py` with
+   `params.skip: "gsam sam2"` **and** `params.overwrite_sam2: true` — without `overwrite_sam2`
+   the postprocess silently skips existing files (`--overwrite` is gated on that flag).
+4. Re-run `sam2_sanity_check.py` to confirm.
+
+---
+
 ## Known pitfalls
 
 | Issue | Cause | Fix |

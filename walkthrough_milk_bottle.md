@@ -16,7 +16,8 @@ This example uses a **12-demo** set (numbered sequentially, manipulation first):
 Paths are placeholders — point them wherever your data lives:
 `RAW=/path/to/milk_bottle_raw` (raw demos), `OUT=/path/to/milk_bottle_processed` (outputs).
 
-Sample dataset (codebase-ready, 8 man + 4 nav + `metadata.json`/`meta.json`/`skip_demos.json`):
+Sample dataset (codebase-ready: raw demos + `metadata.json`/`meta.json`/`skip_demos.json` +
+a validated **`start_clicks.json`** so you can skip GSAM — see the Step 1 shortcut):
 [Google Drive](https://drive.google.com/open?id=1GNeGMr6pSq5vN5RTdZ2vPSdjoW9dlW6c).
 Example configs for every step below: [example_configs/milk_bottle/](example_configs/milk_bottle/) (edit the `/path/to/...` placeholders).
 
@@ -73,6 +74,22 @@ env:
 It needs the Grounded-SAM-2 repo cloned (packages + checkpoints) — see
 [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
+### Shortcut: use the pre-made labels (skip GSAM + the editing entirely)
+
+The Drive bundle ships a validated **`start_clicks.json`** — GSAM boxes for the clean demos
+plus hand-corrected point clicks for the demos GSAM got wrong. To reuse it and skip GSAM
+(and the manual verify/fix below) altogether: drop it into the processed dataset's
+`il_frames_padded/` and set `params.skip: "gsam"` so the pipeline goes straight to SAM2
+propagation with these labels.
+```bash
+cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Drive bundle
+# segmentation config: params.skip: "gsam"   (clicks pre-validated; GSAM + gate skipped)
+```
+
+If GSAM mis-detects on some demos, correct just those with `bbox_editor_app.py` and re-run
+SAM2 for them — see the **mask verification / fixing** section in
+[conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
+
 ## Step 2 — Scene reconstruction
 COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses. Nav demos give
 the wide baseline COLMAP needs; scene masks keep the robot/bottle out of the static model.
@@ -93,6 +110,9 @@ interpolation always runs after gsplat).
 # config: object_index, iou_threshold, nav_demo (excluded), skip
 python run_object_gsplat.py --config example_configs/milk_bottle/object_milk_idx0.yaml
 ```
+Runs in two envs (set in the config): `env.conda_env` (`gsplat_wg_og`) for crop/gsplat/interp
+and `env.filter_env` (`fastvggt`) for the filter; VGGT/Sim3 run in `fastvggt`. Honors
+`skip_demos.json`.
 Out: `object_gsplat_results_*/ckpts/ckpt_*.pt`, `filtered_obj_0_*/obj_poses_interpolated_smooth.npz`.
 Check: `render_object_train_set.py --ckpt … --data_dir … --out_dir … --turntable --orbit_360 --white_bg`
 (the orbit axis is auto-computed from the training cameras — there's no CLI override).

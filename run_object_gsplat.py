@@ -130,6 +130,18 @@ def main():
     skip_string = m.get('skip', '')
     suffix = m.get('suffix', '')
     root = os.path.abspath(p['root_dir'])
+    # skip_demos.json (per-dataset, same file the scene pipeline reads): demos to exclude from
+    # object reconstruction — both the filter's man-set AND VGGT's demo_names filtering.
+    skip_demos = []
+    _skip_path = os.path.join(root, "skip_demos.json")
+    if os.path.exists(_skip_path):
+        try:
+            import json as _json
+            skip_demos = list(_json.load(open(_skip_path)).get("skip", []))
+        except Exception as _e:
+            print(f"[run_object_gsplat] failed to read {_skip_path}: {_e}")
+    if skip_demos:
+        print(f"[run_object_gsplat] skip_demos: {skip_demos} (excluded from filter man-set + VGGT demo_names)")
     scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "1")
     if not os.path.exists(scene_colmap_dir):
         scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "0")
@@ -206,15 +218,20 @@ def main():
         # Restrict the filter's man-demo set to the same whitelist VGGT uses,
         # so the post-filter cap (vggt_max_frames) and per-demo anchors operate
         # on the same demo universe VGGT will register.
+        import json as _json
+        _nav = m['nav_demo'] if isinstance(m.get('nav_demo'), list) else ([m['nav_demo']] if m.get('nav_demo') else [])
         _demo_names_file = m.get('demo_names_vggt') or p.get('demo_names_vggt')
         if _demo_names_file:
-            import json as _json
             _raw = _json.load(open(f"{root}/{_demo_names_file}"))
             _all_demos = _raw.get("demos", _raw) if isinstance(_raw, dict) else _raw
-            _nav = m['nav_demo'] if isinstance(m.get('nav_demo'), list) else ([m['nav_demo']] if m.get('nav_demo') else [])
-            _man_demos = [d for d in _all_demos if d not in _nav]
-            if _man_demos:
-                filter_cmd += f" --man_demos {' '.join(_man_demos)}"
+        else:
+            _meta = _json.load(open(f"{root}/{p['metadata_json']}"))
+            _all_demos = _meta.get("man", []) if isinstance(_meta, dict) else list(_meta)
+        # Drop nav demos AND skip_demos from the filter's man-set.
+        _drop = set(_nav) | set(skip_demos)
+        _man_demos = [d for d in _all_demos if d not in _drop]
+        if _man_demos:
+            filter_cmd += f" --man_demos {' '.join(_man_demos)}"
 
     crop_cmd = (
         f"python3 rectangular_crop_with_mask.py "
@@ -329,6 +346,8 @@ def main():
                 if 'nav_demo' in m:
                     _nav = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
                     _demo_names = list(dict.fromkeys(_demo_names + _nav))  # union, preserving order
+                if skip_demos:
+                    _demo_names = [d for d in _demo_names if d not in set(skip_demos)]  # honor skip_demos at VGGT level
                 _tmp = tempfile.NamedTemporaryFile(mode='w', suffix='_demo_names.json', delete=False)
                 _json.dump(_demo_names, _tmp)
                 _tmp.close()

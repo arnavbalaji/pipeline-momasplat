@@ -1263,6 +1263,7 @@ def _save_payload_from_full_state(full_state):
             continue
         entry = {"start_frame": demo.get("start_frame", 0)}
         any_obj = False
+        demo_modified = False   # only demos the user actually edited get written
         orig_demo = orig.get(demo_id) if isinstance(orig.get(demo_id), dict) else {}
         for obj in objs:
             pts = obj.get("points") or []
@@ -1292,8 +1293,11 @@ def _save_payload_from_full_state(full_state):
                 entry[obj_id] = [
                     [float(p["x"]), float(p["y"]), int(p.get("label", 1))] for p in pts
                 ]
+                demo_modified = True
             any_obj = True
-        if any_obj:
+        # Only write demos the user actually edited — don't re-seed untouched demos
+        # back into the output (keeps the edited JSON to just the corrected demos).
+        if any_obj and demo_modified:
             out[demo_id] = entry
     return out
 

@@ -50,6 +50,13 @@ This installs (pinned): `torch==2.3.1`, `torchvision==0.18.1`, `numpy==1.26.1`,
 `trimesh`, `open3d`, `opencv-python`, `scikit-image`, `scipy`, `evo`, `matplotlib`, `tqdm`,
 `Pillow`.
 
+Also install **`wandb`** — the fork's `eval/eval_custom_colmap.py` imports it and the VGGT
+stage fails with `module 'wandb' has no attribute 'init'` without it (it's not in
+`requirements.txt`):
+```bash
+conda run -n fastvggt pip install wandb
+```
+
 > If `torch==2.3.1` resolves to a CPU build, install the CUDA wheel explicitly:
 > ```bash
 > conda run -n fastvggt pip install torch==2.3.1 torchvision==0.18.1 \
