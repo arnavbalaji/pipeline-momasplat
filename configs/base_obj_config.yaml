@@ -31,3 +31,10 @@ params:
   global_json: global_start_end_frames.json
   use_ba:      true
   skip:        ""           # "" = filter + vggt + sim3 + gsplat + interpolate
+
+  # --- frame-keep controls (filter_frames.py) ---
+  # always_keep: ["000123.png"]      # force these frames through every filter gate
+  # exclude_frames: ["000679.png"]   # force-drop frames; overrides always_keep + the per-demo anchors below
+  keep_first_frame_per_demo: true    # anchor VGGT with each man demo's first frame (default on)
+  keep_last_frame_per_demo:  true    # ...and last frame. Set false if a demo's boundary frame has the
+                                     # object off-center (becomes all-white after center-crop -> SfM crash).

@@ -167,9 +167,20 @@ def main():
         filter_cmd += f" --nav-min-area-ratio {m['nav_min_area_ratio']}"
     if m.get('skip_median_filter', False):
         filter_cmd += " --skip-median-filter"
+    # --always-keep: combine the config list with the optional VGGT reference frame into a single
+    # flag (argparse nargs='+' would otherwise keep only the last --always-keep occurrence).
+    _always_keep = list(m.get('always_keep') or [])
     if m.get('reference_frame_idx') is not None:
-        ref_name = f"{int(m['reference_frame_idx']):06d}.png"
-        filter_cmd += f" --always-keep {ref_name}"
+        _always_keep.append(f"{int(m['reference_frame_idx']):06d}.png")
+    if _always_keep:
+        filter_cmd += f" --always-keep {' '.join(str(f) for f in _always_keep)}"
+    # Per-demo first/last-frame anchoring is ON by default in filter_frames.py. Let the config
+    # disable it — a demo's boundary frame can have the object off-center, so it survives the
+    # filter's empty gate but becomes all-white after VGGT's center-crop (crashes the SfM step).
+    if m.get('keep_first_frame_per_demo') is False:
+        filter_cmd += " --no-keep-first-frame-per-demo"
+    if m.get('keep_last_frame_per_demo') is False:
+        filter_cmd += " --no-keep-last-frame-per-demo"
     if m.get('nav_stride') is not None:
         filter_cmd += f" --nav-stride {int(m['nav_stride'])}"
     if m.get('nav_last_n') is not None:
