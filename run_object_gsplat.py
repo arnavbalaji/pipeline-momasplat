@@ -122,6 +122,20 @@ def main():
     env_cfg = cfg['env']
     skip_string = m.get('skip', '')
     suffix = m.get('suffix', '')
+    crop_modes = {
+        'bbox_crop': m.get('bbox_crop', False),
+        'center_crop': m.get('center_crop', False),
+        'square_crop': m.get('square_crop', False),
+        'rect_crop': m.get('rect_crop', False),
+    }
+    enabled_crop_modes = [name for name, enabled in crop_modes.items() if enabled]
+    if len(enabled_crop_modes) > 1:
+        raise ValueError(
+            "Object crop modes are mutually exclusive; enabled: "
+            + ", ".join(enabled_crop_modes)
+        )
+    if m.get('triangulate_tracks', False) and not m.get('use_ba', False):
+        raise ValueError("params.triangulate_tracks requires params.use_ba: true")
     root = os.path.abspath(p['root_dir'])
     scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "1")
     if not os.path.exists(scene_colmap_dir):
@@ -231,6 +245,10 @@ def main():
         wandb_name += "_square_crop"
     if m.get('center_crop', False):
         wandb_name += "_center_crop"
+    if m.get('bbox_crop', False):
+        wandb_name += "_bbox_crop"
+    if m.get('triangulate_tracks', False):
+        wandb_name += "_triangulated_tracks"
     if m.get('min_conf_thresh', None) is not None:
         wandb_name += f"_conf_{m['min_conf_thresh']}"
     if not m.get('use_ba', False):
@@ -260,8 +278,14 @@ def main():
             
                 f"--output_path {obj_model_root}"
             )
-            if "use_ba" in m:
+            if m.get("use_ba", False):
                 vggt_cmd += " --use_ba "
+            if m.get("triangulate_tracks", False):
+                vggt_cmd += " --triangulate_tracks "
+            if "min_triangulated_points" in m:
+                vggt_cmd += (
+                    f" --min_triangulated_points {m['min_triangulated_points']} "
+                )
 
             if 'global_json' in m:
                 vggt_cmd += f" --start_end_frames {root}/{m['global_json']} "
@@ -300,6 +324,8 @@ def main():
 
             if m.get('center_crop', False):
                 vggt_cmd += " --use_center_crop"
+            if m.get('bbox_crop', False):
+                vggt_cmd += " --use_bbox_crop"
 
             run_command(
                 vggt_cmd,
