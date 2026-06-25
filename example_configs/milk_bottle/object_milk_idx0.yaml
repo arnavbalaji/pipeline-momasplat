@@ -18,11 +18,14 @@ paths:
 
 params:
   object_index: 0
-  iou_threshold: 0.94
+  iou_threshold: 0.7
   skip: ""                       # filter | vggt | sim3 | gsplat  (cropping is gated by center_crop, not skip)
   use_ba: true
   center_crop: true
   nav_demo: ["demo_8","demo_9","demo_10","demo_11"]   # nav demos (excluded from object frames)
+  nav_stride: 3                  # keep every Nth registered nav frame (filter default)
+  keep_first_frame_per_demo: false   # don't force-keep per-demo boundary frames — if a demo's boundary
+  keep_last_frame_per_demo:  false   # frame has the object off-center it becomes all-white after center-crop -> SfM crash
   suffix: ""                     # distinguishes viewpoint variants in the output dir name
   max_reproj_error: 50
-  # reference_frame_idx: "000123.png"   # VGGT reference frame (a man-phase PNG); omit to auto-pick
+  # reference_frame_idx: 1203    # optional VGGT anchor (global frame as int; filter force-keeps 00<idx>.png); omit to auto-pick
