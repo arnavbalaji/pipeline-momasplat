@@ -38,7 +38,7 @@ conda create -n fastvggt python=3.10 -y
 
 ## Step 2 — Install requirements
 
-The FastVGGT repo ships a pinned `requirements.txt`:
+The fork ships a pinned `requirements.txt`:
 
 ```bash
 cd /home/ec2-user/Fastvggt
@@ -46,16 +46,12 @@ conda run -n fastvggt pip install -r requirements.txt
 ```
 
 This installs (pinned): `torch==2.3.1`, `torchvision==0.18.1`, `numpy==1.26.1`,
-`pycolmap==3.10.0`, `pyceres`, plus `einops`, `safetensors`, `huggingface_hub`, `hydra-core`,
-`trimesh`, `open3d`, `opencv-python`, `scikit-image`, `scipy`, `evo`, `matplotlib`, `tqdm`,
-`Pillow`.
-
-Also install **`wandb`** — the fork's `eval/eval_custom_colmap.py` imports it and the VGGT
-stage fails with `module 'wandb' has no attribute 'init'` without it (it's not in
-`requirements.txt`):
-```bash
-conda run -n fastvggt pip install wandb
-```
+`pycolmap==3.10.0`, `pyceres`, `trimesh`, `open3d`, `opencv-python`, `scikit-image`, `scipy`,
+`evo`, `matplotlib`, `tqdm`, `Pillow`, `einops`, `safetensors`, `huggingface_hub` — plus the
+two **fork extras** the eval needs: **`wandb`** (it logs runs; the VGGT stage fails with
+`module 'wandb' has no attribute 'init'` without it) and **`lightglue`** from the VGGSfM fork
+(`git+https://github.com/jytime/LightGlue.git`, which provides the `invalid_mask` support BA
+uses).
 
 > If `torch==2.3.1` resolves to a CPU build, install the CUDA wheel explicitly:
 > ```bash
