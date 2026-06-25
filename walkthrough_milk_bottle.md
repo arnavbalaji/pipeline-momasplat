@@ -65,8 +65,8 @@ Masking runs in two stages (one command drives both):
 python run_segmentation_parallel.py --config example_configs/milk_bottle/segmentation_milk.yaml
 ```
 Outputs: per-frame object masks in `il_frames_padded/demo_*/masks_0/` and the scene's transient
-masks in `{scene_colmap}/scene_masks/`. After detection there's a manual gate where you confirm
-the first-frame box looks right before SAM2 tracks it through the clip.
+masks in `{scene_colmap}/scene_masks/`. After detection you confirm the first-frame box, then
+SAM2 tracks it through the clip.
 
 ### The detector
 Detection is done by `grounded_sam2_local_multiclass.py` (included in this repo); it runs
@@ -80,15 +80,13 @@ This needs the Grounded-SAM-2 repo cloned (its Python packages + model checkpoin
 [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
 ### Shortcut: reuse the provided labels (skip detection)
-The Drive bundle includes a ready-made, verified `start_clicks.json` (the bottle's location in
-each demo), so you can skip detection and the manual gate. Drop it in and tell the pipeline the
-detections are already done:
+The Drive bundle includes a verified `start_clicks.json` — for each demo, the bottle's box on the
+frame SAM2 starts tracking from. Use it to skip detection and the manual check:
 ```bash
 cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Drive bundle
 # then in the segmentation config set:  params.skip: "gsam"
 ```
-With `skip: "gsam"` the pipeline goes straight to SAM2 tracking using these labels — no
-GroundingDINO and no manual clicking.
+With `skip: "gsam"` the pipeline uses these labels and goes straight to tracking.
 
 ### Fixing a wrong GSAM mask
 
