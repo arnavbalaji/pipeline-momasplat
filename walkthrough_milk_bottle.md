@@ -52,39 +52,43 @@ Out: `videos/`, `merged.mp4`, `il_frames_padded/`, `start_end_frames.json`,
 the data (the Drive trial set includes one); it is an input, not produced by this step.
 
 ## Step 1 — Segmentation
-GSAM (`class_name: "milk bottle"`) + SAM2 → object masks on man frames + scene transient
-masks (robot/bottle/hands) so the scene splat ignores moving pixels.
+This step produces a per-frame **mask of the milk bottle** in every demo. Two later steps need
+these masks: Step 3 uses them to cut the bottle out and reconstruct it on its own, and Step 2
+uses them to know which pixels are the moving bottle/robot so the static scene ignores them.
+
+Masking runs in two stages (one command drives both):
+1. **Detect** — find the bottle in the first frame of each demo, from the text prompt
+   `class_name: "milk bottle"`. The detected box is saved to `start_clicks.json`.
+2. **Track** — SAM2 follows that detection through the rest of the clip, writing one mask per frame.
+
 ```bash
 python run_segmentation_parallel.py --config example_configs/milk_bottle/segmentation_milk.yaml
 ```
-Out: `il_frames_padded/demo_*/masks_0/`, `{scene_colmap}/scene_masks/`. Has a manual
-click-verify gate before SAM2 propagates the mask through the clip.
+Outputs: per-frame object masks in `il_frames_padded/demo_*/masks_0/` and the scene's transient
+masks in `{scene_colmap}/scene_masks/`. After detection there's a manual gate where you confirm
+the first-frame box looks right before SAM2 tracks it through the clip.
 
-### GSAM driver (set via `env.gsam_script`)
-
-GSAM produces the initial detection (`start_clicks.json`); SAM2 then propagates it. The driver
-is `grounded_sam2_local_multiclass.py` (in this repo): it runs **local GroundingDINO (SwinT-OGC)
-+ SAM2** on the first frame — no cloud, no API token; it auto-locates the Grounded-SAM-2 repo.
-Point the config at it:
+### The detector
+Detection is done by `grounded_sam2_local_multiclass.py` (included in this repo). It runs
+GroundingDINO + SAM2 **locally** — no cloud service, no API key — and locates your Grounded-SAM-2
+install automatically. Point the segmentation config at it:
 ```yaml
 env:
   gsam_script: /path/to/pipeline-momasplat/grounded_sam2_local_multiclass.py
 ```
-
-It needs the Grounded-SAM-2 repo cloned (packages + checkpoints) — see
+This needs the Grounded-SAM-2 repo cloned (its Python packages + model checkpoints); setup is in
 [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
-### Shortcut: use the pre-made labels (skip GSAM + the editing entirely)
-
-The Drive bundle ships a validated **`start_clicks.json`** — GSAM boxes for the clean demos
-plus hand-corrected point clicks for the demos GSAM got wrong. To reuse it and skip GSAM
-(and the manual verify/fix below) altogether: drop it into the processed dataset's
-`il_frames_padded/` and set `params.skip: "gsam"` so the pipeline goes straight to SAM2
-propagation with these labels.
+### Shortcut: reuse the provided labels (skip detection)
+Detection plus the manual gate is the fiddly part. To skip it entirely, the Drive bundle ships a
+ready-made, verified `start_clicks.json` (the bottle's location in each demo). Drop it in and tell
+the pipeline detection is already done:
 ```bash
 cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Drive bundle
-# segmentation config: params.skip: "gsam"   (clicks pre-validated; GSAM + gate skipped)
+# then in the segmentation config set:  params.skip: "gsam"
 ```
+With `skip: "gsam"` the pipeline goes straight to SAM2 tracking using these labels — no
+GroundingDINO and no manual clicking.
 
 ### Fixing a wrong GSAM mask
 
