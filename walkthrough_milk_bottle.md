@@ -86,9 +86,29 @@ cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Driv
 # segmentation config: params.skip: "gsam"   (clicks pre-validated; GSAM + gate skipped)
 ```
 
-If GSAM mis-detects on some demos, re-click those with `bbox_editor_app.py` (live SAM2 preview)
-and re-run SAM2 for just those demos in point-prompt mode (`run_sam_video_parallel.py
---overwrite`), then rebuild masks with `overwrite_sam2: true`.
+### Fixing a wrong GSAM mask
+
+If GSAM mis-detects on some demos (wrong box → wrong SAM2 mask), correct just those demos:
+
+1. **Re-click** the start points with `bbox_editor_app.py` (Flask app, live SAM2 preview;
+   loads `start_clicks.json`, shows GSAM's box as reference, writes only the demos you edit):
+   ```bash
+   python bbox_editor_app.py --data_dir "$OUT"/il_frames_padded \
+     --clicks_json "$OUT"/il_frames_padded/start_clicks.json \
+     --output_clicks_json "$OUT"/il_frames_padded/start_clicks_edited.json \
+     --sam2_ckpt /path/to/Grounded-SAM-2/checkpoints/sam2.1_hiera_large.pt --port 7860
+   ```
+2. **Re-propagate** just the corrected demos: make a clicks JSON with only those demos, then
+   ```bash
+   python notebooks/run_sam_video_parallel.py --root_dir "$OUT"/il_frames_padded \
+     --clicks_json <subset>.json --num_objects 1 --gpu_ids 0 --overwrite   # point-prompt; others skipped
+   ```
+3. **Rebuild** masked_rgb + merged_demos: re-run segmentation with `params.skip: "gsam sam2"`
+   **and** `params.overwrite_sam2: true` (re-merges from the fixed masks without re-propagating
+   everything — without `overwrite_sam2` the postprocess skips existing files).
+4. **Verify**: `python segmentation_utils/sam2_sanity_check.py --root_dir "$OUT"/il_frames_padded
+   --num_objects 1 --global_start_end_json "$OUT"/global_start_end_frames.json
+   --out_dir "$OUT"/sam2_sanity_check --colmap_path scene_colmap` → per-demo collage GIFs.
 
 ## Step 2 — Scene reconstruction
 COLMAP over `merged.mp4` → wild-gaussians splat → interpolated camera poses. Nav demos give
