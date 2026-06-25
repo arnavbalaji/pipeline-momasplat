@@ -69,9 +69,9 @@ masks in `{scene_colmap}/scene_masks/`. After detection there's a manual gate wh
 the first-frame box looks right before SAM2 tracks it through the clip.
 
 ### The detector
-Detection is done by `grounded_sam2_local_multiclass.py` (included in this repo). It runs
-GroundingDINO + SAM2 **locally** — no cloud service, no API key — and locates your Grounded-SAM-2
-install automatically. Point the segmentation config at it:
+Detection is done by `grounded_sam2_local_multiclass.py` (included in this repo); it runs
+GroundingDINO to find the bottle and locates your Grounded-SAM-2 install automatically. Point the
+segmentation config at it:
 ```yaml
 env:
   gsam_script: /path/to/pipeline-momasplat/grounded_sam2_local_multiclass.py
@@ -80,9 +80,9 @@ This needs the Grounded-SAM-2 repo cloned (its Python packages + model checkpoin
 [installation_instructions/conda_env_segmentation.md](installation_instructions/conda_env_segmentation.md).
 
 ### Shortcut: reuse the provided labels (skip detection)
-Detection plus the manual gate is the fiddly part. To skip it entirely, the Drive bundle ships a
-ready-made, verified `start_clicks.json` (the bottle's location in each demo). Drop it in and tell
-the pipeline detection is already done:
+The Drive bundle includes a ready-made, verified `start_clicks.json` (the bottle's location in
+each demo), so you can skip detection and the manual gate. Drop it in and tell the pipeline the
+detections are already done:
 ```bash
 cp start_clicks.json "$OUT"/il_frames_padded/start_clicks.json   # from the Drive bundle
 # then in the segmentation config set:  params.skip: "gsam"
