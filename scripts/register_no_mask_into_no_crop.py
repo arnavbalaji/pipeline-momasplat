@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sequentially register images into an existing COLMAP model.
+"""Register all candidate images into an existing COLMAP model.
 
 This script intentionally does not use VGGT camera predictions for new images.
 It uses the existing reconstruction as the 3D anchor, VGGSfM as a 2D tracker,
@@ -13,12 +13,10 @@ from contextlib import nullcontext
 import json
 import math
 import shutil
-import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 import numpy as np
 from PIL import Image
@@ -57,7 +55,7 @@ class CandidateObservation:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sequentially register images using VGGSfM correspondences and COLMAP image_registrator."
+        description="Register all images at once using VGGSfM correspondences and COLMAP image_registrator."
     )
     parser.add_argument(
         "--seed_model",
@@ -93,10 +91,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--abs_pose_max_error", type=float, default=12.0)
     parser.add_argument("--abs_pose_min_num_inliers", type=int, default=30)
     parser.add_argument(
-        "--sequential_anchor_images",
-        type=int,
-        default=5,
-        help="Maximum registered anchor images to use for each sequential candidate.",
+        "--modify_existing_frames",
+        action="store_true",
+        help=(
+            "Pass --Mapper.fix_existing_images 0 to COLMAP so image_registrator "
+            "may adjust seed image poses. By default seed image poses are fixed."
+        ),
+    )
+    parser.add_argument(
+        "--run_global_ba",
+        action="store_true",
+        help=(
+            "Run a final COLMAP bundle_adjuster pass after image registration. "
+            "This optimizes the final model globally."
+        ),
     )
     parser.add_argument(
         "--tracker_dtype",
@@ -135,16 +143,6 @@ def load_image_tensor(path: Path, track_size: tuple[int, int]) -> torch.Tensor:
     image = image.resize(track_size, Image.BILINEAR)
     array = np.asarray(image, dtype=np.float32) / 255.0
     return torch.from_numpy(array).permute(2, 0, 1)
-
-
-def load_image_stack(
-    paths: Iterable[Path],
-    track_size: tuple[int, int],
-    device: str,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    images = torch.stack([load_image_tensor(path, track_size) for path in paths], dim=0)
-    return images.to(device=device, dtype=dtype)
 
 
 def reconstruction_image_map(reconstruction: pycolmap.Reconstruction) -> dict[str, pycolmap.Image]:
@@ -215,13 +213,6 @@ def build_anchor_sets(
     return anchors
 
 
-def select_anchor_sets(anchors: list[SeedAnchorSet], max_anchor_images: int | None) -> list[SeedAnchorSet]:
-    anchors = sorted(anchors, key=lambda anchor: len(anchor.keypoint_indices), reverse=True)
-    if max_anchor_images is not None:
-        anchors = anchors[:max_anchor_images]
-    return anchors
-
-
 def make_tracker(device: str, dtype: torch.dtype, weights: Path | None):
     tracker = build_vggsfm_tracker(None if weights is None else str(weights))
     tracker = tracker.to(device=device, dtype=dtype).eval()
@@ -230,10 +221,11 @@ def make_tracker(device: str, dtype: torch.dtype, weights: Path | None):
 
 def track_seed_to_candidates(
     tracker,
-    seed_path: Path,
-    candidate_paths: list[Path],
+    seed_image: torch.Tensor,
+    candidate_images: list[torch.Tensor],
+    seed_fmap: torch.Tensor | None,
+    candidate_fmaps: list[torch.Tensor] | None,
     query_points_track: np.ndarray,
-    track_size: tuple[int, int],
     full_size: tuple[int, int],
     device: str,
     dtype: torch.dtype,
@@ -247,9 +239,11 @@ def track_seed_to_candidates(
         else nullcontext()
     )
     with torch.no_grad(), autocast_context:
-        image_paths = [seed_path, *candidate_paths]
-        images = load_image_stack(image_paths, track_size, device, dtype)
-        fmaps = tracker.process_images_to_fmaps(images)
+        images = torch.stack([seed_image, *candidate_images], dim=0)
+        if seed_fmap is not None and candidate_fmaps is not None:
+            fmaps = torch.stack([seed_fmap, *candidate_fmaps], dim=0)
+        else:
+            fmaps = tracker.process_images_to_fmaps(images)
         query_points = torch.from_numpy(query_points_track.astype(np.float32)).to(
             device=device, dtype=dtype
         )[None]
@@ -267,7 +261,7 @@ def track_seed_to_candidates(
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
 
-    track_w, track_h = track_size
+    _, track_h, track_w = seed_image.shape
     full_w, full_h = full_size
     tracks[..., 0] *= full_w / track_w
     tracks[..., 1] *= full_h / track_h
@@ -286,25 +280,48 @@ def collect_candidate_observations(
     dtype = resolve_dtype(args.device, args.tracker_dtype)
     tracker = make_tracker(args.device, dtype, args.tracker_weights)
     observations = {name: {} for name in candidate_names}
+    image_tensor_cache: dict[str, torch.Tensor] = {}
+    fmap_cache: dict[str, torch.Tensor] = {}
+
+    def image_tensor(image_name: str) -> torch.Tensor:
+        cached = image_tensor_cache.get(image_name)
+        if cached is None:
+            cached = load_image_tensor(
+                image_paths_by_name[image_name],
+                track_size,
+            ).to(device=args.device, dtype=dtype)
+            image_tensor_cache[image_name] = cached
+        return cached
+
+    def image_fmap(image_name: str) -> torch.Tensor:
+        cached = fmap_cache.get(image_name)
+        if cached is None:
+            with torch.no_grad():
+                cached = tracker.process_images_to_fmaps(image_tensor(image_name)[None])[0]
+            fmap_cache[image_name] = cached
+        return cached
 
     for seed_number, anchor in enumerate(anchors, start=1):
-        seed_path = image_paths_by_name[anchor.image_name]
         print(
             f"[tracking] seed {seed_number}/{len(anchors)} {anchor.image_name}: "
             f"{len(anchor.keypoint_indices)} anchors"
         )
         if len(anchor.keypoint_indices) == 0:
             continue
+        seed_image = image_tensor(anchor.image_name)
+        seed_fmap = image_fmap(anchor.image_name)
 
         for start in range(0, len(candidate_names), args.candidate_batch_size):
             batch_names = candidate_names[start : start + args.candidate_batch_size]
-            batch_paths = [image_paths_by_name[name] for name in batch_names]
+            batch_images = [image_tensor(name) for name in batch_names]
+            batch_fmaps = [image_fmap(name) for name in batch_names]
             tracks, visibility = track_seed_to_candidates(
                 tracker,
-                seed_path,
-                batch_paths,
+                seed_image,
+                batch_images,
+                seed_fmap,
+                batch_fmaps,
                 anchor.points_xy_track,
-                track_size,
                 full_size,
                 args.device,
                 dtype,
@@ -345,14 +362,6 @@ def collect_candidate_observations(
     return observations
 
 
-COLMAP_PAIR_ID_MULTIPLIER = 2147483647
-
-
-def colmap_pair_id(image_id1: int, image_id2: int) -> int:
-    left, right = sorted((int(image_id1), int(image_id2)))
-    return COLMAP_PAIR_ID_MULTIPLIER * left + right
-
-
 def create_colmap_database(database_path: Path, colmap_bin: str) -> None:
     if database_path.exists():
         database_path.unlink()
@@ -380,32 +389,29 @@ def initialize_registration_database(
     database_path: Path,
     reconstruction: pycolmap.Reconstruction,
     seed_keypoints: dict[int, np.ndarray],
-    min_pair_matches: int,
     colmap_bin: str,
 ) -> dict:
-    """Create the reusable registration DB with the current seed model images."""
+    """Create the registration DB with seed images and keypoints only.
+
+    image_registrator uses the input COLMAP model as the registered seed
+    reconstruction. For all-at-once registration, the database only needs the
+    image/keypoint rows for seed images plus seed-candidate matches written
+    later. Recomputing seed-to-seed verified geometry is quadratic in the seed
+    count and unnecessary here.
+    """
     create_colmap_database(database_path, colmap_bin)
 
     cameras = list(reconstruction.cameras.values())
     if len(cameras) != 1:
         raise ValueError(f"Expected one shared camera, found {len(cameras)}")
-    camera = cameras[0]
-    camera_id = int(camera.camera_id)
+    camera_id = int(cameras[0].camera_id)
 
     seed_images = {int(image_id): image for image_id, image in reconstruction.images.items()}
-    seed_point3D_to_keypoint = {}
-    for image_id, image in seed_images.items():
-        seed_point3D_to_keypoint[image_id] = {
-            int(point.point3D_id): point2D_idx
-            for point2D_idx, point in enumerate(image.points2D)
-            if point.has_point3D()
-        }
 
-    verified_seed_pairs = 0
     database = pycolmap.Database()
     database.open(str(database_path))
     try:
-        database.write_camera(camera, use_camera_id=True)
+        database.write_camera(cameras[0], use_camera_id=True)
 
         for image_id, image in sorted(seed_images.items()):
             database.write_image(
@@ -413,56 +419,23 @@ def initialize_registration_database(
                 use_image_id=True,
             )
             database.write_keypoints(image_id, seed_keypoints[image_id].astype(np.float32))
-
-        options = pycolmap.TwoViewGeometryOptions()
-        options.min_num_inliers = min_pair_matches
-        options.compute_relative_pose = True
-
-        for left_pos, image_id1 in enumerate(sorted(seed_images)):
-            points1 = seed_point3D_to_keypoint[image_id1]
-            if not points1:
-                continue
-            for image_id2 in sorted(seed_images)[left_pos + 1 :]:
-                points2 = seed_point3D_to_keypoint[image_id2]
-                shared_point_ids = sorted(set(points1).intersection(points2))
-                if len(shared_point_ids) < min_pair_matches:
-                    continue
-                matches = np.asarray(
-                    [
-                        [points1[point3D_id], points2[point3D_id]]
-                        for point3D_id in shared_point_ids
-                    ],
-                    dtype=np.uint32,
-                )
-                database.write_matches(image_id1, image_id2, matches)
-                geometry = pycolmap.estimate_calibrated_two_view_geometry(
-                    camera,
-                    seed_keypoints[image_id1],
-                    camera,
-                    seed_keypoints[image_id2],
-                    matches,
-                    options,
-                )
-                if len(geometry.inlier_matches) < min_pair_matches:
-                    continue
-                database.write_two_view_geometry(image_id1, image_id2, geometry)
-                verified_seed_pairs += 1
     finally:
         database.close()
 
     return {
         "database_path": str(database_path),
         "seed_images": len(seed_images),
-        "verified_seed_pairs": verified_seed_pairs,
+        "verified_seed_pairs": 0,
+        "seed_seed_geometry_skipped": True,
     }
 
 
-def add_candidate_to_database(
+def add_candidates_to_database(
     database_path: Path,
     reconstruction: pycolmap.Reconstruction,
     seed_keypoints: dict[int, np.ndarray],
-    candidate_name: str,
-    candidate_observations: dict[int, CandidateObservation],
+    candidate_names: list[str],
+    candidate_observations_by_name: dict[str, dict[int, CandidateObservation]],
     min_pair_matches: int,
 ) -> dict:
     cameras = list(reconstruction.cameras.values())
@@ -473,195 +446,101 @@ def add_candidate_to_database(
 
     seed_images = {int(image_id): image for image_id, image in reconstruction.images.items()}
     seed_name_by_id = {int(image_id): image.name for image_id, image in seed_images.items()}
-    candidate_image_id = max(seed_images) + 1
+    next_candidate_image_id = max(seed_images) + 1
 
-    point_items = sorted(candidate_observations.items())
-    candidate_keypoints = np.asarray(
-        [obs.xy for _, obs in point_items], dtype=np.float32
-    ).reshape((-1, 2))
-    candidate_keypoint_index_by_point3D = {
-        point3D_id: index for index, (point3D_id, _) in enumerate(point_items)
-    }
+    options = pycolmap.TwoViewGeometryOptions()
+    options.min_num_inliers = min_pair_matches
+    options.compute_relative_pose = True
 
-    grouped_by_seed: dict[int, list[tuple[int, int]]] = {}
-    for point3D_id, observation in candidate_observations.items():
-        candidate_idx = candidate_keypoint_index_by_point3D[point3D_id]
-        grouped_by_seed.setdefault(observation.source_seed_image_id, []).append(
-            (observation.source_seed_keypoint_idx, candidate_idx)
-        )
-
-    verified_pairs = {}
-    attempted_pairs = 0
-    written_matches = 0
+    candidate_summaries = {}
+    verified_pair_inliers = {}
+    total_attempted_pairs = 0
+    total_verified_pairs = 0
+    total_written_matches = 0
 
     database = pycolmap.Database()
     database.open(str(database_path))
     try:
-        database.write_image(
-            pycolmap.Image(id=candidate_image_id, name=candidate_name, camera_id=camera_id),
-            use_image_id=True,
-        )
-        database.write_keypoints(candidate_image_id, candidate_keypoints)
+        for candidate_offset, candidate_name in enumerate(candidate_names):
+            candidate_image_id = next_candidate_image_id + candidate_offset
+            candidate_observations = candidate_observations_by_name.get(candidate_name, {})
+            point_items = sorted(candidate_observations.items())
+            candidate_keypoints = np.asarray(
+                [obs.xy for _, obs in point_items], dtype=np.float32
+            ).reshape((-1, 2))
+            candidate_keypoint_index_by_point3D = {
+                point3D_id: index for index, (point3D_id, _) in enumerate(point_items)
+            }
 
-        options = pycolmap.TwoViewGeometryOptions()
-        options.min_num_inliers = min_pair_matches
-        options.compute_relative_pose = True
+            database.write_image(
+                pycolmap.Image(
+                    id=candidate_image_id,
+                    name=candidate_name,
+                    camera_id=camera_id,
+                ),
+                use_image_id=True,
+            )
+            database.write_keypoints(candidate_image_id, candidate_keypoints)
 
-        for seed_image_id, pair_matches in grouped_by_seed.items():
-            if len(pair_matches) < min_pair_matches:
-                continue
-            attempted_pairs += 1
-            matches = np.asarray(pair_matches, dtype=np.uint32)
-            database.write_matches(seed_image_id, candidate_image_id, matches)
-            geometry = pycolmap.estimate_calibrated_two_view_geometry(
-                camera,
-                seed_keypoints[seed_image_id],
-                camera,
-                candidate_keypoints,
-                matches,
-                options,
-            )
-            if len(geometry.inlier_matches) < min_pair_matches:
-                continue
-            database.write_two_view_geometry(seed_image_id, candidate_image_id, geometry)
-            verified_pairs[(seed_name_by_id[seed_image_id], candidate_name)] = int(
-                len(geometry.inlier_matches)
-            )
-            written_matches += int(len(matches))
+            grouped_by_seed: dict[int, list[tuple[int, int]]] = {}
+            for point3D_id, observation in candidate_observations.items():
+                candidate_idx = candidate_keypoint_index_by_point3D[point3D_id]
+                grouped_by_seed.setdefault(observation.source_seed_image_id, []).append(
+                    (observation.source_seed_keypoint_idx, candidate_idx)
+                )
+
+            attempted_pairs = 0
+            verified_pairs = {}
+            written_matches = 0
+            for seed_image_id, pair_matches in grouped_by_seed.items():
+                if len(pair_matches) < min_pair_matches:
+                    continue
+                attempted_pairs += 1
+                matches = np.asarray(pair_matches, dtype=np.uint32)
+                database.write_matches(seed_image_id, candidate_image_id, matches)
+                geometry = pycolmap.estimate_calibrated_two_view_geometry(
+                    camera,
+                    seed_keypoints[seed_image_id],
+                    camera,
+                    candidate_keypoints,
+                    matches,
+                    options,
+                )
+                if len(geometry.inlier_matches) < min_pair_matches:
+                    continue
+                database.write_two_view_geometry(seed_image_id, candidate_image_id, geometry)
+                pair_key = f"{seed_name_by_id[seed_image_id]}__{candidate_name}"
+                verified_pairs[pair_key] = int(len(geometry.inlier_matches))
+                written_matches += int(len(matches))
+
+            candidate_summaries[candidate_name] = {
+                "candidate_image_id": int(candidate_image_id),
+                "observations": len(candidate_observations),
+                "attempted_pairs": attempted_pairs,
+                "verified_pairs": len(verified_pairs),
+                "verified_pair_inliers": verified_pairs,
+                "written_matches": written_matches,
+            }
+            verified_pair_inliers.update(verified_pairs)
+            total_attempted_pairs += attempted_pairs
+            total_verified_pairs += len(verified_pairs)
+            total_written_matches += written_matches
     finally:
         database.close()
 
     return {
         "database_path": str(database_path),
-        "candidate_image_id": int(candidate_image_id),
-        "candidate_images": 1,
-        "candidate_observations": {candidate_name: len(candidate_observations)},
-        "attempted_pairs": attempted_pairs,
-        "verified_pairs": len(verified_pairs),
-        "verified_pair_inliers": {
-            f"{seed}__{candidate}": count
-            for (seed, candidate), count in sorted(verified_pairs.items())
+        "candidate_images": len(candidate_names),
+        "candidate_observations": {
+            name: candidate_summaries[name]["observations"]
+            for name in candidate_names
         },
-        "written_matches": written_matches,
+        "attempted_pairs": total_attempted_pairs,
+        "verified_pairs": total_verified_pairs,
+        "verified_pair_inliers": verified_pair_inliers,
+        "written_matches": total_written_matches,
+        "candidates": candidate_summaries,
     }
-
-
-def point3D_to_keypoint_index(image: pycolmap.Image) -> dict[int, int]:
-    return {
-        int(point.point3D_id): point2D_idx
-        for point2D_idx, point in enumerate(image.points2D)
-        if point.has_point3D()
-    }
-
-
-def delete_pair_rows_for_image(database_path: Path, image_id: int) -> None:
-    with sqlite3.connect(database_path) as connection:
-        cursor = connection.execute("SELECT image_id FROM images WHERE image_id != ?", (image_id,))
-        pair_ids = [
-            (colmap_pair_id(image_id, row[0]),)
-            for row in cursor.fetchall()
-        ]
-        if pair_ids:
-            connection.executemany("DELETE FROM matches WHERE pair_id = ?", pair_ids)
-            connection.executemany("DELETE FROM two_view_geometries WHERE pair_id = ?", pair_ids)
-        connection.commit()
-
-
-def sync_accepted_seed_image_in_database(
-    database_path: Path,
-    reconstruction: pycolmap.Reconstruction,
-    seed_keypoints: dict[int, np.ndarray],
-    accepted_image_id: int,
-    min_pair_matches: int,
-) -> dict:
-    """Backfill DB seed-to-seed matches for a newly accepted registered image."""
-    if accepted_image_id not in reconstruction.images:
-        raise KeyError(f"Accepted image id {accepted_image_id} is missing from reconstruction")
-
-    cameras = list(reconstruction.cameras.values())
-    if len(cameras) != 1:
-        raise ValueError(f"Expected one shared camera, found {len(cameras)}")
-    camera = cameras[0]
-
-    seed_images = {
-        int(image_id): image
-        for image_id, image in reconstruction.images.items()
-        if image.registered
-    }
-    point_maps = {
-        image_id: point3D_to_keypoint_index(image)
-        for image_id, image in seed_images.items()
-    }
-
-    delete_pair_rows_for_image(database_path, accepted_image_id)
-    with sqlite3.connect(database_path) as connection:
-        connection.execute("DELETE FROM keypoints WHERE image_id = ?", (accepted_image_id,))
-        connection.commit()
-
-    verified_pairs = 0
-    written_matches = 0
-    database = pycolmap.Database()
-    database.open(str(database_path))
-    try:
-        database.write_keypoints(
-            accepted_image_id,
-            seed_keypoints[accepted_image_id].astype(np.float32),
-        )
-
-        options = pycolmap.TwoViewGeometryOptions()
-        options.min_num_inliers = min_pair_matches
-        options.compute_relative_pose = True
-
-        for other_image_id in sorted(seed_images):
-            if other_image_id == accepted_image_id:
-                continue
-
-            image_id1, image_id2 = sorted((accepted_image_id, other_image_id))
-            points1 = point_maps[image_id1]
-            points2 = point_maps[image_id2]
-            shared_point_ids = sorted(set(points1).intersection(points2))
-            if len(shared_point_ids) < min_pair_matches:
-                continue
-
-            matches = np.asarray(
-                [
-                    [points1[point3D_id], points2[point3D_id]]
-                    for point3D_id in shared_point_ids
-                ],
-                dtype=np.uint32,
-            )
-            database.write_matches(image_id1, image_id2, matches)
-            geometry = pycolmap.estimate_calibrated_two_view_geometry(
-                camera,
-                seed_keypoints[image_id1],
-                camera,
-                seed_keypoints[image_id2],
-                matches,
-                options,
-            )
-            if len(geometry.inlier_matches) < min_pair_matches:
-                continue
-            database.write_two_view_geometry(image_id1, image_id2, geometry)
-            verified_pairs += 1
-            written_matches += int(len(matches))
-    finally:
-        database.close()
-
-    return {
-        "accepted_image_id": int(accepted_image_id),
-        "registered_seed_images": len(seed_images),
-        "verified_pairs": verified_pairs,
-        "written_matches": written_matches,
-    }
-
-
-def remove_candidate_from_database(database_path: Path, candidate_image_id: int) -> None:
-    delete_pair_rows_for_image(database_path, candidate_image_id)
-    with sqlite3.connect(database_path) as connection:
-        connection.execute("DELETE FROM descriptors WHERE image_id = ?", (candidate_image_id,))
-        connection.execute("DELETE FROM keypoints WHERE image_id = ?", (candidate_image_id,))
-        connection.execute("DELETE FROM images WHERE image_id = ?", (candidate_image_id,))
-        connection.commit()
 
 
 def run_command(command: list[str], log_path: Path) -> None:
@@ -715,9 +594,28 @@ def registration_command(
         "--Mapper.min_num_matches",
         str(args.min_pair_matches),
     ]
-    # COLMAP 3.10 does not expose Mapper.image_list_path for image_registrator.
-    # Keep only the current unregistered candidate in the reusable DB.
     return command
+
+
+def bundle_adjuster_command(
+    args: argparse.Namespace,
+    input_model: Path,
+    output_model: Path,
+) -> list[str]:
+    return [
+        args.colmap_bin,
+        "bundle_adjuster",
+        "--input_path",
+        str(input_model),
+        "--output_path",
+        str(output_model),
+        "--BundleAdjustment.refine_focal_length",
+        "0",
+        "--BundleAdjustment.refine_principal_point",
+        "0",
+        "--BundleAdjustment.refine_extra_params",
+        "0",
+    ]
 
 
 def point_reprojection_error(
@@ -830,7 +728,7 @@ def is_candidate_reliable(stats: dict, candidate_name: str, args: argparse.Names
     return mean_error is not None and mean_error <= args.max_reliable_error
 
 
-def run_sequential_registration(
+def run_all_at_once_registration(
     args: argparse.Namespace,
     seed_model: Path,
     image_paths_by_name: dict[str, Path],
@@ -843,180 +741,131 @@ def run_sequential_registration(
     original_seed_names = {
         image.name for image in original_seed.images.values() if image.registered
     }
-    branch_dir = args.out_dir / "sequential"
+    branch_dir = args.out_dir / "all_at_once"
     branch_dir.mkdir(parents=True, exist_ok=True)
-    current_model = branch_dir / "current_model"
-    scratch_model = branch_dir / "scratch_model"
+    final_model = branch_dir / "final_model"
+    registered_model = branch_dir / "registered_model"
     database_path = branch_dir / "registration.db"
     log_path = branch_dir / "image_registrator.log"
+    ba_log_path = branch_dir / "bundle_adjuster.log"
 
-    if current_model.exists():
-        shutil.rmtree(current_model)
-    if scratch_model.exists():
-        shutil.rmtree(scratch_model)
-    shutil.copytree(seed_model, current_model)
+    if final_model.exists():
+        shutil.rmtree(final_model)
+    if registered_model.exists():
+        shutil.rmtree(registered_model)
+    final_model.mkdir(parents=True, exist_ok=True)
+    if args.run_global_ba:
+        registered_model.mkdir(parents=True, exist_ok=True)
 
-    initial_reconstruction = pycolmap.Reconstruction(str(current_model))
-    initial_seed_keypoints = seed_keypoints_by_image(initial_reconstruction)
+    seed_keypoints = seed_keypoints_by_image(original_seed)
     database_summary = initialize_registration_database(
         database_path,
-        initial_reconstruction,
-        initial_seed_keypoints,
-        args.min_pair_matches,
+        original_seed,
+        seed_keypoints,
         args.colmap_bin,
     )
     print(
-        "[sequential] initialized reusable database with "
+        "[all-at-once] initialized database with "
         f"{database_summary['seed_images']} seed images"
     )
 
+    anchors = build_anchor_sets(
+        original_seed,
+        image_paths_by_name,
+        full_size,
+        track_size,
+        args.anchors_per_seed,
+        rng,
+    )
+    print(f"[all-at-once] using {len(anchors)} anchor images from seed model")
+
+    observations = collect_candidate_observations(
+        original_seed,
+        image_paths_by_name,
+        candidate_names,
+        anchors,
+        track_size,
+        full_size,
+        args,
+    )
+    candidate_db_summary = add_candidates_to_database(
+        database_path,
+        original_seed,
+        seed_keypoints,
+        candidate_names,
+        observations,
+        args.min_pair_matches,
+    )
+    print(
+        "[all-at-once] wrote "
+        f"{candidate_db_summary['candidate_images']} candidate images and "
+        f"{candidate_db_summary['verified_pairs']} verified seed-candidate pairs"
+    )
+
+    run_command(
+        registration_command(
+            args,
+            database_path,
+            seed_model,
+            registered_model if args.run_global_ba else final_model,
+            fix_existing_frames=not args.modify_existing_frames,
+        ),
+        log_path,
+    )
+    if args.run_global_ba:
+        run_command(
+            bundle_adjuster_command(
+                args,
+                registered_model,
+                final_model,
+            ),
+            ba_log_path,
+        )
+
+    final_stats = model_stats(final_model, original_seed_names, set(candidate_names), original_seed)
     accepted = []
     rejected = []
     attempts = []
-
-    for candidate_index, candidate_name in enumerate(candidate_names, start=1):
-        print(
-            f"[sequential] candidate {candidate_index}/{len(candidate_names)} "
-            f"{candidate_name}"
-        )
-
-        current_reconstruction = pycolmap.Reconstruction(str(current_model))
-        seed_keypoints = seed_keypoints_by_image(current_reconstruction)
-        anchors = build_anchor_sets(
-            current_reconstruction,
-            image_paths_by_name,
-            full_size,
-            track_size,
-            args.anchors_per_seed,
-            rng,
-        )
-        anchors = select_anchor_sets(anchors, args.sequential_anchor_images)
-        print(
-            f"[sequential]   using {len(anchors)} anchor images from current model"
-        )
-
-        observations = collect_candidate_observations(
-            current_reconstruction,
-            image_paths_by_name,
-            [candidate_name],
-            anchors,
-            track_size,
-            full_size,
-            args,
-        )
-        observation_count = len(observations[candidate_name])
-        print(f"[sequential]   candidate observations: {observation_count}")
-        if observation_count < args.abs_pose_min_num_inliers:
+    for candidate_name in candidate_names:
+        candidate_db = candidate_db_summary["candidates"][candidate_name]
+        image_stats = final_stats["images"].get(candidate_name)
+        registered = bool(image_stats and image_stats["registered"])
+        accepted_candidate = is_candidate_reliable(final_stats, candidate_name, args)
+        if accepted_candidate:
+            reason = "accepted"
+            accepted.append(candidate_name)
+        else:
             rejected.append(candidate_name)
-            attempts.append(
-                {
-                    "candidate": candidate_name,
-                    "accepted": False,
-                    "reason": "too_few_observations",
-                    "observations": observation_count,
-                }
-            )
-            continue
-
-        db_summary = add_candidate_to_database(
-            database_path,
-            current_reconstruction,
-            seed_keypoints,
-            candidate_name,
-            observations[candidate_name],
-            args.min_pair_matches,
-        )
-        if db_summary["verified_pairs"] == 0:
-            remove_candidate_from_database(database_path, db_summary["candidate_image_id"])
-            rejected.append(candidate_name)
-            attempts.append(
-                {
-                    "candidate": candidate_name,
-                    "accepted": False,
-                    "reason": "no_verified_pairs",
-                    "observations": observation_count,
-                    "database": db_summary,
-                }
-            )
-            continue
-
-        if scratch_model.exists():
-            shutil.rmtree(scratch_model)
-        scratch_model.mkdir(parents=True, exist_ok=True)
-        try:
-            run_command(
-                registration_command(
-                    args,
-                    database_path,
-                    current_model,
-                    scratch_model,
-                    fix_existing_frames=True,
-                ),
-                log_path,
-            )
-        except RuntimeError as error:
-            remove_candidate_from_database(database_path, db_summary["candidate_image_id"])
-            rejected.append(candidate_name)
-            attempts.append(
-                {
-                    "candidate": candidate_name,
-                    "accepted": False,
-                    "reason": "image_registrator_failed",
-                    "observations": observation_count,
-                    "error": str(error),
-                    "database": db_summary,
-                }
-            )
-            continue
-
-        candidate_stats = model_stats(
-            scratch_model, original_seed_names, {candidate_name}, original_seed
-        )
-        accepted_candidate = is_candidate_reliable(candidate_stats, candidate_name, args)
+            if not registered and candidate_db["observations"] < args.abs_pose_min_num_inliers:
+                reason = "too_few_observations"
+            elif not registered and candidate_db["verified_pairs"] == 0:
+                reason = "no_verified_pairs"
+            elif not registered:
+                reason = "not_registered"
+            else:
+                reason = "failed_reliability"
         attempts.append(
             {
                 "candidate": candidate_name,
                 "accepted": accepted_candidate,
-                "reason": "accepted" if accepted_candidate else "failed_reliability",
-                "observations": observation_count,
-                "database": db_summary,
-                "stats": candidate_stats["images"].get(candidate_name),
+                "reason": reason,
+                "observations": candidate_db["observations"],
+                "database": candidate_db,
+                "stats": image_stats,
             }
         )
-        if accepted_candidate:
-            accepted.append(candidate_name)
-            if current_model.exists():
-                shutil.rmtree(current_model)
-            shutil.move(str(scratch_model), str(current_model))
-            promoted_reconstruction = pycolmap.Reconstruction(str(current_model))
-            promoted_seed_keypoints = seed_keypoints_by_image(promoted_reconstruction)
-            promotion_summary = sync_accepted_seed_image_in_database(
-                database_path,
-                promoted_reconstruction,
-                promoted_seed_keypoints,
-                db_summary["candidate_image_id"],
-                args.min_pair_matches,
-            )
-            attempts[-1]["database_promotion"] = promotion_summary
-            print(f"[sequential]   accepted {candidate_name}")
-        else:
-            remove_candidate_from_database(database_path, db_summary["candidate_image_id"])
-            rejected.append(candidate_name)
-            print(f"[sequential]   rejected {candidate_name}")
 
-    final_model = branch_dir / "final_model"
-    if final_model.exists():
-        shutil.rmtree(final_model)
-    shutil.copytree(current_model, final_model)
-    final_stats = model_stats(final_model, original_seed_names, set(candidate_names), original_seed)
-    if scratch_model.exists():
-        shutil.rmtree(scratch_model)
-    if current_model.exists():
-        shutil.rmtree(current_model)
     return {
-        "mode": "sequential",
+        "mode": "all_at_once",
         "final_model": str(final_model),
-        "database": database_summary,
+        "registered_model": str(registered_model) if args.run_global_ba else str(final_model),
+        "modify_existing_frames": bool(args.modify_existing_frames),
+        "fix_existing_frames": not bool(args.modify_existing_frames),
+        "run_global_ba": bool(args.run_global_ba),
+        "database": {
+            **database_summary,
+            "candidates": candidate_db_summary,
+        },
         "accepted": accepted,
         "rejected": rejected,
         "attempts": attempts,
@@ -1067,7 +916,7 @@ def main() -> None:
     print(f"[setup] candidate images: {len(candidate_names)}")
     print(f"[setup] full size: {first_size}, tracking size: {track_size}")
 
-    report = run_sequential_registration(
+    report = run_all_at_once_registration(
         args,
         args.seed_model,
         image_paths_by_name,
@@ -1076,10 +925,11 @@ def main() -> None:
         track_size,
         rng,
     )
-    write_json(args.out_dir / "sequential_registration_report.json", report)
+    report_path = args.out_dir / "all_at_once_registration_report.json"
+    write_json(report_path, report)
     print(
-        "[done] sequential report written to "
-        f"{args.out_dir / 'sequential_registration_report.json'}"
+        "[done] all-at-once report written to "
+        f"{report_path}"
     )
     print(
         f"[done] accepted {len(report['accepted'])} / {len(candidate_names)} candidates"
