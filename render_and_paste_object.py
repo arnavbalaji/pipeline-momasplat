@@ -22,9 +22,6 @@ Usage:
         --out_dir /path/to/output [--fps 5] [--save_frames]
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-
 import argparse
 import os
 
@@ -33,6 +30,10 @@ import imageio
 import numpy as np
 import wandb
 from tqdm import tqdm
+
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 
 from processing_utils.object_render_utils import (
     load_runner,

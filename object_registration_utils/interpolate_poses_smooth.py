@@ -28,12 +28,13 @@ Calibrated defaults for 27th_feb_exp3 object datasets:
   --se3_rot_weight   1.0   (balances translation & rotation at this scale)
 """
 
-import sys
 import argparse
 import json
 import numpy as np
 
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat")
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths(include_repo_root=True)
 
 from examples.datasets.colmap import Parser
 from interpolation_utils import (

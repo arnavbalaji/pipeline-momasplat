@@ -23,9 +23,6 @@ Usage:
         --demo_names demo_0 demo_1 --orbit_angle 30
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-
 import json
 import os
 
@@ -33,6 +30,10 @@ import numpy as np
 import torch
 import wandb
 from PIL import Image
+
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 from tqdm import tqdm
 from nerfbaselines import load_checkpoint
 
