@@ -2,7 +2,7 @@ import os
 import time
 import argparse
 
-from pipeline_utils import load_config, run_command, get_video_longside
+from pipeline_utils import load_config, run_command, get_video_longside, repo_path
 
 
 def _write_summary(path, records):
@@ -122,7 +122,7 @@ def main():
     elif 'colmap' not in skip:
         # Optional center-crop: produces merged_cropped.mp4 used in place of merged.mp4
         if center_crop_colmap:
-            crop_script = os.path.join(os.path.dirname(__file__), "center_crop_video.py")
+            crop_script = repo_path("center_crop_video.py")
             run_step(
                 "center_crop",
                 f"python3 {crop_script} "
@@ -131,7 +131,8 @@ def main():
                 log_file=os.path.join(log_dir, "04a_center_crop.log"),
                 env_name=env_cfg['colmap_env'],
                 work_dir=input_dir,
-                cuda_visible=env_cfg['cuda_devices']
+                cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
         demo_script_path = os.path.join(epic_code_dir, "demo", "demo.py")
@@ -164,7 +165,8 @@ def main():
             log_file=os.path.join(log_dir, "04_scene_colmap.log"),
             env_name=env_cfg['colmap_env'],
             work_dir=epic_code_dir,
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # -------------------------------------------------------------------------
@@ -199,7 +201,8 @@ def main():
             env_name=env_cfg['nerf_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env_vars=extra_vars
+            extra_env_vars=extra_vars,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # -------------------------------------------------------------------------
@@ -207,8 +210,16 @@ def main():
     # -------------------------------------------------------------------------
     if 'interpolation' not in skip:
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
+        interpolation_script = os.path.abspath(
+            data_cfg.get(
+                'interpolation_script_path',
+                repo_path("third_party", "object-gsplat", "interpolate_frames_with_outlier_detection.py"),
+            )
+        )
+        if not os.path.exists(interpolation_script):
+            raise ValueError(f"Config error: interpolation script does not exist: {interpolation_script}")
         interpolation_cmd = (
-            f"python3 /data/sateesh/3D-moma/gsplat/interpolate_frames_with_outlier_detection.py "
+            f"python3 {interpolation_script} "
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "
@@ -221,7 +232,8 @@ def main():
             env_name=env_cfg['interp_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env_vars=extra_vars
+            extra_env_vars=extra_vars,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
 
