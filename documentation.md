@@ -76,6 +76,8 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Output**: Filtered images, aligned COLMAP, gsplat checkpoint, interpolated poses
 - **Usage**: `python run_object_gsplat.py --config config_sim3.yaml`
 - **Key params**: `object_index`, `iou_threshold`, `skip` (filter|crop|vggt|sim3|gsplat|interpolation)
+- **Tight object crop**: set `params.bbox_crop: true` to crop each pure-white masked image to its exact foreground bounding square before FastVGGT. The exported COLMAP model is mapped back to the original image dimensions and uses one camera per image. Crop metadata is saved as `crop_transforms.json`. This mode is mutually exclusive with `center_crop`, `square_crop`, and `rect_crop`.
+- **COLMAP-triangulated points**: set `params.triangulate_tracks: true` together with `params.use_ba: true`. FastVGGT supplies only the initial poses/intrinsics; feature selection is strictly 2D, COLMAP triangulates a new sparse cloud from multiview tracks, and joint BA refines the cameras and points. The compatible final model remains `sparse_ba/`; diagnostics and the COLMAP track database are saved under `track_triangulation/` and `triangulation_stats.json`.
 
 **`render_object_train_set.py`** - Verify object reconstruction
 - **Modes**: Orbit (camera moves) / Turntable (`--turntable`, object rotates)
@@ -250,7 +252,7 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 
 ### `pipeline_utils.py`
 - `load_config(path)` - Load YAML with inheritance
-- `run_command(cmd, env_name, work_dir, ...)` - Run in conda env with CUDA control
+- `run_command(cmd, env_name, work_dir, ...)` - Run in a named conda env with optional `env.conda_bin` override and CUDA control
 
 ### `processing_utils/scene_render_utils.py`
 - `load_colmap_cameras()`, `make_camera()`, `render_frame()`
@@ -284,16 +286,23 @@ data:
   colmap_dir_name: scene_colmap
 
 env:
+  conda_bin: /data-local/arvinds/miniconda3/bin/conda  # optional; falls back to `conda` from PATH
   colmap_env: epic_fields
   nerf_env: wg
   gsplat_env: wg
-  cuda_devices: "0"
+  gsam_repo_dir: /data-local/arvinds/Grounded-SAM-2     # segmentation runner only
+  sam2_repo_dir: /data-local/arvinds/sam2               # segmentation runner only
+  cuda_devices: "7"
 
 params:
   method: wild-gaussians
   skip: ""  # comma/space separated
   object_indices: [0, 1]
 ```
+
+`env.cuda_devices` uses physical GPU IDs for `CUDA_VISIBLE_DEVICES`. When a child process only sees masked GPUs, internal CLI GPU flags are remapped to visible-local IDs. Example: `cuda_devices: "7"` launches subprocesses with `CUDA_VISIBLE_DEVICES=7`, and SAM2 receives `--gpu_ids 0`. `cuda_devices: "7,3"` maps to `CUDA_VISIBLE_DEVICES=7,3` and `--gpu_ids 0 1`.
+
+Repo-owned helper scripts such as `data/pack_rgba_parallel.py`, `data/invert_masks_parallel.py`, and `segmentation_utils/sam2_sanity_check.py` now resolve relative to this checkout. External GSAM and SAM2 scripts must come from `env.gsam_repo_dir` / `env.sam2_repo_dir` or explicit script-path overrides in the config.
 
 ---
 
