@@ -26,12 +26,11 @@ import numpy as np
 import pycolmap
 import plotly.graph_objects as go
 import trimesh
-import random
 
 
 # ---------------------- COLMAP LOADING ---------------------- #
 
-def load_reconstruction(model_path: str) -> pycolmap.Reconstruction:
+def load_reconstruction(model_path: str):
     """
     Load a COLMAP reconstruction from a directory containing
     cameras.{bin,txt}, images.{bin,txt}, points3D.{bin,txt}.
@@ -39,18 +38,32 @@ def load_reconstruction(model_path: str) -> pycolmap.Reconstruction:
     if not os.path.isdir(model_path):
         raise FileNotFoundError(f"Model path does not exist or is not a directory: {model_path}")
 
-    # pycolmap will auto-detect binary vs text
-    rec = pycolmap.Reconstruction(model_path)
-    if len(rec.images) == 0 or len(rec.points3D) == 0:
+    if hasattr(pycolmap, "Reconstruction"):
+        # Modern pycolmap auto-detects binary vs text.
+        rec = pycolmap.Reconstruction(model_path)
+    else:
+        # gsplat_pt23cu121 uses the legacy pycolmap SceneManager API.
+        rec = pycolmap.SceneManager(model_path)
+        rec.load()
+
+    image_count = len(rec.images)
+    point_count = len(rec.points3D)
+    if image_count == 0 or point_count == 0:
         print(
             f"Warning: reconstruction at {model_path} has "
-            f"{len(rec.images)} images and {len(rec.points3D)} points."
+            f"{image_count} images and {point_count} points."
         )
     return rec
 
 
-def get_points_array(reconstruction: pycolmap.Reconstruction):
+def get_points_array(reconstruction):
     """Return N×3 positions and N×3 uint8 colors for points3D."""
+    if hasattr(reconstruction, "point3D_colors"):
+        return (
+            np.asarray(reconstruction.points3D, dtype=float),
+            np.asarray(reconstruction.point3D_colors, dtype=np.uint8),
+        )
+
     if len(reconstruction.points3D) == 0:
         return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=np.uint8)
 
@@ -64,7 +77,7 @@ def get_points_array(reconstruction: pycolmap.Reconstruction):
     return pts, cols
 
 
-def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
+def camera_center_from_image(image) -> np.ndarray:
     """
     Compute camera center in world coordinates from a pycolmap Image.
 
@@ -74,6 +87,9 @@ def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
     Camera center in world frame:
         C_w = -R_cw^T * t_cw
     """
+    if hasattr(image, "C"):
+        return np.asarray(image.C(), dtype=float)
+
     T_cw = image.cam_from_world.matrix()  # 4x4
     R_cw = T_cw[:3, :3]
     t_cw = T_cw[:3, 3]
@@ -81,7 +97,7 @@ def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
     return C_w
 
 
-def get_camera_centers(reconstruction: pycolmap.Reconstruction):
+def get_camera_centers(reconstruction):
     """
     Return M×3 array of camera centers and a list of corresponding image names.
 
@@ -103,33 +119,33 @@ def get_camera_centers(reconstruction: pycolmap.Reconstruction):
     centers = np.stack(centers, axis=0)
     return centers, names
 
-def get_camera_centers_and_rotations(reconstruction: pycolmap.Reconstruction, max_index: int = 140, min_index = 100):
+def get_camera_centers_and_rotations(reconstruction):
     """
     Return:
       - centers: (M, 3) camera centers in world frame
       - rots_cw: (M, 3, 3) rotation matrices R_cw (world -> camera)
       - names:   list of image names
+
+    Cameras are returned for every image in the COLMAP reconstruction, sorted
+    by COLMAP image_id. This is the exact camera set and order stored in the
+    model outputs.
     """
     centers = []
     rots_cw = []
     names = []
- #   import pdb; pdb.set_trace()
 
     for image_id in sorted(reconstruction.images.keys()):
         image = reconstruction.images[image_id]
-        image_name = reconstruction.images[image_id].name
-        if "frame" in image_name:
-            idx=  int(image_name.split("frame_")[-1].split(".")[0])
-        else:
-            idx= int(image_name.split(".")[0])
-        if idx > max_index or idx < min_index:
-            continue
-        print("Including image:", image_name)
+        print("Including image:", image.name)
 
-        T_cw = image.cam_from_world.matrix()  # 4x4
-        R_cw = T_cw[:3, :3]
-        t_cw = T_cw[:3, 3]
-        C_w = -R_cw.T @ t_cw  # same as camera_center_from_image
+        if hasattr(image, "R"):
+            R_cw = np.asarray(image.R(), dtype=float)
+            C_w = np.asarray(image.C(), dtype=float)
+        else:
+            T_cw = image.cam_from_world.matrix()  # 4x4
+            R_cw = T_cw[:3, :3]
+            t_cw = T_cw[:3, 3]
+            C_w = -R_cw.T @ t_cw  # same as camera_center_from_image
         centers.append(C_w)
         rots_cw.append(R_cw)
         names.append(image.name)
@@ -417,28 +433,6 @@ def make_figure(
     # --- Scene cameras: frustums + centers ---
     if have_scene_cams:
         if frustum_len is not None and cam_rots_scene_cw is not None:
-            if extra_cam_names is not None and len(extra_cam_names) > 0:
-                cam_centers_scene = [
-                    cam for index, cam in enumerate(cam_centers_scene)
-                    if cam_names_scene[index] in extra_cam_names
-                ]
-                cam_rots_scene_cw = [
-                    rot for index, rot in enumerate(cam_rots_scene_cw)
-                    if cam_names_scene[index] in extra_cam_names
-                ]
-                cam_names_scene = [
-                    name for name in cam_names_scene if name in extra_cam_names
-                ]
-            else:
-                import random
-                indices = random.sample(
-                    range(cam_centers_scene.shape[0]),
-                    min(100, cam_centers_scene.shape[0]),
-                )
-                cam_centers_scene = cam_centers_scene[indices]
-                cam_rots_scene_cw = cam_rots_scene_cw[indices]
-                cam_names_scene = [cam_names_scene[i] for i in indices]
-
             cam_centers_scene = np.array(cam_centers_scene)
             cam_rots_scene_cw = np.array(cam_rots_scene_cw)
             add_frustums(
@@ -448,8 +442,7 @@ def make_figure(
                 "Scene Camera Frustums",
             )
 
-        cam_values = np.arange(cam_centers_scene.shape[0])  # color by index
-        #import pdb; pdb.set_trace()
+        cam_values = np.arange(cam_centers_scene.shape[0])
         cam_trace = go.Scatter3d(
             x=cam_centers_scene[:, 0],
             y=cam_centers_scene[:, 1],
@@ -461,7 +454,7 @@ def make_figure(
                 opacity=1.0,
                 color=cam_values,
                 colorscale="Viridis",
-                colorbar=dict(title="Scene camera index"),
+                colorbar=dict(title="Camera order"),
                 symbol="diamond",
             ),
             text=cam_names_scene,
@@ -577,18 +570,12 @@ def main():
         default=None,
         help="Optional extra cameras .npz (expects 'centers', 'rots_cw', optional 'names').",
     )
-    parser.add_argument(
-        "--max_index",
-        type=int,
-        default=1000,
-        help="Maximum number of scene cameras to plot (for large scenes).",
-    )
     args = parser.parse_args()
 
     rec = load_reconstruction(args.model_path)
 
     points_xyz, points_rgb = get_points_array(rec)
-    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec, args.max_index)
+    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec)
 
 
     extra_xyz, extra_rgb = load_extra_pcd(args.extra_pcd) if args.extra_pcd else (None, None)
