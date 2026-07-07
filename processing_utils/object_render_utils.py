@@ -8,19 +8,26 @@ and wandb logging helpers.
 Used by: render_object_train_set.py, render_and_paste_object.py, test_object_gsplat.py
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-
 import os
+import shutil
+import subprocess
+import tempfile
+import importlib.util
+from pathlib import Path
 
 import cv2
-import imageio
 import numpy as np
 import torch
 from PIL import Image
 
-from simple_trainer import Runner, Config
+try:
+    import imageio
+except ImportError:
+    imageio = None
 
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 
 # ---------------------------------------------------------------------------
 # Runner / intrinsics
@@ -28,6 +35,20 @@ from simple_trainer import Runner, Config
 
 def load_runner(ckpt_path, data_dir, result_dir):
     """Build Runner and load splat weights from checkpoint."""
+    trainer_file = os.environ.get("GSPLAT_TRAINER_FILE")
+    if trainer_file is None:
+        trainer_file = Path(__file__).resolve().parents[1] / "third_party" / "object-gsplat" / "examples" / "simple_trainer.py"
+    else:
+        trainer_file = Path(trainer_file)
+
+    spec = importlib.util.spec_from_file_location("codex_object_gsplat_simple_trainer", trainer_file)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load trainer module from {trainer_file}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    Runner = module.Runner
+    Config = module.Config
+
     cfg = Config()
     cfg.ckpt = [ckpt_path]
     cfg.data_dir = data_dir
@@ -290,6 +311,112 @@ def turntable_poses(pose44, n_frames, look_at, orbit_axis, full_360=False, half_
     return poses
 
 
+def compute_canonical_orbit_frame(camtoworlds, radius_scale=1.0, radius_override=None,
+                                  radius_percentile=75.0):
+    """Derive a shared canonical orbit frame from a set of training poses.
+
+    Returns a dict containing:
+        look_at: (3,) orbit center
+        orbit_axis: (3,) unit axis normal to camera plane
+        radius: scalar orbit radius
+        basis_u: (3,) unit equatorial basis vector
+        basis_v: (3,) unit equatorial basis vector
+    """
+    look_at = compute_look_at_point(camtoworlds)
+    orbit_axis = compute_orbit_axis(camtoworlds)
+
+    positions = camtoworlds[:, :3, 3]
+    rel = positions - look_at[None, :]
+    rel_equator = rel - np.outer(rel @ orbit_axis, orbit_axis)
+    equator_norms = np.linalg.norm(rel_equator, axis=1)
+
+    valid = equator_norms > 1e-6
+    if np.any(valid):
+        basis_u = rel_equator[valid].mean(axis=0)
+        if np.linalg.norm(basis_u) <= 1e-6:
+            basis_u = rel_equator[np.argmax(equator_norms)]
+    else:
+        avg_forward = camtoworlds[:, :3, 2].mean(axis=0)
+        basis_u = np.cross(orbit_axis, avg_forward)
+        if np.linalg.norm(basis_u) <= 1e-6:
+            basis_u = np.cross(orbit_axis, np.array([1.0, 0.0, 0.0]))
+            if np.linalg.norm(basis_u) <= 1e-6:
+                basis_u = np.cross(orbit_axis, np.array([0.0, 1.0, 0.0]))
+    basis_u = basis_u / np.linalg.norm(basis_u)
+    basis_v = np.cross(orbit_axis, basis_u)
+    basis_v = basis_v / np.linalg.norm(basis_v)
+
+    distances = np.linalg.norm(rel, axis=1)
+    auto_radius = np.percentile(distances, radius_percentile) * radius_scale
+    radius = float(radius_override) if radius_override is not None else float(auto_radius)
+
+    return {
+        "look_at": look_at,
+        "orbit_axis": orbit_axis,
+        "radius": radius,
+        "basis_u": basis_u,
+        "basis_v": basis_v,
+    }
+
+
+def canonical_orbit_ring_poses(look_at, orbit_axis, radius, basis_u, basis_v,
+                               latitude_deg, n_frames):
+    """Generate one full 360-degree orbit ring at a fixed latitude."""
+    poses = []
+    latitude_rad = np.deg2rad(latitude_deg)
+    angles = np.linspace(0.0, 2.0 * np.pi, n_frames, endpoint=False)
+
+    for angle in angles:
+        equator_dir = np.cos(angle) * basis_u + np.sin(angle) * basis_v
+        eye_dir = np.cos(latitude_rad) * equator_dir + np.sin(latitude_rad) * orbit_axis
+        eye_dir = eye_dir / np.linalg.norm(eye_dir)
+        eye = look_at + radius * eye_dir
+
+        up_hint = orbit_axis
+        if abs(np.dot(eye_dir, up_hint)) > 0.98:
+            up_hint = basis_v
+        new_R = look_at_c2w(eye, look_at, up_hint)
+
+        p = np.zeros((3, 4))
+        p[:, :3] = new_R
+        p[:, 3] = eye
+        poses.append(p)
+    return poses
+
+
+def canonical_turntable_poses(camtoworlds, latitudes_deg, frames_per_latitude,
+                              radius_scale=1.0, radius_override=None,
+                              radius_percentile=75.0, output_stem=None):
+    """Build a concatenated canonical multi-latitude orbit sequence."""
+    orbit_frame = compute_canonical_orbit_frame(
+        camtoworlds,
+        radius_scale=radius_scale,
+        radius_override=radius_override,
+        radius_percentile=radius_percentile,
+    )
+
+    poses = []
+    for latitude_deg in latitudes_deg:
+        poses.extend(canonical_orbit_ring_poses(
+            orbit_frame["look_at"],
+            orbit_frame["orbit_axis"],
+            orbit_frame["radius"],
+            orbit_frame["basis_u"],
+            orbit_frame["basis_v"],
+            latitude_deg,
+            frames_per_latitude,
+        ))
+
+    if output_stem is None:
+        lat_tokens = "_".join(
+            f"lat{int(lat) if float(lat).is_integer() else str(lat).replace('.', 'p')}"
+            for lat in latitudes_deg
+        )
+        output_stem = f"canonical_{lat_tokens}"
+
+    return poses, output_stem, orbit_frame
+
+
 def offset_poses(pose, n_frames, horiz_diameter, vert_diameter):
     """Translate camera along image right / up axes in a sinusoidal loop.
 
@@ -333,19 +460,80 @@ def make_collage_frame(left_rgb, right_rgb, border=50, border_color=(200, 200, 2
 
 
 def save_mp4_and_frames(frames_pil, out_dir, stem, suffix, save_frames, fps=5):
-    """Write list of PIL Images to MP4 (cv2 VideoWriter) and optionally save individual PNGs."""
-    mp4_path = os.path.join(out_dir, f"{stem}_{suffix}.mp4")
-    w, h = frames_pil[0].size
-    writer = cv2.VideoWriter(mp4_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-    for frame in frames_pil:
-        writer.write(np.array(frame)[:, :, ::-1])  # RGB -> BGR
-    writer.release()
+    """Write list of PIL Images to video and optionally save individual PNGs.
+
+    Prefers ffmpeg WebM output for broad playback compatibility and falls back
+    to H.264 MP4 if no supported WebM encoder is available.
+    """
+    out_path = os.path.join(out_dir, f"{stem}_{suffix}.webm")
+    mp4_fallback_path = os.path.join(out_dir, f"{stem}_{suffix}.mp4")
+    frames_dir = os.path.join(out_dir, f"{stem}_{suffix}_frames")
+
     if save_frames:
-        frames_dir = os.path.join(out_dir, f"{stem}_{suffix}_frames")
         os.makedirs(frames_dir, exist_ok=True)
-        for j, frame in enumerate(frames_pil):
-            frame.save(os.path.join(frames_dir, f"{j:04d}.png"))
-    return mp4_path
+        frame_paths = [os.path.join(frames_dir, f"{j:04d}.png") for j in range(len(frames_pil))]
+        for frame, frame_path in zip(frames_pil, frame_paths):
+            frame.save(frame_path)
+        ffmpeg_frames_dir = frames_dir
+    else:
+        ffmpeg_frames_dir = tempfile.mkdtemp(prefix=f"{stem}_{suffix}_", dir=out_dir)
+        frame_paths = [os.path.join(ffmpeg_frames_dir, f"{j:04d}.png") for j in range(len(frames_pil))]
+        for frame, frame_path in zip(frames_pil, frame_paths):
+            frame.save(frame_path)
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    try:
+        if ffmpeg_path is None:
+            raise FileNotFoundError("ffmpeg not found")
+        encoders = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-encoders"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        encoder = None
+        ext = ".webm"
+        extra_args = ["-pix_fmt", "yuv420p", "-b:v", "0"]
+        for candidate in ("libvpx-vp9", "libvpx"):
+            if candidate in encoders:
+                encoder = candidate
+                break
+        if encoder is None:
+            for candidate in ("libx264", "libopenh264"):
+                if candidate in encoders:
+                    encoder = candidate
+                    ext = ".mp4"
+                    extra_args = ["-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+                    break
+        if encoder is None:
+            raise FileNotFoundError("no supported ffmpeg video encoder found")
+        out_path = os.path.join(out_dir, f"{stem}_{suffix}{ext}")
+        subprocess.run(
+            [
+                ffmpeg_path,
+                "-y",
+                "-framerate", str(fps),
+                "-i", os.path.join(ffmpeg_frames_dir, "%04d.png"),
+                "-c:v", encoder,
+                *extra_args,
+                out_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        w, h = frames_pil[0].size
+        writer = cv2.VideoWriter(mp4_fallback_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        for frame in frames_pil:
+            writer.write(np.array(frame)[:, :, ::-1])  # RGB -> BGR
+        writer.release()
+        out_path = mp4_fallback_path
+    finally:
+        if not save_frames and os.path.isdir(ffmpeg_frames_dir):
+            shutil.rmtree(ffmpeg_frames_dir, ignore_errors=True)
+
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +595,8 @@ def load_bg(background_dir, frame_idx, prefix=""):
 
 def log_video_to_wandb(wandb_run, key, mp4_path, fps, downsample=4):
     """Read mp4, downsample frames by factor, log to wandb as a video."""
+    if imageio is None:
+        raise ImportError("imageio is required for log_video_to_wandb")
     import wandb
     reader = imageio.get_reader(mp4_path)
     frames = []
