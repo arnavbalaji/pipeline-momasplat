@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from itertools import combinations
 import json
 import math
 import shutil
@@ -152,17 +153,31 @@ def reconstruction_image_map(reconstruction: pycolmap.Reconstruction) -> dict[st
     return {image.name: image for image in reconstruction.images.values()}
 
 
+def active_seed_image_ids(reconstruction: pycolmap.Reconstruction) -> set[int]:
+    result = set()
+    for image_id, image in reconstruction.images.items():
+        if not image.registered:
+            continue
+        if any(point.has_point3D() for point in image.points2D):
+            result.add(int(image_id))
+    return result
+
+
 def seed_keypoints_by_image(
     reconstruction: pycolmap.Reconstruction,
+    active_image_ids: set[int] | None = None,
 ) -> dict[int, np.ndarray]:
     result = {}
     for image_id, image in reconstruction.images.items():
+        if active_image_ids is not None and int(image_id) not in active_image_ids:
+            continue
         result[image_id] = np.asarray([point.xy for point in image.points2D], dtype=np.float32)
     return result
 
 
 def build_anchor_sets(
     reconstruction: pycolmap.Reconstruction,
+    active_image_ids: set[int],
     image_paths_by_name: dict[str, Path],
     full_size: tuple[int, int],
     track_size: tuple[int, int],
@@ -175,7 +190,7 @@ def build_anchor_sets(
     anchors = []
 
     for image_id, image in sorted(reconstruction.images.items()):
-        if not image.registered:
+        if int(image_id) not in active_image_ids:
             continue
         if image.name not in image_paths_by_name:
             raise FileNotFoundError(f"Seed image {image.name} is missing from image_dir")
@@ -196,6 +211,9 @@ def build_anchor_sets(
         keypoint_indices = np.asarray(keypoint_indices, dtype=np.int64)
         point3D_ids = np.asarray(point3D_ids, dtype=np.int64)
         points_xy_full = np.asarray(points_xy_full, dtype=np.float64)
+        if keypoint_indices.size == 0:
+            print(f"[anchors] skipping seed image with no valid 3D anchors: {image.name}")
+            continue
         if keypoint_indices.size > anchors_per_seed:
             choice = rng.choice(keypoint_indices.size, size=anchors_per_seed, replace=False)
             keypoint_indices = keypoint_indices[choice]
@@ -391,6 +409,7 @@ def create_colmap_database(database_path: Path, colmap_bin: str) -> None:
 def initialize_registration_database(
     database_path: Path,
     reconstruction: pycolmap.Reconstruction,
+    active_image_ids: set[int],
     seed_keypoints: dict[int, np.ndarray],
     colmap_bin: str,
 ) -> dict:
@@ -409,7 +428,30 @@ def initialize_registration_database(
         raise ValueError(f"Expected one shared camera, found {len(cameras)}")
     camera_id = int(cameras[0].camera_id)
 
-    seed_images = {int(image_id): image for image_id, image in reconstruction.images.items()}
+    seed_images = {
+        int(image_id): image
+        for image_id, image in reconstruction.images.items()
+        if int(image_id) in active_image_ids
+    }
+
+    seed_pair_matches: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for point3D in reconstruction.points3D.values():
+        track_elements = list(point3D.track.elements)
+        for element1, element2 in combinations(track_elements, 2):
+            image_id1 = int(element1.image_id)
+            image_id2 = int(element2.image_id)
+            if image_id1 == image_id2:
+                continue
+            if image_id1 > image_id2:
+                image_id1, image_id2 = image_id2, image_id1
+                point2D_idx1 = int(element2.point2D_idx)
+                point2D_idx2 = int(element1.point2D_idx)
+            else:
+                point2D_idx1 = int(element1.point2D_idx)
+                point2D_idx2 = int(element2.point2D_idx)
+            seed_pair_matches.setdefault((image_id1, image_id2), []).append(
+                (point2D_idx1, point2D_idx2)
+            )
 
     database = pycolmap.Database()
     database.open(str(database_path))
@@ -422,20 +464,41 @@ def initialize_registration_database(
                 use_image_id=True,
             )
             database.write_keypoints(image_id, seed_keypoints[image_id].astype(np.float32))
+
+        options = pycolmap.TwoViewGeometryOptions()
+        options.min_num_inliers = 1
+        options.compute_relative_pose = True
+        verified_seed_pairs = 0
+        for (image_id1, image_id2), pair_matches in seed_pair_matches.items():
+            matches = np.asarray(pair_matches, dtype=np.uint32)
+            database.write_matches(image_id1, image_id2, matches)
+            geometry = pycolmap.estimate_calibrated_two_view_geometry(
+                cameras[0],
+                seed_keypoints[image_id1],
+                cameras[0],
+                seed_keypoints[image_id2],
+                matches,
+                options,
+            )
+            if len(geometry.inlier_matches) == 0:
+                continue
+            database.write_two_view_geometry(image_id1, image_id2, geometry)
+            verified_seed_pairs += 1
     finally:
         database.close()
 
     return {
         "database_path": str(database_path),
         "seed_images": len(seed_images),
-        "verified_seed_pairs": 0,
-        "seed_seed_geometry_skipped": True,
+        "verified_seed_pairs": verified_seed_pairs,
+        "seed_seed_geometry_skipped": False,
     }
 
 
 def add_candidates_to_database(
     database_path: Path,
     reconstruction: pycolmap.Reconstruction,
+    active_image_ids: set[int],
     seed_keypoints: dict[int, np.ndarray],
     candidate_names: list[str],
     candidate_observations_by_name: dict[str, dict[int, CandidateObservation]],
@@ -447,7 +510,11 @@ def add_candidates_to_database(
     camera = cameras[0]
     camera_id = int(camera.camera_id)
 
-    seed_images = {int(image_id): image for image_id, image in reconstruction.images.items()}
+    seed_images = {
+        int(image_id): image
+        for image_id, image in reconstruction.images.items()
+        if int(image_id) in active_image_ids
+    }
     seed_name_by_id = {int(image_id): image.name for image_id, image in seed_images.items()}
     next_candidate_image_id = max(seed_images) + 1
 
@@ -731,8 +798,11 @@ def run_all_at_once_registration(
     rng: np.random.Generator,
 ) -> dict:
     original_seed = pycolmap.Reconstruction(str(seed_model))
+    active_seed_ids = active_seed_image_ids(original_seed)
     original_seed_names = {
-        image.name for image in original_seed.images.values() if image.registered
+        image.name
+        for image_id, image in original_seed.images.items()
+        if int(image_id) in active_seed_ids
     }
     branch_dir = args.out_dir / "all_at_once"
     branch_dir.mkdir(parents=True, exist_ok=True)
@@ -750,10 +820,11 @@ def run_all_at_once_registration(
     if args.run_global_ba:
         registered_model.mkdir(parents=True, exist_ok=True)
 
-    seed_keypoints = seed_keypoints_by_image(original_seed)
+    seed_keypoints = seed_keypoints_by_image(original_seed, active_seed_ids)
     database_summary = initialize_registration_database(
         database_path,
         original_seed,
+        active_seed_ids,
         seed_keypoints,
         args.colmap_bin,
     )
@@ -764,6 +835,7 @@ def run_all_at_once_registration(
 
     anchors = build_anchor_sets(
         original_seed,
+        active_seed_ids,
         image_paths_by_name,
         full_size,
         track_size,
@@ -784,6 +856,7 @@ def run_all_at_once_registration(
     candidate_db_summary = add_candidates_to_database(
         database_path,
         original_seed,
+        active_seed_ids,
         seed_keypoints,
         candidate_names,
         observations,
@@ -873,7 +946,12 @@ def main() -> None:
 
     rng = np.random.default_rng(args.random_seed)
     reconstruction = pycolmap.Reconstruction(str(args.seed_model))
-    seed_names = {image.name for image in reconstruction.images.values()}
+    seed_ids = active_seed_image_ids(reconstruction)
+    seed_names = {
+        image.name
+        for image_id, image in reconstruction.images.items()
+        if int(image_id) in seed_ids
+    }
     image_paths = list_images(args.image_dir)
     image_paths_by_name = {path.name: path for path in image_paths}
     candidate_names = [path.name for path in image_paths if path.name not in seed_names]
