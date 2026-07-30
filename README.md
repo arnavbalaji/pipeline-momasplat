@@ -286,6 +286,15 @@ Pure-Python syntax can be checked with `python -m py_compile`. Reconstruction,
 training, and rendering tests require environments with their documented
 PyTorch, PyCOLMAP, CUDA, and rasterization dependencies.
 
+Run dependency-sensitive tests on the host rather than in a restricted
+execution sandbox. In particular, FastVGGT imports PyTorch and PyCOLMAP during
+test discovery, while both Gaussian-splat trainers load extensions compiled for
+a specific PyTorch/CUDA ABI. Each nested README lists the lightweight checks for
+that component. A complete pipeline validation additionally requires a small
+user-provided sequence and should exercise segmentation, both reconstructions,
+Sim(3) alignment, and depth-aware composition without relying on any published
+private model or dataset.
+
 ## Additional documentation
 
 `documentation.md` contains the broader command reference for pipeline entry
