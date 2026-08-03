@@ -1,10 +1,10 @@
 # Step 2 — Scene reconstruction (milk-bottle example). Schema mirrors configs/scene_pipeline_conf.yaml.
-# Replace /path/to/... with your own locations.
+# Replace /data-local/arnavb21/... with your own locations.
 paths:
-  epic_fields_code_dir: /path/to/epic-fields-code
+  epic_fields_code_dir: /data-local/arnavb21/epic-fields-code
 
 env:
-  cuda_devices: "0"
+  cuda_devices: "4"
   colmap_env: "colmap-env"
   nerf_env: "gsplat_wg_og"   # merged render+OmniGibson env (conda_env.md); also runs pose-interpolation
 
@@ -18,7 +18,7 @@ params:
   # homo_overlap: 0.95      # homography filter; adds _homo{val} suffix to the colmap dir
 
 data:
-  input_dir: /path/to/milk_bottle_processed
+  input_dir: /data-local/arnavb21/milk_bottle_processed
   nav_demo: "demo_11"       # primary navigation demo (man_merged_3viewpoints/demo_58)
   # colmap_dir_name: scene_colmap
-  # gsplat_output_dir: /path/to/milk_bottle_processed/gsplat_scene
+  # gsplat_output_dir: /data-local/arnavb21/milk_bottle_processed/gsplat_scene

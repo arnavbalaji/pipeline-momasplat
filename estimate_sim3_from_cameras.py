@@ -279,18 +279,22 @@ def collect_point_correspondences_via_2d(
 
         scene_xy = np.asarray(scene_xy)
 
-        # --- iterate object 2D points ---
+        # --- iterate object 2D points (KDTree nearest-neighbour: exact, fast for large scenes) ---
+        from scipy.spatial import cKDTree as _cKDTree
+        obj_xy = []
+        obj_p3d_ids = []
         for p2d_obj in img_obj.points2D:
-            if not p2d_obj.has_point3D():
-                continue
-
-            xy = p2d_obj.xy
-            dists = np.linalg.norm(scene_xy - xy[None, :], axis=1)
-            j = np.argmin(dists)
-
-            if dists[j] <= pixel_tol:
-                X_obj = recon_obj.points3D[p2d_obj.point3D_id].xyz
-                X_scene = recon_scene.points3D[scene_p3d_ids[j]].xyz
+            if p2d_obj.has_point3D():
+                obj_xy.append(p2d_obj.xy)
+                obj_p3d_ids.append(p2d_obj.point3D_id)
+        if not obj_xy:
+            continue
+        _tree = _cKDTree(scene_xy)
+        _d, _j = _tree.query(np.asarray(obj_xy), distance_upper_bound=pixel_tol)
+        for _k in range(len(obj_p3d_ids)):
+            if _d[_k] <= pixel_tol and _j[_k] < len(scene_p3d_ids):
+                X_obj = recon_obj.points3D[obj_p3d_ids[_k]].xyz
+                X_scene = recon_scene.points3D[scene_p3d_ids[_j[_k]]].xyz
                 correspondences.append((X_obj, X_scene))
 
     if not correspondences:
@@ -631,7 +635,11 @@ def main():
     logger.info(f"Total common frames across both models: {len(all_common)}")
 
     nav_interval = select_best_nav_demo(args.nav_demo, all_common, start_end_frames, args.use_all_frames, logger)
-    common = find_common_frames_in_nav_intervals(all_common, [nav_interval])
+    if args.use_all_frames:
+        common = list(all_common)  # PATCH: use ALL common frames across every nav_demo (multi-position baseline for scale)
+        logger.info(f"[use_all_frames] using all {len(common)} common frames across nav_demos (not just the best demo's interval)")
+    else:
+        common = find_common_frames_in_nav_intervals(all_common, [nav_interval])
     logger.info(f"Common frames after filtering: {len(common)}")
 
     if args.exclude_frames:

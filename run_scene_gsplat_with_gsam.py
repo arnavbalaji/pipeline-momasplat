@@ -493,7 +493,7 @@ def main():
     if 'interpolation' not in skip:
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
         interpolation_cmd = (
-            f"python3 /home/ec2-user/object-gsplat/interpolate_frames_with_outlier_detection.py "
+            f"python3 /data-local/arnavb21/object-gsplat/interpolate_frames_with_outlier_detection.py "
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "

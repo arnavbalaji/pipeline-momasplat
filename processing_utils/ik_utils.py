@@ -5,7 +5,7 @@ Utility for calling the IK pipeline (ik_pipeline.py or ik_pipeline_rpc.py) as a 
 import os
 import subprocess
 
-IK_BASE_DIR = "/home/ec2-user/3dmoma-action-generation"
+IK_BASE_DIR = "/data-local/arnavb21/3dmoma-action-generation"
 
 
 def call_ik_pipeline(cfg, demo_names):
@@ -22,7 +22,7 @@ def call_ik_pipeline(cfg, demo_names):
     script_path = os.path.join(IK_BASE_DIR, script)
 
     cmd = [
-        "/home/ec2-user/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
+        "/data-local/arnavb21/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
         "python", script_path,
         "--data_dir", cfg["ik_data_dir"],
         "--root_out_dir", cfg["ik_root_out_dir"],
@@ -75,7 +75,7 @@ def _call_unified_ik(cfg, demo_names):
     cfg["_demo_names_for_log"] = demo_names
 
     cmd = [
-        "/home/ec2-user/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
+        "/data-local/arnavb21/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
         "python", script_path,
         "--config", config_path,
     ]

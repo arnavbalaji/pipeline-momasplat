@@ -49,6 +49,7 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     # Locate conda. Common host layouts checked in order; first existing wins.
     CONDA = next((c for c in [
+        "/data-local/arnavb21/miniconda3/bin/conda",
         "/home/ec2-user/miniconda3/bin/conda",
         "/data/sateesh/miniconda3/bin/conda",
         os.path.expanduser("~/miniconda3/bin/conda"),

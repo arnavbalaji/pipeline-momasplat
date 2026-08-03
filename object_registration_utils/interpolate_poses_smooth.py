@@ -33,7 +33,7 @@ import argparse
 import json
 import numpy as np
 
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat")
+sys.path.insert(0, "/data-local/arnavb21/object-gsplat")
 
 from examples.datasets.colmap import Parser
 from interpolation_utils import (

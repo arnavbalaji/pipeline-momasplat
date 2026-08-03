@@ -174,7 +174,10 @@ class HDF5Writer:
             local_idx: 0-based index within the h5 datasets
             rgb_uint8: (H, W, 3) uint8 RGB image
         """
-        self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8
+        # Collected data (OmniGibson/cv2) stores tiago_head_image as BGR, but the
+        # gsplat renderer produces RGB. Swap R<->B so generated demos match the
+        # source convention (else policies see swapped colors vs. original data).
+        self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8[:, :, ::-1]
 
     def write_ee_pose(self, local_idx, source_left_row, base_delta):
         """Rebase and write one frame's EE pose.

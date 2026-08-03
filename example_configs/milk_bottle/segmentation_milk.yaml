@@ -1,19 +1,21 @@
 # Step 1 — Segmentation (milk-bottle example). Schema mirrors configs/segmentation_conf.yaml.
-# Replace /path/to/... with your own locations.
+# Replace /data-local/arnavb21/... with your own locations.
 env:
-  cuda_devices: "0"
+  cuda_devices: "4"
   gsam_env: "gsam2"
   sam2_env: "sam2"
+  sam2_repo: /data-local/arnavb21/sam2-momasplat   # override DEFAULT_SAM2_REPO (/home/ec2-user/...)
   # GSAM driver: the fully-local multiclass driver (local GroundingDINO, no cloud API).
-  gsam_script: /path/to/pipeline-momasplat/grounded_sam2_local_multiclass.py
+  gsam_script: /data-local/arnavb21/pipeline-momasplat/grounded_sam2_local_multiclass.py
 
 params:
   center_crop_colmap: false
-  skip: ""          # "" = gsam + sam2 + postprocessing; or skip "gsam" / "sam2"
+  skip: "gsam"      # use provided start_clicks.json (skip GroundingDINO detection); sam2 tracking + postproc only
+  use_box_prompt: false   # provided start_clicks.json holds POINT prompts ([x,y,label]), not a box (default True assumes GSAM boxes)
 
 data:
-  input_dir: /path/to/milk_bottle_processed
+  input_dir: /data-local/arnavb21/milk_bottle_processed
   class_name: "milk bottle"     # GSAM text prompt
   num_objects: 1
-  # gsam_data_dir: /path/to/milk_bottle_processed/il_frames_padded   # defaults to {input_dir}/il_frames_padded
+  # gsam_data_dir: /data-local/arnavb21/milk_bottle_processed/il_frames_padded   # defaults to {input_dir}/il_frames_padded
   # colmap_dir_name: scene_colmap                                     # used to derive scene_masks output path
