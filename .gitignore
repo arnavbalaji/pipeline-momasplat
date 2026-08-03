@@ -19,6 +19,8 @@ tiago_gym/
 *.o
 utility_sripts/
 configs/
-*.png
-*.gif
-*.yaml
+/.air/
+/.codex/
+/first_images/
+/images/
+/no_mask_images/

@@ -10,9 +10,6 @@ Usage:
       python render_cam_delta_nvs.py --config config_cam_delta_nvs.yaml
 """
 
-import sys
-sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
-
 import json
 import os
 import shutil
@@ -25,6 +22,10 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 from nerfbaselines import load_checkpoint
+
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 
 from processing_utils.scene_render_utils import load_colmap_cameras, make_camera, render_frame
 from processing_utils.object_render_utils import (

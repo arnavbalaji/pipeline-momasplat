@@ -21,32 +21,60 @@ def deep_merge(base, override):
 
 def load_config(config_path):
     """
-    Load a config YAML. If it contains a 'base_config' key, load the base
-    first and deep-merge this config on top, so only changed keys need to
-    be specified in the thin config.
+    Load a config YAML. If it contains a base-config key, load the base first
+    and deep-merge this config on top, so only changed keys need to be
+    specified in the thin config.
     """
     config_path = os.path.abspath(config_path)
     with open(config_path, "r") as f:
         cfg = yaml.safe_load(f)
 
+    base_key = None
     if 'base_config' in cfg:
-        base_path = os.path.abspath(cfg.pop('base_config'))
+        base_key = 'base_config'
+    elif 'base' in cfg:
+        base_key = 'base'
+
+    if base_key is not None:
+        base_path = cfg.pop(base_key)
+        if not os.path.isabs(base_path):
+            base_path = os.path.join(os.path.dirname(config_path), base_path)
+        base_path = os.path.abspath(base_path)
         base_cfg = load_config(base_path)   # supports chaining
         cfg = deep_merge(base_cfg, cfg)
 
     return cfg
 
 
-def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env_vars=None):
+def resolve_conda_bin(conda_bin=None):
+    """Return an explicit conda executable path or fall back to `conda` from PATH."""
+    return conda_bin or "conda"
+
+
+def build_conda_run_command(cmd, env_name, cuda_visible="0", conda_bin=None):
+    """Build the shell command used to launch a subprocess inside a Conda env."""
+    conda_exe = resolve_conda_bin(conda_bin)
+    conda_run = f"{conda_exe} run --no-capture-output -n {env_name} {cmd}"
+    if str(cuda_visible) == "-1":
+        return conda_run
+    return f"CUDA_VISIBLE_DEVICES={cuda_visible} {conda_run}"
+
+
+def repo_path(*parts):
+    """Resolve a path relative to this repository checkout."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), *parts)
+
+
+def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env_vars=None, conda_bin=None):
     """
     Executes command with specific CUDA devices, directory, and optional extra env vars.
     """
-    # cuda_visible="-1" means inherit CUDA_VISIBLE_DEVICES from the parent environment
-    # (e.g. set by run_parallel_jobs.py) rather than overriding it here.
-    if str(cuda_visible) == "-1":
-        full_cmd = f"conda run --no-capture-output -n {env_name} {cmd}"
-    else:
-        full_cmd = f"CUDA_VISIBLE_DEVICES={cuda_visible} conda run --no-capture-output -n {env_name} {cmd}"
+    full_cmd = build_conda_run_command(
+        cmd,
+        env_name,
+        cuda_visible=cuda_visible,
+        conda_bin=conda_bin,
+    )
 
     print(f"\n>>> Executing in [{env_name}] @ {work_dir}")
     print(f"Command: {cmd}")

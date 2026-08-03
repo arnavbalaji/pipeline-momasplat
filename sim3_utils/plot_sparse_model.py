@@ -26,12 +26,11 @@ import numpy as np
 import pycolmap
 import plotly.graph_objects as go
 import trimesh
-import random
 
 
 # ---------------------- COLMAP LOADING ---------------------- #
 
-def load_reconstruction(model_path: str) -> pycolmap.Reconstruction:
+def load_reconstruction(model_path: str):
     """
     Load a COLMAP reconstruction from a directory containing
     cameras.{bin,txt}, images.{bin,txt}, points3D.{bin,txt}.
@@ -39,18 +38,32 @@ def load_reconstruction(model_path: str) -> pycolmap.Reconstruction:
     if not os.path.isdir(model_path):
         raise FileNotFoundError(f"Model path does not exist or is not a directory: {model_path}")
 
-    # pycolmap will auto-detect binary vs text
-    rec = pycolmap.Reconstruction(model_path)
-    if len(rec.images) == 0 or len(rec.points3D) == 0:
+    if hasattr(pycolmap, "Reconstruction"):
+        # Modern pycolmap auto-detects binary vs text.
+        rec = pycolmap.Reconstruction(model_path)
+    else:
+        # gsplat_pt23cu121 uses the legacy pycolmap SceneManager API.
+        rec = pycolmap.SceneManager(model_path)
+        rec.load()
+
+    image_count = len(rec.images)
+    point_count = len(rec.points3D)
+    if image_count == 0 or point_count == 0:
         print(
             f"Warning: reconstruction at {model_path} has "
-            f"{len(rec.images)} images and {len(rec.points3D)} points."
+            f"{image_count} images and {point_count} points."
         )
     return rec
 
 
-def get_points_array(reconstruction: pycolmap.Reconstruction):
+def get_points_array(reconstruction):
     """Return N×3 positions and N×3 uint8 colors for points3D."""
+    if hasattr(reconstruction, "point3D_colors"):
+        return (
+            np.asarray(reconstruction.points3D, dtype=float),
+            np.asarray(reconstruction.point3D_colors, dtype=np.uint8),
+        )
+
     if len(reconstruction.points3D) == 0:
         return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=np.uint8)
 
@@ -64,7 +77,7 @@ def get_points_array(reconstruction: pycolmap.Reconstruction):
     return pts, cols
 
 
-def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
+def camera_center_from_image(image) -> np.ndarray:
     """
     Compute camera center in world coordinates from a pycolmap Image.
 
@@ -74,6 +87,9 @@ def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
     Camera center in world frame:
         C_w = -R_cw^T * t_cw
     """
+    if hasattr(image, "C"):
+        return np.asarray(image.C(), dtype=float)
+
     T_cw = image.cam_from_world.matrix()  # 4x4
     R_cw = T_cw[:3, :3]
     t_cw = T_cw[:3, 3]
@@ -81,7 +97,7 @@ def camera_center_from_image(image: pycolmap.Image) -> np.ndarray:
     return C_w
 
 
-def get_camera_centers(reconstruction: pycolmap.Reconstruction):
+def get_camera_centers(reconstruction):
     """
     Return M×3 array of camera centers and a list of corresponding image names.
 
@@ -103,33 +119,33 @@ def get_camera_centers(reconstruction: pycolmap.Reconstruction):
     centers = np.stack(centers, axis=0)
     return centers, names
 
-def get_camera_centers_and_rotations(reconstruction: pycolmap.Reconstruction, max_index: int = 999999, min_index: int = 0):
+def get_camera_centers_and_rotations(reconstruction):
     """
     Return:
       - centers: (M, 3) camera centers in world frame
       - rots_cw: (M, 3, 3) rotation matrices R_cw (world -> camera)
       - names:   list of image names
+
+    Cameras are returned for every image in the COLMAP reconstruction, sorted
+    by COLMAP image_id. This is the exact camera set and order stored in the
+    model outputs.
     """
     centers = []
     rots_cw = []
     names = []
- #   import pdb; pdb.set_trace()
 
     for image_id in sorted(reconstruction.images.keys()):
         image = reconstruction.images[image_id]
-        image_name = reconstruction.images[image_id].name
-        if "frame" in image_name:
-            idx=  int(image_name.split("frame_")[-1].split(".")[0])
-        else:
-            idx= int(image_name.split(".")[0])
-        if idx > max_index or idx < min_index:
-            continue
-        print("Including image:", image_name)
+        print("Including image:", image.name)
 
-        T_cw = image.cam_from_world.matrix()  # 4x4
-        R_cw = T_cw[:3, :3]
-        t_cw = T_cw[:3, 3]
-        C_w = -R_cw.T @ t_cw  # same as camera_center_from_image
+        if hasattr(image, "R"):
+            R_cw = np.asarray(image.R(), dtype=float)
+            C_w = np.asarray(image.C(), dtype=float)
+        else:
+            T_cw = image.cam_from_world.matrix()  # 4x4
+            R_cw = T_cw[:3, :3]
+            t_cw = T_cw[:3, 3]
+            C_w = -R_cw.T @ t_cw  # same as camera_center_from_image
         centers.append(C_w)
         rots_cw.append(R_cw)
         names.append(image.name)
@@ -420,51 +436,6 @@ def make_figure(
     # --- Scene cameras: frustums + centers ---
     if have_scene_cams:
         if frustum_len is not None and cam_rots_scene_cw is not None:
-            if extra_cam_names is not None and len(extra_cam_names) > 0:
-                cam_centers_scene = [
-                    cam for index, cam in enumerate(cam_centers_scene)
-                    if cam_names_scene[index] in extra_cam_names
-                ]
-                cam_rots_scene_cw = [
-                    rot for index, rot in enumerate(cam_rots_scene_cw)
-                    if cam_names_scene[index] in extra_cam_names
-                ]
-                cam_names_scene = [
-                    name for name in cam_names_scene if name in extra_cam_names
-                ]
-                # Optional: subsample to n_poses evenly-spaced cams (and matching extras).
-                if n_poses is not None and n_poses > 0 and len(cam_names_scene) > n_poses:
-                    pick_idx = np.linspace(0, len(cam_names_scene) - 1, n_poses).round().astype(int)
-                    cam_centers_scene = [cam_centers_scene[i] for i in pick_idx]
-                    cam_rots_scene_cw = [cam_rots_scene_cw[i] for i in pick_idx]
-                    kept_names = [cam_names_scene[i] for i in pick_idx]
-                    cam_names_scene = kept_names
-                    # Also restrict extras to the same matched names so the two sides line up.
-                    if extra_cam_centers is not None:
-                        keep_set = set(kept_names)
-                        ec, er, en = [], [], []
-                        for c, r, n in zip(extra_cam_centers,
-                                           extra_cam_rots_cw if extra_cam_rots_cw is not None else [None]*len(extra_cam_centers),
-                                           extra_cam_names):
-                            if n in keep_set:
-                                ec.append(c); en.append(n)
-                                if extra_cam_rots_cw is not None: er.append(r)
-                        extra_cam_centers = np.asarray(ec)
-                        extra_cam_rots_cw = np.asarray(er) if extra_cam_rots_cw is not None else None
-                        extra_cam_names = en
-            else:
-                # No extras matched: use n_poses (if set) for evenly-spaced
-                # subsample, else cap at 100 random.
-                n_total = cam_centers_scene.shape[0]
-                if n_poses is not None and n_poses > 0 and n_total > n_poses:
-                    indices = np.linspace(0, n_total - 1, n_poses).round().astype(int).tolist()
-                else:
-                    import random
-                    indices = random.sample(range(n_total), min(100, n_total))
-                cam_centers_scene = cam_centers_scene[indices]
-                cam_rots_scene_cw = cam_rots_scene_cw[indices]
-                cam_names_scene = [cam_names_scene[i] for i in indices]
-
             cam_centers_scene = np.array(cam_centers_scene)
             cam_rots_scene_cw = np.array(cam_rots_scene_cw)
             add_frustums(
@@ -474,8 +445,7 @@ def make_figure(
                 f"{scene_label} Camera Frustums",
             )
 
-        cam_values = np.arange(cam_centers_scene.shape[0])  # color by index
-        #import pdb; pdb.set_trace()
+        cam_values = np.arange(cam_centers_scene.shape[0])
         cam_trace = go.Scatter3d(
             x=cam_centers_scene[:, 0],
             y=cam_centers_scene[:, 1],
@@ -487,7 +457,7 @@ def make_figure(
                 opacity=1.0,
                 color=cam_values,
                 colorscale="Viridis",
-                colorbar=dict(title="Scene camera index"),
+                colorbar=dict(title="Camera order"),
                 symbol="diamond",
             ),
             text=cam_names_scene,
@@ -603,110 +573,12 @@ def main():
         default=None,
         help="Optional extra cameras .npz (expects 'centers', 'rots_cw', optional 'names').",
     )
-    parser.add_argument(
-        "--max_index",
-        type=int,
-        default=999999,
-        help="Upper-bound on parsed image-index for scene cams (default: no cap).",
-    )
-    parser.add_argument(
-        "--min_index",
-        type=int,
-        default=0,
-        help="Lower-bound on parsed image-index for scene cams (default: 0).",
-    )
-    parser.add_argument(
-        "--n_poses",
-        type=int,
-        default=None,
-        help="If set, subsample matched scene/extra cameras to this many evenly-spaced.",
-    )
-    parser.add_argument(
-        "--no_scene_pcd",
-        action="store_true",
-        help="Hide the scene point cloud (still draws scene cameras).",
-    )
-    parser.add_argument(
-        "--scene_label",
-        default="Scene",
-        help="Legend prefix for the primary --model_path traces (default: 'Scene'). "
-             "Use e.g. 'Object (VGGT)' when plotting an object sparse model.",
-    )
-    parser.add_argument(
-        "--cone_color",
-        default="rgba(255, 200, 50, 0.95)",
-        help="Color of camera frustum cones (default: bright amber for visibility).",
-    )
-    parser.add_argument(
-        "--outlier_filter",
-        action="store_true",
-        help="Drop statistical outliers from the primary point cloud "
-             "(per-point mean distance to k-NN > mean + std_ratio*std).",
-    )
-    parser.add_argument(
-        "--outlier_k",
-        type=int,
-        default=20,
-        help="K nearest neighbors used by the outlier filter (default: 20).",
-    )
-    parser.add_argument(
-        "--outlier_std_ratio",
-        type=float,
-        default=2.0,
-        help="Std-multiplier threshold for the outlier filter (default: 2.0).",
-    )
-    parser.add_argument(
-        "--outlier_percentile",
-        type=float,
-        default=None,
-        help="Alternative outlier filter: drop points whose distance from the "
-             "centroid exceeds this percentile (e.g. 99 keeps tightest 99%%). "
-             "More robust than --outlier_filter against extreme far points "
-             "(VGGT 'at infinity' clusters).",
-    )
-    parser.add_argument(
-        "--pre-align", action="store_true",
-        help="Pre-Sim3 mode: --model_path is the object's VGGT sparse_ba (no "
-             "scene overlay). Wandb keys land under sim3/object_pre_align_viz "
-             "+ sim3/object_pcd_pre_align (instead of the post-align defaults), "
-             "and the model_path's own points are logged as Object3D.",
-    )
     args = parser.parse_args()
 
     rec = load_reconstruction(args.model_path)
 
     points_xyz, points_rgb = get_points_array(rec)
-    if args.no_scene_pcd:
-        points_xyz = np.zeros((0, 3), dtype=float)
-        points_rgb = np.zeros((0, 3), dtype=np.uint8)
-    elif args.outlier_percentile is not None and points_xyz.shape[0] > 10:
-        # Centroid-distance percentile clip — robust against VGGT "at infinity"
-        # outlier clusters that survive k-NN filtering.
-        centroid = points_xyz.mean(axis=0)
-        d = np.linalg.norm(points_xyz - centroid, axis=1)
-        thresh = np.percentile(d, args.outlier_percentile)
-        keep = d <= thresh
-        n_in, n_out = int(keep.sum()), int((~keep).sum())
-        print(f"[outlier_percentile] dropped {n_out}/{n_in + n_out} points "
-              f"(p={args.outlier_percentile}, thresh_dist={thresh:.4f})")
-        points_xyz = points_xyz[keep]
-        points_rgb = points_rgb[keep]
-    elif args.outlier_filter and points_xyz.shape[0] > args.outlier_k + 1:
-        # Statistical outlier removal: per-point mean distance to k-NN.
-        from scipy.spatial import cKDTree
-        tree = cKDTree(points_xyz)
-        # k+1 because the first neighbor is the point itself.
-        dists, _ = tree.query(points_xyz, k=args.outlier_k + 1)
-        mean_d = dists[:, 1:].mean(axis=1)  # drop self-distance (=0)
-        thresh = mean_d.mean() + args.outlier_std_ratio * mean_d.std()
-        keep = mean_d <= thresh
-        n_in, n_out = int(keep.sum()), int((~keep).sum())
-        print(f"[outlier_filter] dropped {n_out}/{n_in + n_out} points "
-              f"(k={args.outlier_k}, std_ratio={args.outlier_std_ratio}, "
-              f"thresh={thresh:.4f})")
-        points_xyz = points_xyz[keep]
-        points_rgb = points_rgb[keep]
-    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec, args.max_index, args.min_index)
+    cam_centers_scene, cam_rots_scene_cw, cam_names_scene = get_camera_centers_and_rotations(rec)
 
 
     extra_xyz, extra_rgb = load_extra_pcd(args.extra_pcd) if args.extra_pcd else (None, None)

@@ -4,9 +4,8 @@ import os
 import shutil
 import argparse
 import sys
-import time
-import torch
 import wandb
+from pipeline_utils import load_config, run_command
 
 def deep_merge(base, override):
     """Recursively merge override dict into base dict. Override wins on conflicts."""
@@ -18,80 +17,6 @@ def deep_merge(base, override):
             merged[key] = val
     return merged
 
-
-def load_config(config_path):
-    """Load a YAML config, optionally merging on top of a base config via 'base:' key."""
-    with open(config_path, "r") as f:
-        cfg = yaml.safe_load(f)
-    if "base" in cfg:
-        base_path = cfg.pop("base")
-        # Resolve relative to the config file's directory
-        base_path = os.path.join(os.path.dirname(os.path.abspath(config_path)), base_path)
-        with open(base_path, "r") as f:
-            base_cfg = yaml.safe_load(f)
-        cfg = deep_merge(base_cfg, cfg)
-    return cfg
-
-
-def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env=None):
-    """
-    Executes command with specific CUDA devices and directory.
-    If log_file is provided, output is written to that file instead of the console.
-    extra_env: optional dict of environment variables to prepend to the command.
-    """
-
-    print("Number of GPUs:", torch.cuda.device_count())
-
-    for i in range(torch.cuda.device_count()):
-        print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
-
-    print("Using CUDA_VISIBLE_DEVICES:", cuda_visible)
-
-    # Locate conda. Common host layouts checked in order; first existing wins.
-    CONDA = next((c for c in [
-        "/data-local/arnavb21/miniconda3/bin/conda",
-        "/home/ec2-user/miniconda3/bin/conda",
-        "/data/sateesh/miniconda3/bin/conda",
-        os.path.expanduser("~/miniconda3/bin/conda"),
-        os.path.expanduser("~/anaconda3/bin/conda"),
-    ] if os.path.exists(c)), "conda")
-    env_prefix = (" ".join(f"{k}={v}" for k, v in extra_env.items()) + " ") if extra_env else ""
-    if cuda_visible == "-1":
-        full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 {CONDA} run --no-capture-output -n {env_name} {cmd}"
-    else:
-        full_cmd = f"{env_prefix}PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES={cuda_visible} {CONDA} run --no-capture-output -n {env_name} {cmd}"
-    
-    print(f"\n>>> Executing in [{env_name}] @ {work_dir}")
-    print(f"Command: {cmd}")
-    
-    if log_file:
-        print(f"Logging output to: {log_file}\n")
-        # Ensure log directory exists
-        os.makedirs(os.path.dirname(log_file), exist_ok=True)
-        
-        try:
-            with open(log_file, "w", buffering=1) as f:
-                proc = subprocess.Popen(
-                    full_cmd, shell=True, cwd=work_dir,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1
-                )
-                for line in proc.stdout:
-                    f.write(line)
-                    f.flush()
-                proc.wait()
-                if proc.returncode != 0:
-                    raise subprocess.CalledProcessError(proc.returncode, full_cmd)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed! Check log file for details: {log_file}")
-            sys.exit(1)
-    else:
-        print("\n")
-        try:
-            subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed with error: {e}")
-            sys.exit(1)
 
 def validate_directories(root_dir, p, global_start_end_json, colmap_path, skip_string):
    # print(root_dir)
@@ -128,8 +53,23 @@ def main():
     m = cfg['params']
     dirs = cfg['script_dirs']
     env_cfg = cfg['env']
+    structure_env = env_cfg.get('filter_env', env_cfg['conda_env'])
     skip_string = m.get('skip', '')
     suffix = m.get('suffix', '')
+    crop_modes = {
+        'bbox_crop': m.get('bbox_crop', False),
+        'center_crop': m.get('center_crop', False),
+        'square_crop': m.get('square_crop', False),
+        'rect_crop': m.get('rect_crop', False),
+    }
+    enabled_crop_modes = [name for name, enabled in crop_modes.items() if enabled]
+    if len(enabled_crop_modes) > 1:
+        raise ValueError(
+            "Object crop modes are mutually exclusive; enabled: "
+            + ", ".join(enabled_crop_modes)
+        )
+    if m.get('triangulate_tracks', False) and not m.get('use_ba', False):
+        raise ValueError("params.triangulate_tracks requires params.use_ba: true")
     root = os.path.abspath(p['root_dir'])
     # skip_demos.json (per-dataset, same file the scene pipeline reads): demos to exclude from
     # object reconstruction — both the filter's man-set AND VGGT's demo_names filtering.
@@ -259,7 +199,8 @@ def main():
             env_cfg.get('filter_env', env_cfg['conda_env']),
             dirs['rename_script_dir'],
             log_file=os.path.join(log_dir, "01_filter_frames.log"),
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     if m.get('rect_crop', False):
@@ -270,7 +211,8 @@ def main():
                 env_cfg['conda_env'], 
                 dirs['rename_script_dir'], 
                 log_file=os.path.join(log_dir, "01b_rect_crop.log"), 
-                cuda_visible=env_cfg['cuda_devices']
+                cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
     if m.get('square_crop', False):
@@ -280,7 +222,8 @@ def main():
                 env_cfg['conda_env'], 
                 dirs['rename_script_dir'], 
                 log_file=os.path.join(log_dir, "01c_square_crop.log"), 
-                cuda_visible=env_cfg['cuda_devices']
+                cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
     
     # Re-define these in case filter was skipped but variables are needed
@@ -298,6 +241,12 @@ def main():
         wandb_name += "_square_crop"
     if m.get('center_crop', False):
         wandb_name += "_center_crop"
+    if m.get('bbox_crop', False):
+        wandb_name += "_bbox_crop"
+    if m.get('triangulate_tracks', False):
+        wandb_name += "_triangulated_tracks"
+    if m.get('camera_init_colmap', None) is not None:
+        wandb_name += "_camera_init"
     if m.get('min_conf_thresh', None) is not None:
         wandb_name += f"_conf_{m['min_conf_thresh']}"
     if not m.get('use_ba', False):
@@ -328,8 +277,21 @@ def main():
             
                 f"--output_path {obj_model_root}"
             )
-            if m.get("use_ba"):
+            if m.get("use_ba", False):
                 vggt_cmd += " --use_ba "
+            if m.get("triangulate_tracks", False):
+                vggt_cmd += " --triangulate_tracks "
+            if m.get("camera_init_colmap", None) is not None:
+                camera_init_colmap = m["camera_init_colmap"]
+                if not os.path.isabs(camera_init_colmap):
+                    camera_init_colmap = os.path.join(root, camera_init_colmap)
+                vggt_cmd += f" --camera_init_colmap {camera_init_colmap} "
+            if m.get("allow_empty_triangulated_images", False):
+                vggt_cmd += " --allow_empty_triangulated_images "
+            if "min_triangulated_points" in m:
+                vggt_cmd += (
+                    f" --min_triangulated_points {m['min_triangulated_points']} "
+                )
 
             if 'global_json' in m:
                 vggt_cmd += f" --start_end_frames {root}/{m['global_json']} "
@@ -382,17 +344,20 @@ def main():
 
             if m.get('center_crop', False):
                 vggt_cmd += " --use_center_crop"
+            if m.get('bbox_crop', False):
+                vggt_cmd += " --use_bbox_crop"
 
             if m.get('use_depth_maps', False):
                 vggt_cmd += " --use_depth_points"
 
             run_command(
                 vggt_cmd,
-                'fastvggt',
+                structure_env,
                 dirs['vggt_script_dir'],
                 log_file=os.path.join(log_dir, "02_vggt_colmap.log"),
                 cuda_visible=env_cfg['cuda_devices'],
-                extra_env=wandb_env
+                extra_env_vars=wandb_env,
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
         
@@ -406,7 +371,13 @@ def main():
         # You can uncomment run_command if you want to log this too
         # run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "04_copy_images.log"), cuda_visible=env_cfg['cuda_devices'])
         if not os.path.exists(os.path.join(obj_model_root, "images_rgba")):
-            run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], cuda_visible=env_cfg['cuda_devices'])
+            run_command(
+                copy_cmd,
+                env_cfg['conda_env'],
+                dirs['rename_script_dir'],
+                cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
+            )
     if "sim3" not in skip_string:
 
         
@@ -443,12 +414,12 @@ def main():
                 sim3_cmd += f" --ransac_subset_size {int(m['ransac_subset_size'])}"
 
         run_command(
-            sim3_cmd,
-            "fastvggt",
-            dirs['sim3_script_dir'],
+            sim3_cmd, 
+            structure_env, 
+            dirs['sim3_script_dir'], 
             log_file=os.path.join(log_dir, "05_estimate_sim3.log"),
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env=wandb_env,
+            conda_bin=env_cfg.get('conda_bin'),
         )
             
         copy_cmd2 = f"cp -r {sim3_root}/{p['aligned_subfolder']} {obj_model_root}/sparse_aligned"
@@ -459,7 +430,8 @@ def main():
             env_cfg['conda_env'],
             dirs['sim3_script_dir'],
             log_file=os.path.join(log_dir, "06_copy_aligned.log"),
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
         # --- Task: Alignment visualization (scene PCD + cameras + aligned object PCD + transformed obj cameras) ---
@@ -532,7 +504,14 @@ def main():
                 else:
                     print("Warning: Sim3 is skipped and no sparse_aligned found, gsplat trained on unaligned data!")
                     copy_cmd = f"cp -r {obj_model_root}/sparse_ba {obj_model_root}/sparse"
-                run_command(copy_cmd, env_cfg['conda_env'], dirs['rename_script_dir'], log_file=os.path.join(log_dir, "06_copy_ba_for_gsplat.log"), cuda_visible=env_cfg['cuda_devices'])
+                run_command(
+                    copy_cmd,
+                    env_cfg['conda_env'],
+                    dirs['rename_script_dir'],
+                    log_file=os.path.join(log_dir, "06_copy_ba_for_gsplat.log"),
+                    cuda_visible=env_cfg['cuda_devices'],
+                    conda_bin=env_cfg.get('conda_bin'),
+                )
         #else:
         #    obj_model_root = os.path.join(obj_model_root, "sparse_aligned")
         train_cmd = (
@@ -552,7 +531,8 @@ def main():
             dirs['trainer_script_dir'],
             log_file=os.path.join(log_dir, "07_gsplat_trainer.log"),
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env=wandb_env
+            extra_env_vars=wandb_env,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
         # --- Task: Interpolate Frames (Using Aligned Path) ---
@@ -573,7 +553,8 @@ def main():
             env_cfg['conda_env'],
             dirs['interpolate_script_dir'],
             log_file=os.path.join(log_dir, "08_interpolate.log"),
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
 if __name__ == "__main__":

@@ -3,118 +3,7 @@ import json
 import time
 import argparse
 
-from pipeline_utils import load_config, run_command, get_video_longside
-from processing_utils import wandb_logging
-
-
-def _write_filtered_split_lists(*, input_dir, colmap_path, global_frames_json, test_holdout_every_n=8, exclude_frames=None):
-    """Build train_list.txt / test_list.txt under colmap_path that exclude any
-    image whose frame index falls inside a skipped demo's padded range.
-
-    Reads `<input_dir>/skip_demos.json` (per-dataset) and `global_frames_json`
-    (the same file COLMAP/preprocess use). For each skipped demo, the *padded*
-    range `[padded_start, padded_end]` (entries 2,3 of the global json tuple)
-    is treated as exclusive — any image with frame index inside [start, end]
-    inclusive is dropped. nerfbaselines' colmap loader auto-honors these files
-    (datasets/colmap.py:413).
-
-    No-op when skip_demos.json is missing or has empty `skip` list.
-    """
-    skip_path = os.path.join(input_dir, "skip_demos.json")
-    if not os.path.exists(skip_path):
-        print(f"[filter_skip_demos] {skip_path} not found, skipping split filter")
-        return
-    import json as _json
-    with open(skip_path) as f:
-        skip_data = _json.load(f)
-    skip_demos = skip_data.get("skip", []) if isinstance(skip_data, dict) else list(skip_data)
-    # Per-frame exclude list (e.g. registered frames whose object masks are stale/missing).
-    # Normalize to bare stems so callers can pass either "001713" or "001713.png".
-    exclude_set = {os.path.splitext(str(x))[0] for x in (exclude_frames or [])}
-    if not skip_demos and not exclude_set:
-        print(f"[filter_skip_demos] skip list + exclude_frames empty, no filtering needed")
-        return
-    if not os.path.exists(global_frames_json):
-        print(f"[filter_skip_demos] {global_frames_json} not found, cannot resolve frame ranges")
-        return
-    with open(global_frames_json) as f:
-        global_frames = _json.load(f)
-
-    # Each demo's actual contribution in merged.mp4 spans [span_lo, next_demo.span_lo - 1]
-    # (the 4th tuple entry is just il_end + buffer, not the true upper bound — see
-    # gap frames between demo_N.span_hi and demo_{N+1}.span_lo that the segmenter
-    # produced as all-ones masks). Sort all demos by span_lo, then for each skipped
-    # demo set hi = (next demo's span_lo - 1) or the on-disk max for the final demo.
-    def _span_lo(entry):
-        return entry[2] if len(entry) >= 4 else entry[0]
-    sorted_demos = sorted(global_frames.items(), key=lambda kv: _span_lo(kv[1]))
-    span_los = [_span_lo(e) for _, e in sorted_demos]
-    next_lo_by_demo = {sorted_demos[i][0]: span_los[i + 1] for i in range(len(sorted_demos) - 1)}
-    skipped_ranges = []
-    for d in skip_demos:
-        if d not in global_frames:
-            print(f"[filter_skip_demos] WARN: {d} listed in skip_demos.json but absent from global_frames")
-            continue
-        lo = _span_lo(global_frames[d])
-        hi = next_lo_by_demo.get(d, _span_lo(global_frames[d]) + 10**9) - 1
-        skipped_ranges.append((int(lo), int(hi), d))
-
-    def _is_skipped(frame_idx):
-        for lo, hi, _name in skipped_ranges:
-            if lo <= frame_idx <= hi:
-                return True
-        return False
-
-    # Read COLMAP image names (the loader reads from sparse/0 by default,
-    # falling back to sparse — match that probe order).
-    images_dict = None
-    for sparse_sub in ("sparse/0", "sparse/1", "sparse"):
-        sparse_dir = os.path.join(colmap_path, sparse_sub)
-        if os.path.exists(os.path.join(sparse_dir, "images.bin")):
-            from nerfbaselines.datasets._colmap_utils import read_images_binary
-            images_dict = read_images_binary(os.path.join(sparse_dir, "images.bin"))
-            break
-        if os.path.exists(os.path.join(sparse_dir, "images.txt")):
-            from nerfbaselines.datasets._colmap_utils import read_images_text
-            images_dict = read_images_text(os.path.join(sparse_dir, "images.txt"))
-            break
-    if images_dict is None:
-        print(f"[filter_skip_demos] no COLMAP images.{{bin,txt}} found under {colmap_path}/sparse* — skipping")
-        return
-
-    image_names = sorted(im.name for im in images_dict.values())  # natural sort by 6-digit zero-pad
-
-    kept = []
-    dropped = []
-    unparseable = 0
-    for name in image_names:
-        stem = os.path.splitext(name)[0]
-        try:
-            frame_idx = int(stem)
-        except ValueError:
-            unparseable += 1
-            kept.append(name)  # don't drop names we can't parse
-            continue
-        if _is_skipped(frame_idx) or stem in exclude_set:
-            dropped.append(name)
-        else:
-            kept.append(name)
-
-    # Test holdout: every-Nth from the KEPT list (matches nerfbaselines LLFF default
-    # of every-8th when test_holdout_every_n=8).
-    test_set = set(kept[i] for i in range(0, len(kept), test_holdout_every_n)) if test_holdout_every_n > 1 else set()
-    train_list = [n for n in kept if n not in test_set]
-    test_list = [n for n in kept if n in test_set]
-
-    train_path = os.path.join(colmap_path, "train_list.txt")
-    test_path = os.path.join(colmap_path, "test_list.txt")
-    with open(train_path, "w") as f:
-        f.write("\n".join(train_list) + "\n")
-    with open(test_path, "w") as f:
-        f.write("\n".join(test_list) + "\n")
-    print(f"[filter_skip_demos] wrote {train_path} ({len(train_list)} images), {test_path} ({len(test_list)} images); "
-          f"dropped {len(dropped)} skipped-demo frames from {len(image_names)} registered "
-          f"(skipped demos: {[n for _,_,n in skipped_ranges]}, unparseable filenames: {unparseable})")
+from pipeline_utils import load_config, run_command, get_video_longside, repo_path
 
 
 def _write_summary(path, records):
@@ -338,7 +227,7 @@ def main():
 
         # Optional center-crop: produces merged_cropped.mp4 used in place of merged.mp4
         if center_crop_colmap:
-            crop_script = os.path.join(os.path.dirname(__file__), "center_crop_video.py")
+            crop_script = repo_path("center_crop_video.py")
             run_step(
                 "center_crop",
                 f"python3 {crop_script} "
@@ -347,7 +236,8 @@ def main():
                 log_file=os.path.join(log_dir, "04a_center_crop.log"),
                 env_name=env_cfg['colmap_env'],
                 work_dir=input_dir,
-                cuda_visible=env_cfg['cuda_devices']
+                cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
         demo_script_path = os.path.join(epic_code_dir, "demo", "demo.py")
@@ -396,7 +286,8 @@ def main():
             log_file=os.path.join(log_dir, "04_scene_colmap.log"),
             env_name=env_cfg['colmap_env'],
             work_dir=epic_code_dir,
-            cuda_visible=env_cfg['cuda_devices']
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # -------------------------------------------------------------------------
@@ -484,7 +375,8 @@ def main():
             env_name=env_cfg['nerf_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env_vars=extra_vars
+            extra_env_vars=extra_vars,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # -------------------------------------------------------------------------
@@ -492,8 +384,16 @@ def main():
     # -------------------------------------------------------------------------
     if 'interpolation' not in skip:
         extra_vars = {"CUDA_LAUNCH_BLOCKING": "1"}
+        interpolation_script = os.path.abspath(
+            data_cfg.get(
+                'interpolation_script_path',
+                repo_path("third_party", "object-gsplat", "interpolate_frames_with_outlier_detection.py"),
+            )
+        )
+        if not os.path.exists(interpolation_script):
+            raise ValueError(f"Config error: interpolation script does not exist: {interpolation_script}")
         interpolation_cmd = (
-            f"python3 /data-local/arnavb21/object-gsplat/interpolate_frames_with_outlier_detection.py "
+            f"python3 {interpolation_script} "
             f"--data_dir {colmap_out_path}/{colmap_subdir} "
             f"--il_start_end_frames_path {global_frames_json} "
             f"--out_npz {colmap_out_path}/scene_poses_interpolated.npz "
@@ -507,7 +407,8 @@ def main():
             env_name=env_cfg['nerf_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
-            extra_env_vars=extra_vars
+            extra_env_vars=extra_vars,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
 

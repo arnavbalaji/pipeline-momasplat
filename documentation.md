@@ -79,70 +79,9 @@ Raw Video + HDF5 → Segmentation → Scene/Object Reconstruction → Synthesis
 - **Input**: `merged_demos_{obj_idx}/`, scene COLMAP, `global_start_end_frames.json`
 - **Output**: Filtered images, aligned COLMAP, gsplat checkpoint, interpolated poses
 - **Usage**: `python run_object_gsplat.py --config config_sim3.yaml`
-- **Key params**: `object_index`, `iou_threshold`, `maximum_gap`, `skip` (filter|crop|vggt|sim3|gsplat), `use_ba`, `center_crop`, `nav_demo`, `reference_frame_idx`, `wandb_project`
-- **Output dir**: `<root>/filtered_obj_<idx><suffix>_all_<iou>/` (suffix distinguishes viewpoint variants)
-- **Stages**: filter → optional crop → VGGT/Colmap (env `fastvggt`) → copy rgba → Sim3 (env `fastvggt`) → simple_trainer (env `gsplat_wg`) → pose interpolation. Per-stage logs at `<output>/pipeline_logs/0X_*.log`.
-
-**Per-viewpoint rule**: VGGT cannot fit a coherent reconstruction across heterogeneous camera viewpoints. Run **one config per (object_index × viewpoint)**. Mixing demos from different viewpoint folders into one VGGT run produces broken geometry. The utility scripts below enforce this convention.
-
-#### Utility scripts (`utility_scripts/`)
-- **`generate_obj_configs.py`** — Reads `<root>/metadata.json` + `<root>/skip_demos.json`, groups man demos by viewpoint, emits one YAML config + one `vggt_demo_names_<view>.json` per (viewpoint × IoU). Default IoU sweep: 0.7 0.8. Auto-creates `intrinsics.json` from a constant fallback if missing. Supports `--test` to also emit test-mode configs pointing at 50-frame test subsets, `--wandb-project`, `--cuda-devices`, `--skip "sim3 gsplat"`.
-- **`resolve_reference_indices.py`** — Resolves per-viewpoint VGGT reference frames from `<root>/data_params.json`. Converts demo-local PNG names to global filenames via `merged_demos_<idx>/rgb/` symlink-target lookup (authoritative; the math via `global_start_end_frames.json` diverges when demos are skipped between merge iterations). Missing-policy options: `prompt`, `skip`, `error`, `last100` (deterministic mid-tail-of-man-phase fallback). Copies resolved-frame PNGs into `sam2_sanity_check/reference_frames_obj<idx>/` for visual review.
-- **`make_test_subset.py`** — Builds 50-frame symlink-only test subsets per viewpoint at `<root>/il_frames_padded_test_<view>/merged_demos_<idx>/{rgb,masks_X,masked_rgb_X,images_rgba_X}/`. Pins viewpoint reference frames into each subset (must_include logic).
-- **`launch_obj_gsplat_parallel.sh`** — Launches multiple configs in parallel tmux sessions. Pre-warms the 4.7 GB VGGT ckpt into page cache once (avoids disk thrash from 6 concurrent ckpt loads). Sets `WANDB_API_KEY` from `/mnt/efs/.secrets/wandb_api_key`, `WANDB_DIR=/tmp/wandb_<session>` (avoids the namespace-package shadow), and per-session `CUDA_VISIBLE_DEVICES`. Format: `SESSION=GPU=CONFIG_PATH ...`.
-- **`summarize_viewpoint_runs.py`** — Aggregates VGGT runs for one viewpoint, logs a wandb Table to project `fastvggt_run_summaries` with run name `<dataset>_<viewpoint>_<YYYY-MM-DD>_summary`. Reads `sparse_ba/` via pycolmap to extract registered frame count + 3D point count. Run after each viewpoint's IoU sweep finishes.
-
-#### Empirical findings (drawer-data, 4-viewpoint, object 0)
-
-| Strategy | Frames in | Reg | Pts3D | Final BA cost |
-|---|---|---|---|---|
-| Per-viewpoint isolated (view2 alone) | 38 | 28 | **116,235** | 0.22 px |
-| Per-viewpoint isolated (view3 alone) | 41 | 32 | 36,076 | 0.21 px |
-| Mixed-viewpoint, uniform 1/12 of man (filter SKIPPED) | 400 | 296 | n/a | n/a |
-| Mixed-viewpoint, IoU 0.9 filter, no nav | 391 | 124 | n/a | n/a |
-| Mixed, IoU 0.92 + gap=50, alt ref frame (good anchor) | 163 | 105 | 9,703 | 0.36 px |
-| Mixed, IoU 0.92 + gap=50, original ref (poor anchor) | 233 | 51 | 12,284 | 0.39 px |
-
-- **Per-viewpoint runs produce 5-10× denser models** than mixed-viewpoint runs at comparable BA cost.
-- **Reference frame choice matters substantially** — 2× swing in registered count for the same input set with a different ref. Mid-manipulation-phase frames anchor better than boundary frames.
-- **Uniform sampling outperforms IoU filter** for raw registration count. IoU+gap optimizes for diversity but VGGT's track predictor benefits from frame-to-frame coherence that IoU filtering removes.
-
-#### Bug fixes baked into the code
-- **VGGT 400-frame cap** at `eval_custom_colmap.py:522` — outputs over 400 get silently chopped (sorted natsort, tail loses).
-- **`wandb.init` namespace shadow** — empty `wandb/` runtime dir in cwd shadows the installed wandb. Always set `WANDB_DIR=/tmp/wandb_<session>` outside repo cwd.
-- **`WANDB_PROJECT` propagation** — `eval_custom_colmap.py:471` now reads `os.environ.get("WANDB_PROJECT", "FastVGGT-logs")` so `params.wandb_project` from obj configs flows to VGGT runs.
-- **Reference-frame protection** (3 layers): test subsets pin refs (must_include in `make_test_subset.py`); `filter_frames.py --always-keep <ref>` splices ref back even if IoU filter would drop it; `eval_custom_colmap.py` re-adds ref if demo-filter drops it.
-- **Filter copy step tolerates missing src** — wraps `shutil.copy` in try/except, logs `Copy summary: copied=X, missing/skipped=Y`, continues. Lets you delete frames from source mid-run without crashing.
-- **Filter parallel-RGB prefetch** — added to `_filter_man_frames`. Eliminates per-frame `cv2.imread` of full-res 1920×1080 PNGs in the iou>=0.9 tie-break path. ~5× total filter speedup. Memory: ~38 GB cache for ~6500 RGBs.
-- **Default workers 16 → 48** in mask prefetch (host has 96 cores).
-- **Conda path auto-detection** in `run_object_gsplat.py` — tries `/home/ec2-user/miniconda3`, `/data/sateesh/miniconda3`, `~/miniconda3`, `~/anaconda3`.
-- **`maximum_gap` config plumbing** added (was previously a CLI-only flag of `filter_frames.py`).
-- **VGGT exits 0 on `❌ Reference frame not found`** — bare `return` in eval_custom_colmap doesn't propagate failure. Watch wrappers should match `======= END <name> (exit N) =======` (true exit code), not the literal `pipeline finished` string.
-
-#### Quick recipe: per-viewpoint sweep
-```bash
-# 1. Resolve references
-python utility_scripts/resolve_reference_indices.py \
-    --root-dir <root> --object-index 0 --missing-policy last100
-
-# 2. Generate configs
-python utility_scripts/generate_obj_configs.py \
-    --root-dir <root> --object-index 0 --iou-thresholds 0.7 0.8 \
-    --skip "sim3 gsplat" --wandb-project <name> --test
-
-# 3. Optional: build 50-frame test subsets
-python utility_scripts/make_test_subset.py --root-dir <root> --object-index 0 --n-frames 50
-
-# 4. Launch in parallel (pre-warms ckpt, staggers init)
-utility_scripts/launch_obj_gsplat_parallel.sh \
-    v1_07=0=<root>/configs/obj_config_obj0_view1_iou070.yaml \
-    v1_08=1=<root>/configs/obj_config_obj0_view1_iou080.yaml ...
-
-# 5. After IoU sweep finishes per viewpoint, log wandb summary table
-python utility_scripts/summarize_viewpoint_runs.py \
-    --root-dir <root> --object-index 0 --viewpoint view2
-```
-See `.claude/skills/run-object-gsplat/SKILL.md` for the full reference, including hand-rolled config patterns, format of `metadata.json`/`skip_demos.json`, and per-stage skip semantics.
+- **Key params**: `object_index`, `iou_threshold`, `skip` (filter|crop|vggt|sim3|gsplat|interpolation)
+- **Tight object crop**: set `params.bbox_crop: true` to crop each pure-white masked image to its exact foreground bounding square before FastVGGT. The exported COLMAP model is mapped back to the original image dimensions and uses one camera per image. Crop metadata is saved as `crop_transforms.json`. This mode is mutually exclusive with `center_crop`, `square_crop`, and `rect_crop`.
+- **COLMAP-triangulated points**: set `params.triangulate_tracks: true` together with `params.use_ba: true`. FastVGGT supplies only the initial poses/intrinsics; feature selection is strictly 2D, COLMAP triangulates a new sparse cloud from multiview tracks, and joint BA refines the cameras and points. The compatible final model remains `sparse_ba/`; diagnostics and the COLMAP track database are saved under `track_triangulation/` and `triangulation_stats.json`.
 
 **`render_object_train_set.py`** - Verify object reconstruction
 - **Modes**: Orbit (camera moves) / Turntable (`--turntable`, object rotates)
@@ -318,7 +257,7 @@ See `.claude/skills/run-object-gsplat/SKILL.md` for the full reference, includin
 
 ### `pipeline_utils.py`
 - `load_config(path)` - Load YAML with inheritance
-- `run_command(cmd, env_name, work_dir, ...)` - Run in conda env with CUDA control
+- `run_command(cmd, env_name, work_dir, ...)` - Run in a named conda env with optional `env.conda_bin` override and CUDA control
 
 ### `processing_utils/scene_render_utils.py`
 - `load_colmap_cameras()`, `make_camera()`, `render_frame()`
@@ -387,10 +326,13 @@ data:
   colmap_dir_name: scene_colmap
 
 env:
+  conda_bin: /data-local/arvinds/miniconda3/bin/conda  # optional; falls back to `conda` from PATH
   colmap_env: epic_fields
   nerf_env: wg
   gsplat_env: wg
-  cuda_devices: "0"
+  gsam_repo_dir: /data-local/arvinds/Grounded-SAM-2     # segmentation runner only
+  sam2_repo_dir: /data-local/arvinds/sam2               # segmentation runner only
+  cuda_devices: "7"
 
 params:
   method: wild-gaussians
@@ -398,47 +340,9 @@ params:
   object_indices: [0, 1]
 ```
 
-### Segmentation config (`run_segmentation*.py`)
+`env.cuda_devices` uses physical GPU IDs for `CUDA_VISIBLE_DEVICES`. When a child process only sees masked GPUs, internal CLI GPU flags are remapped to visible-local IDs. Example: `cuda_devices: "7"` launches subprocesses with `CUDA_VISIBLE_DEVICES=7`, and SAM2 receives `--gpu_ids 0`. `cuda_devices: "7,3"` maps to `CUDA_VISIBLE_DEVICES=7,3` and `--gpu_ids 0 1`.
 
-```yaml
-env:
-  cuda_devices: "1,2,3,4,5"     # NO spaces (parsed as comma-separated)
-  gsam_env: "gsam2"
-  sam2_env: "sam2"
-  gsam_repo:   "/data/sateesh/gsam2/Grounded-SAM-2"   # external repo (optional, has default)
-  gsam_script: "grounded_sam2_gd1.5_demo.py"          # relative to gsam_repo (optional, has default)
-  sam2_repo:   "/home/ec2-user/sam2-momasplat"        # external repo (optional, has default)
-
-params:
-  skip: ""                  # tokens: gsam, sam2, postprocessing (comma/space separated)
-  use_box_prompt: false
-  center_crop_colmap: false
-  overwrite_gsam: false
-  overwrite_sam2: false
-
-data:
-  input_dir: "/data/scene_name"
-  class_name: "object"
-  num_objects: 1
-  colmap_dir_name: "scene_colmap"
-
-  # Optional: parents to keep visible in the scene reconstruction. Listed
-  # parents are excluded from the invert_masks union, so their pixels remain
-  # in scene_colmap/scene_masks. Defaults to [] (every object carved out, the
-  # standard wild-gaussians setup). Names must match `objects[*].name` (or
-  # `class_name` in the legacy single-class form).
-  # scene_keep_objects: ["drawer_top"]
-```
-
-**Skip tokens:**
-- `gsam` — skip Grounded-SAM extraction (requires `start_clicks.json` to already exist).
-- `sam2` — skip SAM2 video segmentation (requires `demo_*/masks_*` to already exist).
-- `postprocessing` — skip 02a/02b/02c per-object steps + 03a–03d combined steps.
-- `invert_masks` — skip just the scene-mask inversion step (e.g. when iterating on `scene_keep_objects` and only that step needs redoing).
-
-**`scene_keep_objects` mechanics:** wired through to `data/invert_masks_parallel.py`'s new `--masks_dirs` flag. When set, the driver passes the per-parent `merged_demos_<j>/masks_<j>` dirs for parents NOT in the keep list; `invert_masks_parallel.py` ORs them frame-by-frame and inverts. When unset (default), the driver passes the precomputed `merged_demos_combined/masks_combined` via the legacy `--masks_dir` path.
-
-**External repos** (`gsam_repo`, `gsam_script`, `sam2_repo`): if unset, defaults to the values shown above.
+Repo-owned helper scripts such as `data/pack_rgba_parallel.py`, `data/invert_masks_parallel.py`, and `segmentation_utils/sam2_sanity_check.py` now resolve relative to this checkout. External GSAM and SAM2 scripts must come from `env.gsam_repo_dir` / `env.sam2_repo_dir` or explicit script-path overrides in the config.
 
 ---
 

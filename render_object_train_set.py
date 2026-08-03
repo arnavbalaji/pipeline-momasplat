@@ -21,14 +21,15 @@ Usage:
         --show_gt --white_bg --fps 5
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-
 import argparse
 import os
 
 import numpy as np
 from tqdm import tqdm
+
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 
 from processing_utils.object_render_utils import (
     load_runner,
@@ -43,6 +44,7 @@ from processing_utils.object_render_utils import (
     make_collage_frame as _make_collage_frame,
     save_mp4_and_frames as _save_mp4_and_frames,
     get_sorted_parser_poses as _get_sorted_parser_poses,
+    canonical_turntable_poses as _canonical_turntable_poses,
 )
 
 
@@ -213,6 +215,39 @@ def render_collage_views(runner, cfg, K, height, width, out_dir,
         _save_mp4_and_frames(frames_pil, out_dir, stem, "collage", save_frames, fps)
 
 
+def render_canonical_turntable(runner, cfg, K, height, width, out_dir,
+                               latitudes_deg, frames_per_latitude,
+                               output_stem=None, radius_scale=1.0, radius_override=None,
+                               save_frames=False, white_bg=True, fps=5):
+    """Render one canonical multi-latitude orbit video for the whole checkpoint."""
+    _, camtoworlds = _get_sorted_parser_poses(runner)
+    poses, stem, orbit_frame = _canonical_turntable_poses(
+        camtoworlds,
+        latitudes_deg=latitudes_deg,
+        frames_per_latitude=frames_per_latitude,
+        radius_scale=radius_scale,
+        radius_override=radius_override,
+        output_stem=output_stem,
+    )
+
+    print(
+        "[Canonical] "
+        f"look-at=[{orbit_frame['look_at'][0]:.3f}, {orbit_frame['look_at'][1]:.3f}, {orbit_frame['look_at'][2]:.3f}] "
+        f"axis=[{orbit_frame['orbit_axis'][0]:.3f}, {orbit_frame['orbit_axis'][1]:.3f}, {orbit_frame['orbit_axis'][2]:.3f}] "
+        f"radius={orbit_frame['radius']:.3f} "
+        f"latitudes={latitudes_deg}",
+        flush=True,
+    )
+
+    frames_pil = []
+    for pose34 in tqdm(poses, desc="Canonical turntable"):
+        pose44 = np.eye(4)
+        pose44[:3, :] = pose34
+        frames_pil.append(_render_pose(runner, cfg, K, height, width, pose44, white_bg))
+
+    return _save_mp4_and_frames(frames_pil, out_dir, stem, "turntable", save_frames, fps)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -233,6 +268,24 @@ def main(args):
     K, height, width = get_intrinsics(runner)
     print(f"[STEP] Model loaded. Image size: {width}x{height}", flush=True)
     white_bg = args.white_bg
+
+    if args.canonical_turntable:
+        turntable_out = os.path.join(args.out_dir, args.output_subdir)
+        os.makedirs(turntable_out, exist_ok=True)
+        print(f"[STEP] Rendering canonical turntable to {turntable_out}", flush=True)
+        mp4_path = render_canonical_turntable(
+            runner, cfg, K, height, width, turntable_out,
+            latitudes_deg=args.latitudes_deg,
+            frames_per_latitude=args.frames_per_latitude,
+            output_stem=args.output_stem,
+            radius_scale=args.radius_scale,
+            radius_override=args.radius_override,
+            save_frames=args.save_frames,
+            white_bg=white_bg,
+            fps=args.fps,
+        )
+        print(f"[DONE] Canonical turntable saved to {mp4_path}", flush=True)
+        return
 
     train_out   = os.path.join(args.out_dir, "train_renders")
     orbit_out   = os.path.join(args.out_dir, "orbit_gifs")
@@ -307,6 +360,9 @@ def main(args):
 
 
 if __name__ == "__main__":
+    def _parse_latitudes(raw_value):
+        return [float(token.strip()) for token in raw_value.split(",") if token.strip()]
+
     parser = argparse.ArgumentParser(
         description="Render object gsplat training views and NVS sweeps."
     )
@@ -328,4 +384,11 @@ if __name__ == "__main__":
     parser.add_argument("--save_frames",   action="store_true", help="Also save individual PNGs alongside videos")
     parser.add_argument("--fps",           type=int,   default=5,    help="Video frame rate (default: 5)")
     parser.add_argument("--white_bg",      action="store_true", help="Composite object on white background (default: black)")
+    parser.add_argument("--canonical_turntable", action="store_true", help="Render one shared canonical multi-latitude orbit video")
+    parser.add_argument("--latitudes_deg", type=_parse_latitudes, default=[0.0, 30.0], help="Comma-separated orbit latitudes in degrees for canonical mode")
+    parser.add_argument("--frames_per_latitude", type=int, default=60, help="Frames for each 360-degree latitude segment in canonical mode")
+    parser.add_argument("--output_stem", default=None, help="Optional output stem for canonical mode")
+    parser.add_argument("--output_subdir", default="turntables", help="Output subdirectory for canonical mode")
+    parser.add_argument("--radius_scale", type=float, default=1.0, help="Scale factor applied to the auto-derived canonical radius")
+    parser.add_argument("--radius_override", type=float, default=None, help="Override canonical orbit radius")
     main(parser.parse_args())

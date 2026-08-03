@@ -9,174 +9,42 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from pipeline_utils import load_config, run_command, log_skip, get_video_longside
-from processing_utils import wandb_logging
-
-PIPELINE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# Defaults preserved for back-compat with configs that don't set these env keys.
-DEFAULT_GSAM_REPO   = "/data/sateesh/gsam2/Grounded-SAM-2"
-# Local multiclass driver (local GroundingDINO, no cloud API). Absolute so it
-# resolves regardless of GSAM_WORK_DIR (os.path.join keeps the absolute path).
-DEFAULT_GSAM_SCRIPT = os.path.join(PIPELINE_DIR, "grounded_sam2_local_multiclass.py")
-DEFAULT_SAM2_REPO   = "/home/ec2-user/sam2-momasplat"
-
-def _skip_demos_path(input_dir):
-    """Per-dataset skip_demos.json lives in the processed dataset dir
-    (the `input_dir` of the segmentation config). No repo-root override."""
-    return os.path.join(os.path.abspath(input_dir), "skip_demos.json")
+from pipeline_utils import load_config, run_command, log_skip, repo_path
 
 
-def _read_stage_env(input_dir):
-    """Hydrate ORIG_INPUT_DIR / ORIG_OUTPUT_ROOT from <input_dir>/.wandb_env if
-    those env vars aren't already set. The preprocessing shell driver writes
-    them there so segmentation knows where to rsync outputs back to.
-    """
-    if os.environ.get("ORIG_OUTPUT_ROOT"):
-        return
-    env_path = os.path.join(input_dir, ".wandb_env")
-    if not os.path.exists(env_path):
-        return
-    try:
-        for line in open(env_path):
-            line = line.strip()
-            if "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
-    except Exception as e:
-        print(f"[stage] failed to read {env_path}: {e}")
-
-
-def _register_efs_rsync_on_exit(input_dir):
-    """Mirror local stage to ORIG_OUTPUT_ROOT (EFS) on exit, mirroring the
-    EXIT-trap pattern in generate_initial_video_parallel.sh.
-
-    Default behavior is DEFERRED — segmentation outputs stay on local NVMe so
-    downstream stages keep reading from there. Set PIPELINE_DEFER_RSYNC=0 to
-    opt back into auto-rsync at script exit. To trigger a manual sync at any
-    point: `bash data/sync_to_efs.sh <input_dir>`.
-    """
-    orig = os.environ.get("ORIG_OUTPUT_ROOT")
-    if not orig:
-        return
-    src = os.path.abspath(input_dir).rstrip("/") + "/"
-    dst = orig.rstrip("/") + "/"
-    if os.path.realpath(src.rstrip("/")) == os.path.realpath(dst.rstrip("/")):
-        return  # input dir IS the orig — nothing to sync
-
-    def _do_sync():
-        if os.environ.get("PIPELINE_DEFER_RSYNC", "1") != "0":
-            print(f"[stage] auto-rsync deferred (default). Local stage at {src}")
-            print(f"        run `bash data/sync_to_efs.sh {input_dir}` to push to {dst}")
-            return
-        print(f"[stage] Syncing {src} -> {dst}")
-        try:
-            subprocess.run(["rsync", "-a", src, dst], check=False)
-        except Exception as e:
-            print(f"[stage] rsync failed: {e}")
-
-    atexit.register(_do_sync)
-
-
-def _load_skip_set(input_dir):
-    """Read per-dataset skip_demos.json from the processed dataset dir
-    (populated post-manual-clicks when the user identifies bad demos).
-    Returns a set of demo names to skip in segmentation. Empty set when
-    the file is missing.
-    """
-    path = _skip_demos_path(input_dir)
+def _resolve_required_path(path_value, label):
+    if not path_value:
+        raise ValueError(f"Config error: missing required path for {label}.")
+    path = os.path.abspath(path_value)
     if not os.path.exists(path):
-        return set()
-    try:
-        with open(path) as f:
-            return set(json.load(f).get("skip", []))
-    except Exception as e:
-        print(f"[skip_demos] failed to read {path}: {e}")
-        return set()
+        raise ValueError(f"Config error: {label} does not exist: {path}")
+    return path
 
 
-def _hide_skipped_demo_dirs(gsam_data_dir, skip_set):
-    """Move `<gsam_data_dir>/<demo>` for each demo in skip_set into
-    `<gsam_data_dir>/_skipped/<demo>` before merge_demos / postprocess runs,
-    so the SAM2-side scripts (which iterate `demo_*` blindly) don't pick up
-    demos the user has flagged as bad. Returns the list of (src, dst) pairs
-    we moved so a later restore can undo it.
-
-    SAM2 propagation outputs (masks_*, masked_rgb_*) for these demos still
-    sit on disk — they just don't get aggregated into merged_demos_*.
-    """
-    if not skip_set:
-        return []
-    skipped_root = os.path.join(gsam_data_dir, "_skipped")
-    moves = []
-    for demo in sorted(skip_set):
-        src = os.path.join(gsam_data_dir, demo)
-        if os.path.isdir(src):
-            os.makedirs(skipped_root, exist_ok=True)
-            dst = os.path.join(skipped_root, demo)
-            os.rename(src, dst)
-            moves.append((src, dst))
-    return moves
+def _resolve_external_script(env_cfg, override_key, repo_key, relative_path, label):
+    if env_cfg.get(override_key):
+        return _resolve_required_path(env_cfg[override_key], override_key)
+    repo_dir = env_cfg.get(repo_key)
+    if not repo_dir:
+        raise ValueError(
+            f"Config error: set env.{override_key} or env.{repo_key} so {label} can be resolved."
+        )
+    return _resolve_required_path(os.path.join(repo_dir, relative_path), label)
 
 
-def _restore_hidden_dirs(moves):
-    for src, dst in moves:
-        if os.path.isdir(dst) and not os.path.exists(src):
-            os.rename(dst, src)
-
-
-def _filter_clicks_by_skip(start_clicks_json, skip_set):
-    """Drop skipped demos from start_clicks.json so SAM2 (and later steps)
-    won't process them. Backs up the unfiltered original to *.unfiltered.json.
-    Returns (count_removed, removed_names).
-    """
-    if not skip_set or not os.path.exists(start_clicks_json):
-        return 0, []
-    with open(start_clicks_json) as f:
-        clicks = json.load(f)
-    removed = sorted(d for d in skip_set if d in clicks)
-    if not removed:
-        return 0, []
-    backup = start_clicks_json + ".unfiltered.json"
-    if not os.path.exists(backup):
-        with open(backup, "w") as f:
-            json.dump(clicks, f, indent=2)
-    for d in removed:
-        clicks.pop(d, None)
-    with open(start_clicks_json, "w") as f:
-        json.dump(clicks, f, indent=2)
-    return len(removed), removed
-
-
-def _post_collapse_complete(gsam_data_dir, num_components, num_labels):
-    """All demos have masks_components/<i>/ (i ∈ 0..C-1) AND masks_<j>/
-    (j ∈ 0..N-1) populated to match rgb count. This is the steady state
-    after a successful SAM2 + collapse_components run."""
-    gsam_path = Path(gsam_data_dir)
-    if not gsam_path.exists():
-        return False
-    saw_demo = False
-    for d in sorted(gsam_path.iterdir()):
-        if not (d.is_dir() and d.name.startswith("demo_")):
-            continue
-        rgb_dir = d / "rgb"
-        if not rgb_dir.is_dir():
-            continue
-        rgb_count = len(list(rgb_dir.iterdir()))
-        if rgb_count == 0:
-            continue
-        saw_demo = True
-        comp_root = d / "masks_components"
-        for i in range(num_components):
-            if not (comp_root / str(i)).is_dir():
-                return False
-        for j in range(num_labels):
-            mask_dir = d / f"masks_{j}"
-            if not mask_dir.is_dir():
-                return False
-            if len(list(mask_dir.iterdir())) != rgb_count:
-                return False
-    return saw_demo
+def _parse_cuda_device_mapping(cuda_devices):
+    cuda_devices = str(cuda_devices).strip()
+    if cuda_devices == "-1":
+        raise ValueError(
+            "Config error: run_segmentation_parallel.py requires explicit env.cuda_devices "
+            "because SAM2 child processes need visible-local --gpu_ids. "
+            "Example: env.cuda_devices: \"7\"."
+        )
+    physical_gpu_ids = [gpu.strip() for gpu in cuda_devices.split(",") if gpu.strip()]
+    if not physical_gpu_ids:
+        raise ValueError("Config error: env.cuda_devices is empty.")
+    local_gpu_ids = [str(i) for i in range(len(physical_gpu_ids))]
+    return ",".join(physical_gpu_ids), local_gpu_ids
 
 
 def sam2_outputs_exist(gsam_data_dir, num_objects, start_clicks=None):
@@ -309,8 +177,48 @@ def main():
     homo_overlap       = cfg['params'].get('homo_overlap', None)
     use_box_prompt     = cfg['params'].get('use_box_prompt', True)
 
-    # Parse GPU IDs from cuda_devices string (e.g. "0" -> [0], "0,1" -> [0, 1])
-    gpu_ids = [int(g.strip()) for g in str(env_cfg['cuda_devices']).split(',')]
+    gsam_script = _resolve_external_script(
+        env_cfg,
+        "gsam_script_path",
+        "gsam_repo_dir",
+        "grounded_sam2_gd1.5_demo.py",
+        "GSAM script",
+    )
+    gsam_work_dir = _resolve_required_path(
+        env_cfg.get("gsam_work_dir", env_cfg.get("gsam_repo_dir")),
+        "env.gsam_work_dir",
+    )
+    sam2_work_dir = _resolve_required_path(
+        env_cfg.get("sam2_work_dir", env_cfg.get("sam2_repo_dir")),
+        "env.sam2_work_dir",
+    )
+    sam2_video_script = _resolve_external_script(
+        env_cfg,
+        "sam2_video_script_path",
+        "sam2_repo_dir",
+        "notebooks/run_sam_video_parallel.py",
+        "SAM2 video script",
+    )
+    generate_masked_rgb_script = _resolve_external_script(
+        env_cfg,
+        "generate_masked_rgb_script_path",
+        "sam2_repo_dir",
+        "generate_masked_rgb_parallel.py",
+        "SAM2 masked RGB script",
+    )
+    pack_rgba_script = _resolve_required_path(
+        env_cfg.get("pack_rgba_script_path", repo_path("data", "pack_rgba_parallel.py")),
+        "pack_rgba script",
+    )
+    invert_masks_script = _resolve_required_path(
+        env_cfg.get("invert_masks_script_path", repo_path("data", "invert_masks_parallel.py")),
+        "invert_masks script",
+    )
+    sam2_sanity_check_script = _resolve_required_path(
+        env_cfg.get("sam2_sanity_check_script_path", repo_path("segmentation_utils", "sam2_sanity_check.py")),
+        "sam2_sanity_check script",
+    )
+    cuda_visible_str, local_gpu_ids = _parse_cuda_device_mapping(env_cfg['cuda_devices'])
 
     # gsam_data_dir: auto-redirect to cropped version when center_crop_colmap is set
     if center_crop_colmap and 'gsam_data_dir' not in data_cfg:
@@ -445,7 +353,7 @@ def main():
     #   Produces: {input_dir}/il_frames_padded_cropped/demo_*/rgb/
     # -------------------------------------------------------------------------
     if center_crop_colmap:
-        crop_frames_script = os.path.join(os.path.dirname(__file__), "crop_il_frames.py")
+        crop_frames_script = repo_path("crop_il_frames.py")
         run_step(
             "crop_il_frames",
             f"python3 {crop_frames_script} "
@@ -456,6 +364,7 @@ def main():
             env_name=env_cfg['sam2_env'],
             work_dir=input_dir,
             cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # -------------------------------------------------------------------------
@@ -522,7 +431,7 @@ def main():
     else:
         if num_objects  == 1:
             gsam_cmd = (
-                f"python3 {GSAM_SCRIPT} "
+                f"python3 {gsam_script} "
                 f"--data_dir {gsam_data_dir} "
                 f"--class_name \"{class_name}\" "
                 f"--output_dir {gsam_output_dir}"
@@ -532,14 +441,14 @@ def main():
                 gsam_cmd,
                 log_file=gsam_log,
                 env_name=env_cfg['gsam_env'],
-                work_dir=GSAM_WORK_DIR,
+                work_dir=gsam_work_dir,
                 cuda_visible=env_cfg['cuda_devices'],
-                extra_env_vars=gsam_extra_env,
+                conda_bin=env_cfg.get('conda_bin'),
             )
             _wandb_log_clicks_table(start_clicks_json)
         else:
             gsam_cmd = (
-                f"python3 {GSAM_SCRIPT} "
+                f"python3 {gsam_script} "
                 f"--data_dir {gsam_data_dir} "
                 f"--class_names_json {data_cfg['class_names_json']} "
                 f"--mapping_json {data_cfg['mapping']} "
@@ -550,9 +459,9 @@ def main():
                 gsam_cmd,
                 log_file=gsam_log,
                 env_name=env_cfg['gsam_env'],
-                work_dir=GSAM_WORK_DIR,
+                work_dir=gsam_work_dir,
                 cuda_visible=env_cfg['cuda_devices'],
-                extra_env_vars=gsam_extra_env,
+                conda_bin=env_cfg.get('conda_bin'),
             )
             _wandb_log_clicks_table(start_clicks_json)
 
@@ -630,10 +539,10 @@ def main():
     elif not overwrite_sam2 and sam2_can_skip:
         log_skip(sam2_log, f"SAM2 auto-skipped: outputs already exist in {gsam_data_dir}.")
     else:
-        gpu_ids_str = ' '.join(str(g) for g in gpu_ids)
+        gpu_ids_str = ' '.join(local_gpu_ids)
 
         sam2_video_cmd = (
-            f"python3 notebooks/run_sam_video_parallel.py "
+            f"python3 {sam2_video_script} "
             f"--root_dir {gsam_data_dir} "
             f"--clicks_json {start_clicks_json} "
             f"--num_objects {num_components} "
@@ -646,8 +555,9 @@ def main():
             sam2_video_cmd,
             log_file=sam2_log,
             env_name=env_cfg['sam2_env'],
-            work_dir=SAM2_WORK_DIR,
+            work_dir=sam2_work_dir,
             cuda_visible=cuda_visible_str,
+            conda_bin=env_cfg.get('conda_bin'),
         )
 
     # Collapse component masks → label masks. After this, masks_<j>/ holds
@@ -693,7 +603,7 @@ def main():
 
             run_step(
                 f"generate_masked_rgb_{i}",
-                f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
+                f"python3 {generate_masked_rgb_script} "
                 f"--root_dir {gsam_data_dir} "
                 f"--mask-dir masks_{i} "
                 f"--output-dir masked_rgb_{i} "
@@ -701,8 +611,9 @@ def main():
                 f"--workers 16",
                 log_file=os.path.join(log_dir, f"02a_generate_masked_rgb_{i}.log"),
                 env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
+                work_dir=sam2_work_dir,
                 cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
             _wandb_log_demo_videos(f"step_masked_rgb_{i}", f"masked_rgb_{i}")
 
@@ -717,114 +628,76 @@ def main():
                 f"--workers 16",
                 log_file=os.path.join(log_dir, f"02b_merge_demos_{i}.log"),
                 env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
+                work_dir=sam2_work_dir,
                 cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
             run_step(
                 f"pack_rgba_{i}",
-                f"python3 {PIPELINE_DIR}/pack_rgba_parallel.py "
+                f"python3 {pack_rgba_script} "
                 f"--images-dir {merged_demos_dir}/rgb "
                 f"--masks-dir {merged_demos_dir}/masks_{i} "
                 f"--output-dir {merged_demos_dir}/images_rgba_{i} "
                 f"--workers 16",
                 log_file=os.path.join(log_dir, f"02c_pack_rgba_{i}.log"),
                 env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
+                work_dir=sam2_work_dir,
                 cuda_visible=env_cfg['cuda_devices'],
+                conda_bin=env_cfg.get('conda_bin'),
             )
 
-        def combined_wave():
-            run_step(
-                "generate_masked_rgb_combined",
-                f"python3 {SAM2_WORK_DIR}/generate_masked_rgb_parallel.py "
-                f"--root_dir {gsam_data_dir} "
-                f"--mask-dir masks_combined "
-                f"--output-dir masked_rgb_combined "
-                f"{'--overwrite ' if overwrite_sam2 else ''}"
-                f"--workers 16",
-                log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
-                env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
-                cuda_visible=env_cfg['cuda_devices'],
-            )
-            _wandb_log_demo_videos("step_masked_rgb_combined", "masked_rgb_combined")
+        # --- Combined: generate masked RGB and merge demos ---
+        merged_demos_combined = os.path.join(gsam_data_dir, "merged_demos_combined")
 
-            run_step(
-                "merge_demos_combined",
-                f"python3 merge_demos_parallel.py "
-                f"--root_dir {gsam_data_dir} "
-                f"--output_dir {merged_demos_combined} "
-                f"--start_end_frame_json {global_frames_json} "
-                f"--masks_dir masks_combined "
-                f"--masked_rgb_dir masked_rgb_combined "
-                f"{'--overwrite ' if overwrite_sam2 else ''}"
-                f"--workers 16",
-                log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
-                env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
-                cuda_visible=env_cfg['cuda_devices'],
-            )
+        run_step(
+            "generate_masked_rgb_combined",
+            f"python3 {generate_masked_rgb_script} "
+            f"--root_dir {gsam_data_dir} "
+            f"--mask-dir masks_combined "
+            f"--output-dir masked_rgb_combined "
+            f"--workers 16",
+            log_file=os.path.join(log_dir, "03a_generate_masked_rgb_combined.log"),
+            env_name=env_cfg['sam2_env'],
+            work_dir=sam2_work_dir,
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
+        )
 
-        # Per-object waves and the combined wave touch disjoint directories, so
-        # run them concurrently. Cap parallelism so we don't blow up CPU when each
-        # underlying script already uses --workers 16.
-        post_parallel = cfg['params'].get('postprocess_parallel', min(num_objects + 1, 4))
-        with ThreadPoolExecutor(max_workers=post_parallel) as ex:
-            futures = [ex.submit(per_object_wave, i) for i in range(num_objects)]
-            futures.append(ex.submit(combined_wave))
-            for fut in futures:
-                fut.result()
+        run_step(
+            "merge_demos_combined",
+            f"python3 merge_demos.py "
+            f"--root_dir {gsam_data_dir} "
+            f"--output_dir {merged_demos_combined} "
+            f"--start_end_frame_json {global_frames_json} "
+            f"--masks_dir masks_combined "
+            f"--masked_rgb_dir masked_rgb_combined",
+            log_file=os.path.join(log_dir, "03b_merge_demos_combined.log"),
+            env_name=env_cfg['sam2_env'],
+            work_dir=sam2_work_dir,
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
+        )
 
-        # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians).
-        # `data.scene_keep_objects` (list of parent names) lets the user keep
-        # specific objects visible in the scene reconstruction — those parents'
-        # masks are excluded from the union before inversion.
-        invert_masks_log = os.path.join(log_dir, "03c_invert_masks.log")
-        if 'invert_masks' in skip:
-            log_skip(invert_masks_log, "invert_masks skipped via skip='invert_masks'.")
-        else:
-            keep_set = set(data_cfg.get('scene_keep_objects', []) or [])
-            if keep_set:
-                parent_names = ([o['name'] for o in objects_decl] if objects_decl
-                                else [class_name])
-                unknown = keep_set - set(parent_names)
-                if unknown:
-                    raise ValueError(
-                        f"data.scene_keep_objects references unknown parents: {sorted(unknown)}. "
-                        f"Known parents: {parent_names}"
-                    )
-                invert_dirs = [
-                    f"{gsam_data_dir}/merged_demos_{j}/masks_{j}"
-                    for j, name in enumerate(parent_names) if name not in keep_set
-                ]
-                if not invert_dirs:
-                    raise ValueError(
-                        "data.scene_keep_objects keeps every parent — nothing left "
-                        "to carve out of the scene mask."
-                    )
-                masks_arg = "--masks_dirs " + " ".join(invert_dirs)
-                print(f"[invert_masks] keeping {sorted(keep_set)} in scene; "
-                      f"inverting union of {invert_dirs}")
-            else:
-                masks_arg = f"--masks_dir {merged_demos_combined}/masks_combined"
-            run_step(
-                "invert_masks",
-                f"python3 {PIPELINE_DIR}/data/invert_masks_parallel.py "
-                f"{masks_arg} "
-                f"--out_dir {colmap_out_path}/scene_masks "
-                f"--global_start_end_json {global_frames_json} "
-                f"--workers 16",
-                log_file=invert_masks_log,
-                env_name=env_cfg['sam2_env'],
-                work_dir=SAM2_WORK_DIR,
-                cuda_visible=env_cfg['cuda_devices'],
-            )
+        # Invert combined masks → scene_colmap/scene_masks (used by wild-gaussians)
+        run_step(
+            "invert_masks",
+            f"python3 {invert_masks_script} "
+            f"--masks_dir {merged_demos_combined}/masks_combined "
+            f"--out_dir {colmap_out_path}/scene_masks "
+            f"--global_start_end_json {global_frames_json} "
+            f"--workers 16",
+            log_file=os.path.join(log_dir, "03c_invert_masks.log"),
+            env_name=env_cfg['sam2_env'],
+            work_dir=sam2_work_dir,
+            cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
+        )
 
         # Sanity check visualisation
         run_step(
             "sam2_sanity_check",
-            f"python3 {PIPELINE_DIR}/segmentation_utils/sam2_sanity_check.py "
+            f"python3 {sam2_sanity_check_script} "
             f"--root_dir {gsam_data_dir} "
             f"--out_dir {input_dir}/sam2_sanity_check "
             f"--colmap_path {colmap_dir_name} "
@@ -832,8 +705,9 @@ def main():
             f"--global_start_end_json {global_frames_json}",
             log_file=os.path.join(log_dir, "03d_sam2_sanity_check.log"),
             env_name=env_cfg['sam2_env'],
-            work_dir=SAM2_WORK_DIR,
+            work_dir=sam2_work_dir,
             cuda_visible=env_cfg['cuda_devices'],
+            conda_bin=env_cfg.get('conda_bin'),
         )
         _wandb_log_sanity_gifs(os.path.join(input_dir, "sam2_sanity_check"))
 

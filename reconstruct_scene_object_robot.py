@@ -25,9 +25,6 @@ Usage:
         --out_dir /tmp/recon_test --robot_alpha 0.9 --save_frames
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-
 import argparse
 import json
 import os
@@ -38,6 +35,10 @@ import numpy as np
 import yaml
 from tqdm import tqdm
 from nerfbaselines import load_checkpoint
+
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
 
 from processing_utils.scene_render_utils import load_colmap_cameras, make_camera, render_frame
 from processing_utils.object_render_utils import (

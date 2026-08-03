@@ -19,10 +19,6 @@ Usage:
         [--demo_names demo_21] [--out_dir ...]
 """
 
-import sys
-sys.path.insert(0, "/data/sateesh/3D-moma/gsplat/examples")
-sys.path.insert(0, "/home/ec2-user/object-gsplat/examples")
-
 import argparse
 import json
 import os
@@ -31,7 +27,10 @@ import cv2
 import numpy as np
 import yaml
 
-import sim3_io
+from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+
+configure_vendored_gsplat_paths()
+
 from processing_utils.object_render_utils import (
     load_runner,
     get_intrinsics,
