@@ -33,18 +33,35 @@ def _copy_or_slice_dataset(obj, dst_parent, name, start, end, ref_len):
         obj.file.copy(obj, dst_parent, name=name)
 
 
-def _write_video(video_path, images, fps=30.0):
+def _write_video(video_path, images, fps=30.0, source_bgr=False):
+    # ★ THIS MUST HONOUR source_bgr EXACTLY AS _write_padded_pngs DOES, and it did not.
+    #   `cv2.VideoWriter.write` wants BGR, so handing it a SIM frame (the h5 stores RGB) writes a
+    #   channel-swapped video -- while the PNGs written a few lines below came out correct. The
+    #   fix had been applied to one writer and not its neighbour.
+    #   WHAT THAT COSTS, measured on the from-scratch sim tree 2026-10-21: merged.mp4 is swapped,
+    #   so `shared_frames_merged` is swapped, so the scene COLMAP and the SCENE SPLAT are trained
+    #   on swapped colour -- and every generated composite comes out blue where the recording is
+    #   warm wood (table patch 124,171,203 against the recording's 208,177,129). Real is correct
+    #   throughout, because its h5 is already BGR and the no-op branch happens to be right.
+    #   ★ The per-demo PNGs are FINE in both domains, which is why this hid: the masks, and
+    #     everything built from them, are unaffected.
     H, W = images.shape[1], images.shape[2]
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
     out = cv2.VideoWriter(video_path, fourcc, fps, (W, H))
     for img in images:
-        out.write(img)
+        out.write(img if source_bgr else cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
     out.release()
 
 
-def _write_padded_pngs(rgb_dir, images, end_inclusive):
+def _write_padded_pngs(rgb_dir, images, end_inclusive, source_bgr=False):
+    # SIM h5 stores tiago_head_image as RGB, so it must be flipped for cv2.imwrite (which wants BGR).
+    # The REAL-WORLD captures store it as BGR already -- flipping those double-swaps and every
+    # downstream consumer (GSAM/SAM2/COLMAP/VGGT/gsplat) sees wrong colour. Pass source_bgr=True
+    # for real data. Verified on man_mar_28_viewpoint3/demo_57: read as BGR the skin tone and the
+    # wooden floor are correct; read as RGB the arm is blue.
     for i in range(0, end_inclusive + 1):
-        cv2.imwrite(os.path.join(rgb_dir, f"{i:06d}.png"), images[i])
+        img = images[i] if source_bgr else cv2.cvtColor(images[i], cv2.COLOR_RGB2BGR)
+        cv2.imwrite(os.path.join(rgb_dir, f"{i:06d}.png"), img)
 
 
 def _write_sliced_h5(sliced_path, src_file, images, start, end, ref_len):
@@ -79,7 +96,9 @@ def _write_sliced_h5(sliced_path, src_file, images, start, end, ref_len):
 
 
 def process_single_demo(args_tuple):
-    h5_path, video_path, padded_rgb_dir, sliced_h5_path, start_end = args_tuple
+    # source_bgr is optional so older 5-tuple callers keep working unchanged.
+    h5_path, video_path, padded_rgb_dir, sliced_h5_path, start_end = args_tuple[:5]
+    source_bgr = args_tuple[5] if len(args_tuple) > 5 else False
     demo = os.path.splitext(os.path.basename(h5_path))[0]
 
     start_idx, end_idx, _ = start_end
@@ -118,11 +137,11 @@ def process_single_demo(args_tuple):
 
         if video_needed:
             os.makedirs(os.path.dirname(video_path), exist_ok=True)
-            _write_video(video_path, images)
+            _write_video(video_path, images, source_bgr=source_bgr)
 
         if padded_needed:
             os.makedirs(padded_rgb_dir, exist_ok=True)
-            _write_padded_pngs(padded_rgb_dir, images, padded_end_inclusive)
+            _write_padded_pngs(padded_rgb_dir, images, padded_end_inclusive, source_bgr)
 
         if sliced_needed:
             os.makedirs(os.path.dirname(sliced_h5_path), exist_ok=True)
@@ -145,6 +164,9 @@ def main():
                         help='JSON mapping demo -> [start, end, nav_end] (from get_IL_frames_parallel.py)')
     parser.add_argument('--workers', type=int, default=None,
                         help='Number of parallel workers (default: cpu_count // 2)')
+    parser.add_argument('--source_bgr', action='store_true',
+                        help='Source h5 stores tiago_head_image as BGR (real-world captures). '
+                             'Sim h5 is RGB, so leave this off for sim data.')
     args = parser.parse_args()
 
     videos_dir = os.path.join(args.output_root, "videos")
@@ -172,7 +194,7 @@ def main():
         padded_rgb_dir = os.path.join(padded_root, demo, 'rgb')
         sliced_h5_path = os.path.join(sliced_root, demo + '.h5')
         job_args.append(
-            (h5_path, video_path, padded_rgb_dir, sliced_h5_path, start_end[demo])
+            (h5_path, video_path, padded_rgb_dir, sliced_h5_path, start_end[demo], args.source_bgr)
         )
 
     wandb_logging.resume_run(args.output_root)

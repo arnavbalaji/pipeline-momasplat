@@ -235,7 +235,16 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
             names, bboxes = _apply_median_size_filter(registered, mask_dir, center_crop=center_crop)
         return _apply_nav_stride(names, bboxes, nav_stride)
 
-    # Multiple demos: select best by registration count (>50) and median bbox area
+    # Multiple demos: select best by registration count (>50) and median bbox area.
+    #
+    # MOMA_NAV_ALL_CLIPS=1 pools the registered frames from EVERY nav clip instead of keeping only
+    # the single best one. Picking one clip discards the other 11, which is what left P1's Sim(3)
+    # bridge with 29 frames out of 525 available, and left P3's with only 6 frames shared with its
+    # scene model (its best single clip barely registered). Pooling is opt-in so every previous run
+    # reproduces exactly.
+    pool_all = os.environ.get("MOMA_NAV_ALL_CLIPS", "") == "1"
+    pooled = []
+
     best_registered, best_area = None, -1.0
     for demo_name, interval in demos_with_intervals:
         demo_cands = [f for f in nav_cands if is_frame_in_intervals(f, [interval])]
@@ -254,8 +263,19 @@ def _filter_nav_frames_by_scene(nav_cands, mask_dir, colmap_model_path, nav_demo
             continue
         median_area = float(np.median(areas))
         print(f"[filter_frames]   {demo_name}: {len(registered)} registered, median area={median_area:.0f}")
+        pooled.extend(registered)
         if median_area > best_area:
             best_area, best_registered = median_area, registered
+
+    if pool_all and pooled:
+        pooled = sorted(set(pooled))
+        print(f"[filter_frames] MOMA_NAV_ALL_CLIPS=1: pooling {len(pooled)} registered nav frames "
+              f"from ALL clips (best single clip had {len(best_registered or [])})")
+        if skip_median_filter:
+            names, bboxes = _collect_nav_frames(pooled, mask_dir, None, center_crop)
+        else:
+            names, bboxes = _apply_median_size_filter(pooled, mask_dir, center_crop=center_crop)
+        return _apply_nav_stride(names, bboxes, nav_stride)
 
     if best_registered is None:
         print("[filter_frames] Warning: no nav demo had >50 registered frames; keeping all valid nav frames.")
@@ -341,6 +361,18 @@ def _prefetch_rgbs(candidates, masks_rgb_dir, center_crop, workers):
     Memory: ~6 MB per full-res 1920x1080 RGB; budget accordingly. For this
     pipeline (~6500 frames) it's ~38 GB — fits in our host's 745 GB RAM.
     """
+    # ★ BOUNDED (2026-09-04). The docstring above budgets ~38 GB for ~6500 frames. The real
+    # dataset has 90 manipulation demos = 28,470 candidates = ~171 GB of full-res RGB, on top of
+    # whatever else is on the box. It thrashed: 1.2 img/s against 25 img/s measured for the same
+    # files read straight from disk, with the GPU idle behind it for hours.
+    # Cache only up to RGB_CACHE_MAX; past that `_load_rgb` reads on demand (same images, same
+    # decisions -- only the tie-break's read path changes).
+    cap = int(os.environ.get("RGB_CACHE_MAX", "6000"))
+    if len(candidates) > cap:
+        print(f"[filter_frames] {len(candidates)} candidates > RGB_CACHE_MAX={cap}; "
+              f"skipping the full-res RGB prefetch and reading tie-break frames on demand",
+              flush=True)
+        return {}
     rgbs = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futures = [ex.submit(_read_rgb_for_cache, n, masks_rgb_dir, center_crop) for n in candidates]
@@ -369,7 +401,10 @@ def _filter_man_frames(candidates, mask_dir, masks_rgb_dir, size_threshold, maxi
     rgb_cache = _prefetch_rgbs(candidates, masks_rgb_dir, center_crop, workers)
 
     def _load_rgb(name):
-        return rgb_cache.get(name)
+        if name in rgb_cache:
+            return rgb_cache[name]
+        # cache bounded out (see _prefetch_rgbs): read this one frame from disk
+        return _read_rgb_for_cache(name, masks_rgb_dir, center_crop)[1]
 
     names, bboxes = [], []
     prev_bbox = None
@@ -579,6 +614,34 @@ def remove_stationary_frames(mask_dir, masks_rgb_dir, size_threshold=0.95, maxim
                   f"kept {len(kept_pairs)}.")
             nav_names = [n for n, _ in kept_pairs]
             nav_bboxes = [b for _, b in kept_pairs]
+
+        # ★★★★★ CAP THE NAV SHARE FIRST, OR NAV STARVES THE CARRY.
+        #   `budget_for_man = vggt_max_frames - len(nav_names)` gives nav an UNBOUNDED first
+        #   claim on the budget. With one or two nav clips that is harmless; with `nav_all_clips`
+        #   over a 15-clip capture the nav frames eat almost the whole 400 and the manipulation
+        #   demos get what is left.
+        #   MEASURED 2026-10-25 on the 17-demo sim staging: demo_8 came out with **1** VGGT frame
+        #   inside its manipulation span (the 4-demo staging gave 27), so §6.4 had one rotation
+        #   to interpolate and `object-poses` stopped with "too few constraints to build a
+        #   trajectory". The scene got BETTER with more clips and the object got WORSE -- the two
+        #   stages want opposite things from the staging, and only this line couples them.
+        #   ★ Nav frames are there for SCALE (§6.2.2); a few dozen suffice -- the 4-demo run
+        #     submitted ~25 and fitted fine. The carry needs as many manipulation frames as it
+        #     can get. So nav is capped at a FRACTION of the budget and uniformly subsampled,
+        #     which keeps every clip represented while leaving the rest to the carry.
+        _nav_frac = float(os.environ.get("MOMA_NAV_BUDGET_FRAC", "0.5"))
+        _nav_cap = max(8, int(round(_nav_frac * vggt_max_frames)))
+        if len(nav_names) > _nav_cap:
+            _paired_nav = sorted(zip(nav_names, nav_bboxes),
+                                 key=lambda nb: int(nb[0].split(".")[0]))
+            _idx = np.unique(np.linspace(0, len(_paired_nav) - 1, _nav_cap).round().astype(int))
+            _kept = [_paired_nav[i] for i in _idx]
+            print(f"[filter_frames] Nav cap: {len(nav_names)} nav frames exceed "
+                  f"{_nav_frac:.0%} of the {vggt_max_frames}-frame budget; uniform-subsampled "
+                  f"to {len(_kept)} so the manipulation carry is not starved "
+                  f"(MOMA_NAV_BUDGET_FRAC to change).")
+            nav_names = [n for n, _ in _kept]
+            nav_bboxes = [b for _, b in _kept]
 
         # Cap man-frame count so total stays within VGGT's max budget
         # (ref-frame splice + VGGT's own [:400] truncation can clip the natsort tail

@@ -80,8 +80,13 @@ def render_composed_frame(scene_method, scene_cam, nvs_pose34,
 
 
 def render_composed_frame_with_depth(scene_method, scene_cam, nvs_pose34,
-                                     runner, cfg, K, obj_h, obj_w, T_WO):
+                                     runner, cfg, K, obj_h, obj_w, T_WO,
+                                     obj_scale_k=1.0, obj_cam_ref=None):
     """Like render_composed_frame but also returns depth and raw components.
+
+    obj_scale_k / obj_cam_ref: drift fix. Scaling the object about its reference camera by k (same
+    head-on size, k x less parallax) is equivalent to shrinking the object-camera's displacement from
+    the reference (obj_cam_ref = object cam position at the UNPERTURBED view) by 1/k. Applied per frame.
 
     Returns:
         scene_bgr:  [H, W, 3] uint8
@@ -97,12 +102,27 @@ def render_composed_frame_with_depth(scene_method, scene_cam, nvs_pose34,
     scene_depth = scene_outputs["depth"]
 
     # --- Object ---
+    obj_rgb, obj_alpha, obj_depth = render_object_layer(
+        runner, cfg, K, obj_h, obj_w, nvs_pose34, T_WO,
+        obj_scale_k=obj_scale_k, obj_cam_ref=obj_cam_ref)
+
+    return scene_bgr, scene_depth, obj_rgb, obj_alpha, obj_depth
+
+
+def render_object_layer(runner, cfg, K, obj_h, obj_w, nvs_pose34, T_WO,
+                        obj_scale_k=1.0, obj_cam_ref=None):
+    """Rasterize ONE object gsplat at this camera. Returns (rgb uint8, alpha [H,W,1], depth [H,W]).
+
+    Factored out of render_composed_frame_with_depth so distractor objects can be rendered the same
+    way the target is -- same pose maths, same drift fix -- just called once per object.
+    """
     T_WC_new = np.eye(4)
     T_WC_new[:3, :] = nvs_pose34
     T_OC_new = derive_object_pose(T_WO, T_WC_new)
-    obj_rgb, obj_alpha, obj_depth = render_single_pose_raw(runner, cfg, K, obj_h, obj_w, T_OC_new)
-
-    return scene_bgr, scene_depth, obj_rgb, obj_alpha, obj_depth
+    if obj_scale_k != 1.0 and obj_cam_ref is not None:
+        T_OC_new = T_OC_new.copy()
+        T_OC_new[:3, 3] = np.asarray(obj_cam_ref) + (T_OC_new[:3, 3] - np.asarray(obj_cam_ref)) / obj_scale_k
+    return render_single_pose_raw(runner, cfg, K, obj_h, obj_w, T_OC_new)
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +170,8 @@ def composite_robot(scene_obj_bgr, robot_bgr, robot_alpha, robot_mask):
 
 def composite_with_depth(scene_bgr, scene_depth, obj_rgb, obj_alpha, obj_depth,
                           robot_bgr, robot_mask, robot_depth,
-                          obj_alpha_blend, robot_alpha_blend):
+                          obj_alpha_blend, robot_alpha_blend,
+                          extra_objects=None, return_masks=False):
     """Depth-aware compositing: object and robot always on top of scene.
 
     Object pixels (alpha > 0) are always overlaid on scene (no depth test vs scene).
@@ -165,23 +186,42 @@ def composite_with_depth(scene_bgr, scene_depth, obj_rgb, obj_alpha, obj_depth,
     result = scene_bgr.astype(np.float32)
     # Composed depth starts from scene; overwritten by object/robot for the saved map
     composed_depth = scene_depth.copy()
-    # Visibility baseline: inf so robot is always shown over bare scene pixels
-    visibility_depth = np.full(scene_depth.shape, np.inf, dtype=np.float32)
 
-    # Object: no depth test vs scene — always overlay where alpha > 0
-    alpha_2d = obj_alpha[..., 0]  # [H, W]
-    eff_alpha_2d = alpha_2d * obj_alpha_blend  # effective per-pixel opacity
-    obj_visible = alpha_2d > 0
-    if obj_visible.any():
-        obj_bgr = obj_rgb[:, :, ::-1].astype(np.float32)
-        blended = eff_alpha_2d[..., None] * obj_bgr + (1.0 - eff_alpha_2d[..., None]) * result
-        result = np.where(obj_visible[..., None], blended, result)
-        composed_depth = np.where(obj_visible, obj_depth, composed_depth)
-        # Only treat object pixels as occluding the robot when they are
-        # sufficiently opaque (eff_alpha >= 0.5).  Semi-transparent edges
-        # (splat fringe) leave visibility_depth at inf so the robot shows through.
-        obj_solid = eff_alpha_2d >= 0.5
-        visibility_depth = np.where(obj_solid, obj_depth, visibility_depth)
+    # --- Objects: target first, then any distractors -------------------------------------------
+    # With ONE object you can paint it straight onto the scene, which is what this used to do.
+    # With N you cannot: a distractor standing BEHIND the target would paint over it. So the layers
+    # are blended back-to-front in per-pixel depth order. With a single layer this reduces exactly
+    # to the old behaviour (a pixel with alpha 0 blends as a no-op).
+    layers = [(obj_rgb, obj_alpha, obj_depth)]
+    if extra_objects:
+        layers += list(extra_objects)
+    L = len(layers)
+    H, W = scene_depth.shape
+
+    A = np.empty((L, H, W), np.float32)          # effective per-pixel opacity
+    C = np.empty((L, H, W, 3), np.float32)       # BGR colour
+    D = np.empty((L, H, W), np.float32)          # depth, +inf where the layer is transparent
+    for i, (rgb_i, alpha_i, depth_i) in enumerate(layers):
+        a2d = alpha_i[..., 0] if alpha_i.ndim == 3 else alpha_i
+        A[i] = a2d * obj_alpha_blend
+        C[i] = rgb_i[:, :, ::-1].astype(np.float32)
+        D[i] = np.where(a2d > 0, depth_i, np.inf)
+
+    # far -> near. Transparent pixels are +inf so they sort first and blend as no-ops.
+    order = np.argsort(-D, axis=0)
+    As = np.take_along_axis(A, order, axis=0)
+    Cs = np.take_along_axis(C, order[..., None], axis=0)
+    for k in range(L):
+        a = As[k][..., None]
+        result = a * Cs[k] + (1.0 - a) * result
+
+    nearest = D.min(axis=0)
+    any_obj = np.isfinite(nearest)
+    composed_depth = np.where(any_obj, nearest, composed_depth)
+
+    # Robot occlusion: only sufficiently opaque object pixels occlude (eff_alpha >= 0.5); the splat
+    # fringe must not. Across N objects this is the NEAREST solid object depth, not the target's.
+    visibility_depth = np.where(A >= 0.5, D, np.inf).min(axis=0).astype(np.float32)
 
     # Robot: depth test vs object only — always shown over bare scene pixels
     robot_visible = (robot_mask > 0) & (robot_depth < visibility_depth)
@@ -190,5 +230,28 @@ def composite_with_depth(scene_bgr, scene_depth, obj_rgb, obj_alpha, obj_depth,
         blended = robot_alpha_blend * robot_f + (1.0 - robot_alpha_blend) * result
         result = np.where(robot_visible[..., None], blended, result)
         composed_depth = np.where(robot_visible, robot_depth, composed_depth)
+
+    if return_masks:
+        # EXACT layer masks, taken from the compositor's OWN decisions -- not reconstructed.
+        #   robot   : the renderer's visibility test, verbatim
+        #   object  : effective object opacity, minus wherever the robot won
+        #   scene   : whatever neither claimed
+        # obj_alpha_soft keeps the splat's anti-aliased fringe; seg is the hard 3-way label.
+        obj_eff = A.max(axis=0).astype(np.float32)
+        # ★ THRESHOLD AT 0.5, NOT >0. A 3DGS silhouette has an anti-aliased fringe of
+        # near-transparent pixels; labelling every one of them "object" gives a mask with a
+        # visible halo that is wrong on inspection. 0.5 is not an arbitrary pick -- it is the
+        # SAME solidity threshold the compositor already uses for its own occlusion test
+        # (visibility_depth above), so seg and the robot depth test agree by construction.
+        # The exact soft coverage is not lost: obj_alpha_soft below keeps it per pixel.
+        obj_vis = (obj_eff >= 0.5) & (~robot_visible)
+        seg = np.zeros(robot_visible.shape, np.uint8)
+        seg[obj_vis] = 1
+        seg[robot_visible] = 2
+        masks = dict(seg=seg,
+                     obj_alpha_soft=np.clip(obj_eff * 255.0, 0, 255).astype(np.uint8),
+                     robot=robot_visible.astype(np.uint8),
+                     object=obj_vis.astype(np.uint8))
+        return result.astype(np.uint8), composed_depth, masks
 
     return result.astype(np.uint8), composed_depth

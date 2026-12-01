@@ -105,12 +105,40 @@ def main():
     # Fresh front-end: feature extraction + exhaustive matching on OUR frames.
     if db.exists():
         db.unlink()
-    _run([args.colmap_bin, "feature_extractor", "--database_path", db,
-          "--image_path", imgs, "--image_list_path", all_list,
-          "--ImageReader.single_camera", "1",
-          "--ImageReader.camera_model", "PINHOLE",
-          "--ImageReader.camera_params", args.camera_params,
-          "--FeatureExtraction.use_gpu", "0"], "feature_extractor (all frames)")
+    # ★★★★★ MASK THE OBJECT OUT OF FEATURE EXTRACTION, NOT JUST OUT OF THE LOSS.
+    #   The segmentation stage writes inverted (object-removed) masks and the splat was already
+    #   receiving them via `sampling_masks_path` -- but that masks the LOSS only. COLMAP was
+    #   still extracting SIFT features ON the object (measured: 12.98% of triangulated
+    #   observations landed inside the object mask, against the ~3.4% of frame area it covers --
+    #   3.8x over-represented, because a bottle is the highest-contrast thing on a plain table).
+    #   WildGaussians then initialises Gaussians at those points and the loss mask excludes
+    #   exactly those pixels from supervision, so they are NEVER CORRECTED and persist as a
+    #   GHOST OBJECT baked into the static scene. A loss mask without a matching INIT mask is
+    #   worse than no mask at all.
+    #   run_scene_gsplat_with_gsam.py already builds the symlink farm COLMAP's convention wants
+    #   (for image `000000.png` it reads `<mask_path>/000000.png.png` and extracts no features
+    #   where the mask is black); nothing ever passed the flag, so it was read by nobody.
+    mask_dir = cdir / "masks"
+    feat_cmd = [args.colmap_bin, "feature_extractor", "--database_path", db,
+                "--image_path", imgs, "--image_list_path", all_list,
+                "--ImageReader.single_camera", "1",
+                "--ImageReader.camera_model", "PINHOLE",
+                "--ImageReader.camera_params", args.camera_params,
+                "--FeatureExtraction.use_gpu", "0"]
+    n_masks = len(os.listdir(mask_dir)) if mask_dir.is_dir() else 0
+    if n_masks:
+        feat_cmd += ["--ImageReader.mask_path", str(mask_dir)]
+        print(f"[masks] {n_masks} masks at {mask_dir} -> NO features will be extracted on the "
+              f"object. This is what keeps the object out of the scene splat's GEOMETRY.",
+              flush=True)
+    else:
+        # Say so loudly: a guard that returns silently is indistinguishable from "nothing to do",
+        # and the symptom here (a ghost object in the splat) only shows up hours later in a render.
+        print(f"[masks] ★ NO MASKS at {mask_dir} -- features WILL be extracted on the object, so "
+              f"COLMAP will seed points on it and the splat will learn it as static scene "
+              f"content (a ghost object). Expected if this capture has no segmentation yet.",
+              flush=True)
+    _run(feat_cmd, "feature_extractor (all frames)")
     # EXHAUSTIVE (all-pairs) matching is REQUIRED: the scene is multi-viewpoint, so
     # cross-pass loop closures are what tie the driving passes into one model. The
     # prior run's DB had 149k verified pairs from exhaustive; sequential gave only

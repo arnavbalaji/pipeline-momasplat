@@ -12,6 +12,109 @@ from pathlib import Path
 from pipeline_utils import load_config, run_command, log_skip, repo_path
 
 
+# --- Missing-upstream shims ------------------------------------------------------------------
+# This checkout calls _read_stage_env / _register_efs_rsync_on_exit and the wandb_logging module,
+# none of which exist here -- they are EFS-staging and logging helpers from the upstream repo.
+# The script dies on the first line of main() without them. All three are no-ops for a purely
+# local run (nothing is staged from EFS, and wandb is disabled), so they are stubbed rather than
+# reimplemented. If the real helpers ever land, delete this block.
+def _read_stage_env(_input_dir):
+    return None
+
+
+def _register_efs_rsync_on_exit(_input_dir):
+    return None
+
+
+class _NullWandb:
+    def resume_run(self, *a, **k):
+        return None
+
+    def get_run(self, *a, **k):
+        return None
+
+    def _try_import_wandb(self, *a, **k):
+        return None
+
+    def __getattr__(self, _name):
+        return lambda *a, **k: None
+
+
+wandb_logging = _NullWandb()
+
+
+
+# --- skip_demos.json helpers -------------------------------------------------
+# These four were REFERENCED but never DEFINED in this file (NameError on every run,
+# regardless of whether skip_demos.json exists, because _load_skip_set is called
+# unconditionally at Task 0). Restored 2026-09-17 to match the documented behaviour:
+# skip_demos.json = {"skip": ["demo_3", ...]} sitting next to the processed data.
+def _skip_demos_path(input_dir):
+    return os.path.join(input_dir, "skip_demos.json")
+
+
+def _load_skip_set(input_dir):
+    path = _skip_demos_path(input_dir)
+    if not os.path.exists(path):
+        return set()
+    try:
+        with open(path) as f:
+            return set(json.load(f).get("skip", []))
+    except Exception as e:
+        print(f"[skip_demos] failed to read {path}: {e}")
+        return set()
+
+
+def _filter_clicks_by_skip(start_clicks_json, skip_set):
+    """Drop skipped demos from start_clicks.json, backing up the original."""
+    if not os.path.exists(start_clicks_json):
+        return 0, []
+    with open(start_clicks_json) as f:
+        clicks = json.load(f)
+    removed = sorted(k for k in clicks if k in skip_set)
+    if not removed:
+        return 0, []
+    backup = start_clicks_json + ".unfiltered.json"
+    if not os.path.exists(backup):
+        with open(backup, "w") as f:
+            json.dump(clicks, f, indent=1)
+    for k in removed:
+        clicks.pop(k, None)
+    with open(start_clicks_json, "w") as f:
+        json.dump(clicks, f, indent=1)
+    return len(removed), removed
+
+
+def _hide_skipped_demo_dirs(gsam_data_dir, skip_set):
+    """Move skipped demo dirs into <gsam_data_dir>/_skipped/ so scripts that glob
+    `demo_*` blindly do not pick them up. Returns [(src, dst), ...] for restore."""
+    if not skip_set or not os.path.isdir(gsam_data_dir):
+        return []
+    hidden = os.path.join(gsam_data_dir, "_skipped")
+    moves = []
+    for d in sorted(skip_set):
+        src = os.path.join(gsam_data_dir, d)
+        if not os.path.isdir(src):
+            continue
+        os.makedirs(hidden, exist_ok=True)
+        dst = os.path.join(hidden, d)
+        try:
+            os.rename(src, dst)
+            moves.append((src, dst))
+        except OSError as e:
+            print(f"[skip_demos] could not hide {src}: {e}")
+    return moves
+
+
+def _restore_hidden_dirs(moves):
+    for src, dst in moves:
+        try:
+            if os.path.isdir(dst):
+                os.rename(dst, src)
+        except OSError as e:
+            print(f"[skip_demos] could not restore {dst} -> {src}: {e}")
+
+
 def _resolve_required_path(path_value, label):
     if not path_value:
         raise ValueError(f"Config error: missing required path for {label}.")
@@ -122,6 +225,9 @@ def main():
     data_cfg = cfg['data']
 
     # External repo locations (configurable; defaults preserve previous behavior)
+    DEFAULT_GSAM_REPO   = "/data-local/arnavb21/Grounded-SAM-2"
+    DEFAULT_GSAM_SCRIPT = "grounded_sam2_local_multiclass.py"
+    DEFAULT_SAM2_REPO   = "/data-local/arnavb21/sam2-momasplat"
     GSAM_WORK_DIR = env_cfg.get('gsam_repo', DEFAULT_GSAM_REPO)
     GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
     SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
@@ -481,7 +587,24 @@ def main():
         print(f"  start_clicks.json: {start_clicks_json}")
         print("\nPlease verify the segmentation masks before continuing.")
         print("="*70)
+        answer = ""
+        # This gate is a deliberate human checkpoint: SAM2 tracking and everything after it
+        # inherit these masks, so a bad detection is cheapest to catch here. It used to be an
+        # unconditional input(), which is an EOFError in any detached/non-interactive run --
+        # i.e. in every way these stages are actually launched. Two non-interactive paths:
+        #   MOMASPLAT_ASSUME_VERIFIED=1  -> caller asserts it has already looked
+        #   no tty                       -> stop cleanly and say how to continue
+        if os.environ.get("MOMASPLAT_ASSUME_VERIFIED", "0") == "1":
+            print("MOMASPLAT_ASSUME_VERIFIED=1 -- gate auto-confirmed by the caller.\n")
+            answer = "yes"
+        elif not os.isatty(0):
+            print("stdin is not a terminal, so this gate cannot be answered here.")
+            print("Look at the masks in the GSAM output directory above, then continue with:")
+            print("    bin/momasplat reconstruct --domain <domain> --step track")
+            raise SystemExit(0)
         while True:
+            if answer in ("yes", "y"):
+                break
             answer = input("Have you verified the segmentation masks? [yes/no]: ").strip().lower()
             if answer in ("yes", "y"):
                 break
@@ -524,7 +647,9 @@ def main():
     # (post-collapse). Pre-collapse — components still at masks_<i>/ — also
     # counts as "SAM2 done; collapse pending." Either way, the collapse step
     # below is idempotent and is always invoked when objects_decl is set.
-    cuda_visible_str = ','.join(str(g) for g in gpu_ids)
+    # REMOVED 2026-09-17: this line referenced an undefined `gpu_ids` (NameError on every
+    # SAM2 run) AND would have clobbered the correct value already computed above by
+    # _parse_cuda_device_mapping(env_cfg['cuda_devices']), which returns the PHYSICAL ids.
     sc_data = json.load(open(start_clicks_json)) if os.path.exists(start_clicks_json) else None
     if objects_decl:
         sam2_can_skip = (
@@ -539,7 +664,12 @@ def main():
     elif not overwrite_sam2 and sam2_can_skip:
         log_skip(sam2_log, f"SAM2 auto-skipped: outputs already exist in {gsam_data_dir}.")
     else:
-        gpu_ids_str = ' '.join(local_gpu_ids)
+        # ★ PHYSICAL ids, not visible-local. run_sam_video_parallel.py does
+        #   os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        # in each worker -- it OVERWRITES the inherited mask instead of indexing into it,
+        # so passing local 0..N-1 lands the workers on PHYSICAL GPUs 0..N-1. On 2026-09-17
+        # that put 19GB+24GB onto two other users' cards while 6 and 7 sat empty.
+        gpu_ids_str = ' '.join(cuda_visible_str.split(','))
 
         sam2_video_cmd = (
             f"python3 {sam2_video_script} "
@@ -646,6 +776,14 @@ def main():
                 cuda_visible=env_cfg['cuda_devices'],
                 conda_bin=env_cfg.get('conda_bin'),
             )
+
+        # ★ per_object_wave WAS DEFINED AND NEVER CALLED (found 2026-10-19 on a from-scratch
+        #   run). Nothing produced merged_demos_<i> or images_rgba_<i>, so 03d_sam2_sanity_check
+        #   died on "Required directory not found: .../merged_demos_0" and the OBJECT
+        #   reconstruction, which consumes images_rgba_<i>, had no input at all. Same class as the
+        #   three NameErrors fixed in this file on 2026-09-17: referenced-but-never-wired code.
+        for _i in range(num_objects):
+            per_object_wave(_i)
 
         # --- Combined: generate masked RGB and merge demos ---
         merged_demos_combined = os.path.join(gsam_data_dir, "merged_demos_combined")

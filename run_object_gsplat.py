@@ -83,9 +83,18 @@ def main():
             print(f"[run_object_gsplat] failed to read {_skip_path}: {_e}")
     if skip_demos:
         print(f"[run_object_gsplat] skip_demos: {skip_demos} (excluded from filter man-set + VGGT demo_names)")
-    scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "1")
+    # ★★★★★ PREFER sparse/0 -- IT IS THE PROMOTED MODEL, NOT AN ARBITRARY ONE.
+    #   This used to try `sparse/1` FIRST and fall back to `sparse/0`. That was a workaround from
+    #   when COLMAP's first model was a degenerate fragment, and `_promote_best_sparse_model()`
+    #   in run_scene_gsplat_with_gsam.py has since made `sparse/0` a symlink to whichever model
+    #   registered the most images -- so trying sparse/1 first DEFEATS the promotion.
+    #   MEASURED 2026-10-25 on the 17-demo sim staging: sparse/1 held **19 images and 3 points**
+    #   while the promoted sparse/0 held **1895 images and 69445 points**. The 6.3 bridge ran on
+    #   the 19-image fragment, found 0 3D point pairs, and died in the RANSAC.
+    scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "0")
     if not os.path.exists(scene_colmap_dir):
-        scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "0")
+        scene_colmap_dir = os.path.join(root, p['colmap_path'], "colmap", "sparse", "1")
+    print(f"[run_object_gsplat] scene model for the 6.3 bridge: {scene_colmap_dir}")
     validate_directories(root, p, m.get('global_json', None), scene_colmap_dir, skip_string)
     # Resolve Absolute Paths
     frames_base = os.path.join(root, p['il_frames_subdir']) if 'il_frames_subdir' in p else root
@@ -315,6 +324,9 @@ def main():
                 _json.dump(_demo_names, _tmp)
                 _tmp.close()
                 vggt_cmd += f" --demo_names_json {_tmp.name} "
+            if 'nav_demo' in m and m['nav_demo']:
+                _nd = m['nav_demo'] if isinstance(m['nav_demo'], list) else [m['nav_demo']]
+                vggt_cmd += " --nav_demo " + " ".join(str(x) for x in _nd) + " "
             if 'demo_names_vggt' in m:
                 vggt_cmd += f" --demo_names_json {root}/{m['demo_names_vggt']}"
 
@@ -451,11 +463,16 @@ def main():
             )
             run_command(
                 viz_cmd,
-                "fastvggt",
+                # ★ was hardcoded "fastvggt" -- the last place the old two-env split leaked
+                #   through. With one env the name no longer exists and both alignment-viz
+                #   steps failed (non-fatally, but they are how you SEE whether the Sim(3)
+                #   put the object in the right place). Use the configured env.
+                env_cfg.get('filter_env') or env_cfg['conda_env'],
                 dirs['sim3_script_dir'],
                 log_file=os.path.join(log_dir, "06b_viz_alignment.log"),
                 cuda_visible=env_cfg['cuda_devices'],
-                extra_env=wandb_env,
+                extra_env_vars=wandb_env,
+                fatal=False,
             )
         else:
             print(f"[run_object_gsplat] skipping viz step — missing artifacts "
@@ -484,11 +501,12 @@ def main():
                 pre_viz_cmd += f"--extra_cameras {obj_cams_orig_npz} "
             run_command(
                 pre_viz_cmd,
-                "fastvggt",
+                env_cfg.get('filter_env') or env_cfg['conda_env'],   # ★ was hardcoded "fastvggt"
                 dirs['sim3_script_dir'],
                 log_file=os.path.join(log_dir, "06c_viz_pre_align.log"),
                 cuda_visible=env_cfg['cuda_devices'],
-                extra_env=wandb_env,
+                extra_env_vars=wandb_env,
+                fatal=False,
             )
         else:
             print(f"[run_object_gsplat] skipping pre-align viz step — "

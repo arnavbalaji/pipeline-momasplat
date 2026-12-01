@@ -31,6 +31,8 @@ from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
 
 configure_vendored_gsplat_paths()
 
+import sim3_io
+
 from processing_utils.object_render_utils import (
     load_runner,
     get_intrinsics,
@@ -342,7 +344,17 @@ def main():
 
         # 4. Convert to sim world
         s3 = sim3_io.get_active()
-        centroid_sim = s3.R.T @ (centroid_world - s3.T) / delta_scale
+        # ★ USE THE SCALE THAT WAS FITTED, NOT THE ONE IN THE CONFIG (2026-10-19).
+        #   `delta_scale` above comes from config.get("delta_scale", 1.0); the Sim(3) JSON carries
+        #   the value Umeyama actually solved for. On the real bottle capture these DISAGREE --
+        #   config 1.0 vs fitted 1.0898 -- so ~9% of every distance was silently dropped, with
+        #   nothing printed. Sim is unaffected: its splat is metric and both are 1.0.
+        _scale = float(getattr(s3, "scale", delta_scale) or delta_scale)
+        if abs(_scale - delta_scale) > 1e-6:
+            print(f"[WARN] delta_scale disagreement: config={delta_scale:.6f} "
+                  f"fitted={_scale:.6f} ({sim3_io.get_active_path()}). Using the FITTED value.",
+                  flush=True)
+        centroid_sim = s3.R.T @ (centroid_world - s3.T) / _scale
 
         # 5. Project to 2D
         u_2d, v_2d = _project_centroid_to_2d(centroid_world, scene_c2w, fx, fy, cx, cy)

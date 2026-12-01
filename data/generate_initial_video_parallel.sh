@@ -122,12 +122,17 @@ python3 "$SCRIPT_DIR/data/get_IL_frames_parallel.py" \
    --out_images_path "$OUTPUT_ROOT/il_frames_start_end" \
    --workers "$WORKERS"
 
-echo "Running preprocess_demos_parallel.py (workers=$WORKERS)..."
+# SOURCE_BGR=1 for REAL-WORLD captures, whose obs/tiago_head_image is stored BGR.
+# Sim h5 is RGB, so the default (unset) keeps the original behaviour.
+SOURCE_BGR_FLAG=""
+if [ "${SOURCE_BGR:-0}" = "1" ]; then SOURCE_BGR_FLAG="--source_bgr"; fi
+
+echo "Running preprocess_demos_parallel.py (workers=$WORKERS, source_bgr=${SOURCE_BGR:-0})..."
 python3 "$SCRIPT_DIR/data/preprocess_demos_parallel.py" \
    --input_dir "$INPUT_DIR" \
    --output_root "$OUTPUT_ROOT" \
    --start_end_json "$LOCAL_SE_FRAMES_JSON" \
-   --workers "$WORKERS"
+   --workers "$WORKERS" $SOURCE_BGR_FLAG
 
 echo "Running get_colmap_start_frames.py..."
 python3 "$SCRIPT_DIR/data/get_colmap_start_frames.py" \

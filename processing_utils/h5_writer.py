@@ -95,13 +95,35 @@ class HDF5Writer:
 
         try:
             with h5py.File(self.h5_path, "r") as f:
-                if "obs" in f and "tiago_head_image" in f["obs"]:
-                    return True
-            # File exists but incomplete
-            os.remove(self.h5_path)
-            return False
+                if "obs" not in f or "tiago_head_image" not in f["obs"]:
+                    raise ValueError("no image dataset")
+                d = f["obs"]["tiago_head_image"]
+                # ★ THE DATASET EXISTING IS NOT THE SAME AS THE EPISODE BEING WRITTEN.
+                # tiago_head_image is allocated full-size and ZERO-FILLED in open(); frames are
+                # filled in afterwards. A lane killed partway therefore leaves a correctly-SHAPED,
+                # all-BLACK file -- and the old test ("does the dataset exist?") called that
+                # complete, so no later pass ever redid it. Measured 2026-09-11: episodes with the
+                # right row count, the right joint trajectory and healthy robot frames whose PIXELS
+                # were 100% black from row 10 onward. Nothing in the pipeline looked at a pixel.
+                if "complete" in f.attrs:
+                    return bool(int(f.attrs["complete"]))
+                # Legacy file with no stamp: judge it by content, conservatively. Only a file whose
+                # sampled rows are almost entirely black is treated as unwritten.
+                n = int(d.shape[0])
+                if n <= 0:
+                    raise ValueError("zero rows")
+                idx = sorted(set(int(x) for x in np.linspace(0, n - 1, 5)))
+                dark = 0
+                for i in idx:
+                    if float((np.asarray(d[i]).max(axis=2) < 8).mean()) > 0.8:
+                        dark += 1
+                if dark >= len(idx) - 1:      # all but at most one sampled row is blank
+                    print(f"  [H5-BLANK] {os.path.basename(self.h5_path)}: "
+                          f"{dark}/{len(idx)} sampled rows are blank; regenerating", flush=True)
+                    raise ValueError("blank frames")
+                return True
         except Exception:
-            # Corrupt file
+            # Corrupt, blank, or incomplete -- redo it.
             if os.path.exists(self.h5_path):
                 os.remove(self.h5_path)
             return False
@@ -122,6 +144,8 @@ class HDF5Writer:
         N = gen_end_idx - gen_start_idx
 
         self.file = h5py.File(self.h5_path, "w")
+        self._rows_written = set()
+        self._n_rows = int(N)
         self.file.attrs["offset"] = gen_start_idx
         self.file.attrs["pose"] = self.base_delta
         if self.head_joints is not None:
@@ -149,7 +173,11 @@ class HDF5Writer:
             compression_opts=4,
         )
 
-        # Rebase actions
+        # Rebase actions.
+        # RESTORED 2026-08-17 from git HEAD -- this block had been deleted as an uncommitted
+        # working-tree edit, so every rollout generated in the meantime contained observations but NO
+        # action labels and was therefore untrainable. Nothing errored; create_dataset only failed
+        # much later, when it tried to read f['actions'].
         yaw = float(self.base_delta[3])
         actions_slice = source_dsets["actions"][gen_start_idx:gen_end_idx]
 
@@ -174,10 +202,43 @@ class HDF5Writer:
             local_idx: 0-based index within the h5 datasets
             rgb_uint8: (H, W, 3) uint8 RGB image
         """
-        # Collected data (OmniGibson/cv2) stores tiago_head_image as BGR, but the
-        # gsplat renderer produces RGB. Swap R<->B so generated demos match the
-        # source convention (else policies see swapped colors vs. original data).
-        self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8[:, :, ::-1]
+        # Store RGB, matching the collected demos.
+        #
+        # This used to swap R<->B on the premise that the collected data is BGR. That is FALSE for
+        # this OmniGibson dataset: measured 2026-08-16 on manip_frosting_h5/demo_0.h5 frame 120,
+        # obs/tiago_head_image is RGB (wooden table + red bottle render correctly as-is).
+        # The caller already converts its BGR composite to RGB, so swapping here produced BGR
+        # generated demos while the originals were RGB -- a policy trained on the mix would have
+        # seen the same scene in two colour conventions.
+        # Set MOMASPLAT_H5_BGR=1 to restore the old behaviour for a genuinely BGR source dataset.
+        if os.environ.get("MOMASPLAT_H5_BGR", "0") in ("1", "true", "True"):
+            self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8[:, :, ::-1]
+        else:
+            self.file["obs"]["tiago_head_image"][local_idx] = rgb_uint8
+        # ★ Count rows actually written. tiago_head_image is allocated full-size and ZERO-FILLED at
+        # create time, so a lane killed midway leaves a correctly-shaped BLACK file. close() stamps
+        # `complete` only when every row was written, and should_skip() requires that stamp.
+        self._rows_written.add(int(local_idx))
+
+    def write_rendered_joints(self, local_idx, joint_vector, joint_names=None):
+        """Write the joint vector the robot renderer used for this frame (user 09-16).
+
+        Created lazily on the first call, because its width is the robot's joint count and is only
+        known once ik_pipeline has written rendered_joints.npz. Absent when the renderer ran without
+        SAVE_RENDERED_JOINTS=1, so old episodes are unaffected.
+        """
+        if self.file is None:
+            return
+        obs = self.file["obs"]
+        q = np.asarray(joint_vector, dtype=np.float64).ravel()
+        if "rendered_joint_positions" not in obs:
+            n = self.file["obs"]["tiago_head_image"].shape[0]
+            obs.create_dataset("rendered_joint_positions", shape=(n, q.shape[0]), dtype=np.float64,
+                               fillvalue=np.nan, compression="gzip", compression_opts=4)
+            if joint_names is not None:
+                self.file.attrs["rendered_joint_names"] = [str(x) for x in joint_names]
+        if 0 <= int(local_idx) < obs["rendered_joint_positions"].shape[0]:
+            obs["rendered_joint_positions"][int(local_idx)] = q
 
     def write_ee_pose(self, local_idx, source_left_row, base_delta):
         """Rebase and write one frame's EE pose.
@@ -192,6 +253,29 @@ class HDF5Writer:
         ee_pos = source_left_row[:3]
         ee_quat = source_left_row[3:7]
         gripper = source_left_row[7]
+
+        # ---------------------------------------------------------------------------------
+        # obs/left is WORLD frame, and MoMaSplat re-solves IK so the end-effector holds the
+        # SAME WORLD POSE when the base moves. So the correct generated value is the source
+        # value, UNCHANGED.
+        #
+        # The rebase below is a base-frame transform (see the helper's docstring: it takes the
+        # EE "in old base frame"). Feeding a world-frame vector through it rotated obs/left by
+        # the base yaw -- 0 cm at yaw 0, but up to 46.6 cm at yaw 0.45, on exactly the
+        # novel-viewpoint rollouts that are supposed to teach generalisation.
+        #
+        # Verified obs/left is world frame: the bottle sits in one spot, so the EE position at
+        # the grasp must agree across base poses -- P1/P2/P3 give (129.6,49.6,83.8),
+        # (128.0,48.6,84.3), (126.8,53.0,82.9) cm across base yaws spanning ~1 rad. Base frame
+        # would put those 50-90 cm apart.
+        #
+        # MOMASPLAT_LEFT_REBASE=1 restores the old behaviour.
+        if os.environ.get("MOMASPLAT_LEFT_REBASE", "0") not in ("1", "true", "True"):
+            self.file["obs"]["left"][local_idx, :3] = np.asarray(ee_pos, np.float64)
+            self.file["obs"]["left"][local_idx, 3:7] = np.asarray(ee_quat, np.float64)
+            self.file["obs"]["left"][local_idx, 7] = gripper
+            return
+        # ---------------------------------------------------------------------------------
 
         # ee_pose_after_base_move_keep_world_fixed expects dpos_b0 in the OLD
         # BASE frame, but the IK pipeline places the base at world position
@@ -215,7 +299,22 @@ class HDF5Writer:
         self.file["obs"]["left"][local_idx, 7] = gripper
 
     def close(self):
-        """Close the h5 file handle."""
+        """Close the h5 file handle, stamping whether every image row was written.
+
+        ★ close() is called from a `finally:` in render_cam_delta_nvs.py, so it runs on the failure
+        path too. It therefore cannot assume success -- it checks the row count it tracked.
+        Files without attrs['complete'] == 1 are incomplete and should_skip() will redo them.
+        """
         if self.file is not None:
+            try:
+                n_written = len(getattr(self, "_rows_written", ()) or ())
+                n_rows = int(getattr(self, "_n_rows", 0) or 0)
+                self.file.attrs["rows_written"] = n_written
+                self.file.attrs["complete"] = int(n_rows > 0 and n_written >= n_rows)
+                if n_rows and n_written < n_rows:
+                    print(f"  [H5-INCOMPLETE] {os.path.basename(self.h5_path)}: "
+                          f"{n_written}/{n_rows} image rows written; marked incomplete", flush=True)
+            except Exception:
+                pass
             self.file.close()
             self.file = None

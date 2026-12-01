@@ -573,6 +573,51 @@ def main():
         default=None,
         help="Optional extra cameras .npz (expects 'centers', 'rots_cw', optional 'names').",
     )
+    # ★ THESE FIVE WERE USED BY THE BODY AND DECLARED NOWHERE, so `args.pre_align` raised
+    #   AttributeError on every run and the two the object stage passes
+    #   (--outlier_percentile, --scene_label) were rejected as "unrecognized arguments".
+    #   The result: the 6.3 alignment visualisation -- the ONLY artefact that lets a human see
+    #   whether the object->scene Sim(3) is right -- has never been produced by the pipeline.
+    #   Same class as run_segmentation_parallel.py's three undefined helpers: referenced, never
+    #   defined, so the code path could not have worked on anyone's data.
+    #   Defaults chosen to reproduce what the body assumed.
+    parser.add_argument(
+        "--outlier_percentile",
+        type=float,
+        default=None,
+        help="Trim the extra point cloud to this percentile of distance from its own median "
+             "before plotting. The raw VGGT cloud's extent is dominated by outliers (measured: "
+             "8417 x 17179 x 49113 units), so an untrimmed plot shows one dot and some noise. 99 "
+             "is what the object stage passes.",
+    )
+    parser.add_argument(
+        "--scene_label",
+        type=str,
+        default="Scene",
+        help="Legend label for the model given by --model_path.",
+    )
+    parser.add_argument(
+        # ★ BOTH SPELLINGS. run_object_gsplat.py's step 06c passes `--pre-align` with a HYPHEN
+        #   while the body reads `args.pre_align`; argparse does not translate between the two,
+        #   so declaring only one of them keeps the step broken in a different way.
+        "--pre_align", "--pre-align",
+        dest="pre_align",
+        action="store_true",
+        help="The extra cameras are NOT yet aligned to the scene: plot them in their own frame "
+             "and skip the shared-camera comparison.",
+    )
+    parser.add_argument(
+        "--n_poses",
+        type=int,
+        default=None,
+        help="Plot at most this many camera frustums (they dominate the figure otherwise).",
+    )
+    parser.add_argument(
+        "--cone_color",
+        type=str,
+        default="crimson",
+        help="Colour of the extra cameras' frustums.",
+    )
     args = parser.parse_args()
 
     rec = load_reconstruction(args.model_path)

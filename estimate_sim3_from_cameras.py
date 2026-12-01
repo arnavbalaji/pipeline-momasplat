@@ -470,11 +470,51 @@ def estimate_sim3_ransac(src_pts, tgt_pts, scale_min=0.5, scale_max=30.0,
                           seed=42, logger=None):
     """RANSAC over Sim(3) hypotheses with scale prior. Returns (s, R, t, inlier_mask)."""
     import random as _random
+    # ★ MISMATCHED INPUTS CRASHED DEEP IN THE LOOP INSTEAD OF REPORTING THEMSELVES.
+    #   With len(src) != len(tgt) the pairwise step raised
+    #   "IndexError: index 19 is out of bounds for axis 0 with size 19" from inside the RANSAC,
+    #   which names neither array nor the stage that built them. Say it plainly instead.
+    src_pts = np.asarray(src_pts); tgt_pts = np.asarray(tgt_pts)
+    if len(src_pts) != len(tgt_pts):
+        raise ValueError(
+            f"Sim(3) inputs are not paired: {len(src_pts)} object points vs "
+            f"{len(tgt_pts)} scene points. They must correspond one-to-one. This usually means "
+            f"the scene model and the object model share cameras but no 3D point pairs -- check "
+            f"which scene model was passed (--model_scene); a tiny COLMAP fragment produces "
+            f"exactly this.")
     n = len(src_pts)
     if n < subset_size:
         if logger: logger.warning(f"RANSAC: only {n} pts < subset_size {subset_size}, falling back to Umeyama")
         s, R, t = estimate_sim3_closed_form(src_pts, tgt_pts)
         return s, R, t, np.ones(n, dtype=bool)
+    # ★ WIDEN THE SCALE WINDOW TO BRACKET WHAT THE DATA IMPLIES, and print the implied value.
+    #   The bounds were a hardcoded [0.5, 30.0]; the real capture fitted at 21.18, which only
+    #   just cleared that ceiling, so the constant was one capture away from silently truncating
+    #   the search. The ratio of pairwise camera distances is a direct, assumption-free estimate
+    #   of the scale, so bracket a decade either side of it. This only ever WIDENS the window --
+    #   never narrows what the caller asked for -- so a fit that already had full consensus
+    #   keeps it.
+    #   ★★ IT IS A SAFETY NET, NOT A FIX, AND I FIRST CLAIMED OTHERWISE. On the from-scratch sim
+    #     run the fit returns s=0.6069 with 1 of 7 inliers and the aligned object cloud comes out
+    #     ~100x too small; I assumed the true scale lay outside [0.5, 30] and that widening would
+    #     recover it. MEASURED: with the window widened to [0.5, 133.7] the answer is UNCHANGED.
+    #     The limit is the data -- 7 shared cameras on a 56-frame arc, whose own pairwise
+    #     distance ratios spread 4.25 to 98.31, i.e. they disagree about scale by 20x among
+    #     themselves. There is no scale for which more than one of them agrees at a 0.2-unit
+    #     threshold, so the reported scale is whichever 1-inlier hypothesis was drawn first:
+    #     ARBITRARY. That is what the warning below exists to say.
+    _i, _j = np.triu_indices(n, 1)
+    _ds = np.linalg.norm(src_pts[_i] - src_pts[_j], axis=1)
+    _dt = np.linalg.norm(tgt_pts[_i] - tgt_pts[_j], axis=1)
+    _ok = _ds > 1e-9
+    if _ok.any():
+        _r = float(np.median(_dt[_ok] / _ds[_ok]))
+        if _r > 0:
+            _lo, _hi = min(scale_min, _r / 10.0), max(scale_max, _r * 10.0)
+            if logger and (_lo < scale_min or _hi > scale_max):
+                logger.info(f"[RANSAC] pairwise distances imply scale ~{_r:.3f}; widening the "
+                            f"search from [{scale_min},{scale_max}] to [{_lo:.3f},{_hi:.1f}]")
+            scale_min, scale_max = _lo, _hi
     rng = _random.Random(seed)
     best = (-1, None, None, None)
     for _ in range(n_trials):
@@ -501,6 +541,14 @@ def estimate_sim3_ransac(src_pts, tgt_pts, scale_min=0.5, scale_max=30.0,
     if logger:
         logger.info(f"[RANSAC] subsets={n_trials} scale_range=[{scale_min},{scale_max}] "
                     f"res_thresh={res_thresh}m -> best scale={s:.4f} inliers={n_in}/{n}")
+        # ★ A LOW INLIER COUNT IS NOT A DETAIL. The stage goes on to train a splat on this
+        #   alignment for ~40 minutes, and the only earlier symptom of a bad fit was a
+        #   collapsed object cloud that nothing inspected.
+        if n_in < max(4, int(0.5 * n)):
+            logger.warning(f"[RANSAC] ONLY {n_in} OF {n} CAMERAS AGREE WITH THIS Sim(3). "
+                           "Treat it as unfitted: too few shared cameras, or they lie on too "
+                           "short an arc to determine the transform. Judge the result by OBJECT "
+                           "PLACEMENT against the recorded mask, never by this residual.")
     return s, R, t, mask
 
 
@@ -538,6 +586,9 @@ def run_sim3_estimation(pts_obj, rot_obj, pts_scene, rot_scene, logger,
         _po, _ro, _ps, _rs = pts_obj, rot_obj, pts_scene, rot_scene
     try:
         s, R, t = refine_sim3_scipy(_po, _ro, _ps, _rs, s_init, R_init, t_init, logger)
+        if not (0.2 * s_init <= s <= 5.0 * s_init):
+            logger.warning(f"Refined scale {s:.6g} collapsed vs init {s_init:.6g}; keeping init estimate")
+            s, R, t = s_init, R_init, t_init
     except ValueError as e:
         if "`x0` is infeasible" in str(e):
             logger.error(f"Optimizer rejected initial guess (s={s_init:.2e}). Check initial data quality.")

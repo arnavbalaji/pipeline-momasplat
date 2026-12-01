@@ -24,7 +24,17 @@ def stats_for_actions_and_low_dim_obs(args, demos):
             action = f['actions'][()]
             action_list.append(action)
 
-            for k in obs_list.keys():
+            # Skip obs keys the demo does not have. MoMaSplat-generated rollouts carry
+            # {left, left_original, right, tiago_head_image}; the originally-collected sim demos
+            # additionally carry base/base_velocity/scan/etc. Those extra fields are NOT usable
+            # training signal here: `base` is CONSTANT within a demo and differs BETWEEN demos, so
+            # it is a viewpoint label that would leak the viewpoint into a novel-view evaluation,
+            # and `base_velocity` is identically zero (zero variance -> divide-by-zero when
+            # normalising). Dropping them is what makes original and generated demos concatenable.
+            for k in list(obs_list.keys()):
+                if k not in f['obs']:
+                    obs_list.pop(k, None)
+                    continue
                 obs_list[k].append(f['obs'][k][:])
     
     stats = {
@@ -65,9 +75,14 @@ def _extract_head_joints(h5_file, n_frames):
             f"obs/head_joints shape {arr.shape} != ({n_frames}, 2)"
         return arr
 
-    if 'head_joints' in h5_file.attrs:
-        v = np.asarray(h5_file.attrs['head_joints'], dtype=np.float32).reshape(-1)
-        assert v.shape == (2,), f"attrs['head_joints'] shape {v.shape} != (2,)"
+    # MoMaSplat's HDF5Writer stores this as 'h5_head_joints' (see processing_utils/h5_writer.py),
+    # NOT 'head_joints'. Accepting only the latter silently dropped EVERY generated rollout from the
+    # dataset -- preprocess_demo treats a missing head_joints as "this is a nav demo" and returns None.
+    _hj_key = 'head_joints' if 'head_joints' in h5_file.attrs else (
+              'h5_head_joints' if 'h5_head_joints' in h5_file.attrs else None)
+    if _hj_key is not None:
+        v = np.asarray(h5_file.attrs[_hj_key], dtype=np.float32).reshape(-1)
+        assert v.shape == (2,), f"attrs['{_hj_key}'] shape {v.shape} != (2,)"
         return np.broadcast_to(v[None, :], (n_frames, 2)).astype(np.float32).copy()
 
     raise KeyError(
@@ -128,7 +143,8 @@ def preprocess_demo(data_path, demo, convert_to_rgb=False):
     filters Nones out before writing the grouped dataset.
     """
     with h5py.File(os.path.join(data_path, demo), 'r') as f:
-        if 'head_joints' not in f['obs'] and 'head_joints' not in f.attrs:
+        if ('head_joints' not in f['obs'] and 'head_joints' not in f.attrs
+                and 'h5_head_joints' not in f.attrs):
             print(f"[skip] {demo}: no head_joints (likely a nav demo); excluded from IL dataset")
             return demo, None
         d = preprocess(f, convert_to_rgb=convert_to_rgb)

@@ -113,6 +113,16 @@ def postprocess_cam_deltas_to_colmap(
             dyaw_raw = float(s["yaw"]) - ayaw
             dyaw = round(float(np.arctan2(np.sin(dyaw_raw), np.cos(dyaw_raw))), 4)
             lookup[(dx, dy, dyaw)] = (s["cam_pos_local"], s["cam_quat_local"])
+            # ★ ANCHOR-YAW FALLBACK (2026-09-22). bd[3] is the TRUE perturbation -- the sampler has
+            # already subtracted self._anchor_yaw_shift from it. This dyaw does NOT, because it is
+            # recomputed here from the stored `yaw` field. On the sim captures the derived and the
+            # recorded anchor agree and the shift is ~0, so the keys match and nobody noticed. On the
+            # real bottle capture the anchor moved 66.75 cm / +52.43 deg, so the key NEVER matches,
+            # every novel pose is dropped as "no cam_pos_local", and the compositor silently runs the
+            # origin instead. (dx, dy) alone identifies a sample whenever it is unique, which it is
+            # for every run that does not draw two poses at the same translation.
+            lookup.setdefault(("xy", dx, dy), []).append(
+                (s["cam_pos_local"], s["cam_quat_local"]))
 
         base_deltas = demo_cam.get("base_deltas", [])
         new_cam_deltas = []
@@ -123,11 +133,17 @@ def postprocess_cam_deltas_to_colmap(
                 new_cam_deltas.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
                 continue
             key = (round(float(bd[0]), 4), round(float(bd[1]), 4), round(float(bd[3]), 4))
-            if key not in lookup:
-                missing += 1
-                new_cam_deltas.append(None)
-                continue
-            pos_sim, quat_sim = lookup[key]
+            if key in lookup:
+                pos_sim, quat_sim = lookup[key]
+            else:
+                _xy = lookup.get(("xy", round(float(bd[0]), 4), round(float(bd[1]), 4)), [])
+                if len(_xy) != 1:
+                    missing += 1
+                    new_cam_deltas.append(None)
+                    continue
+                print(f"[INFO] {demo_name}: dyaw key missed for bd={bd}; matched on (dx, dy) "
+                      f"-- the sampler's anchor-yaw shift is not in the stored `yaw` field")
+                pos_sim, quat_sim = _xy[0]
             new_cam_deltas.append(
                 compute_colmap_delta(pos_sim, quat_sim, R_scene, t_scene, delta_scale)
             )

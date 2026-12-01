@@ -30,7 +30,18 @@ Calibrated defaults for 27th_feb_exp3 object datasets:
 
 import argparse
 import json
+import os
+import sys
+
 import numpy as np
+
+# ★ This script is launched with its OWN directory as cwd, but `processing_utils` lives at the
+#   repo root one level up -- so the import below raised ModuleNotFoundError and killed the last
+#   sub-step of the object stage, after VGGT, the Sim(3) and 60k steps of splat training had all
+#   succeeded. Put the repo root on sys.path so it works from any cwd.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
 

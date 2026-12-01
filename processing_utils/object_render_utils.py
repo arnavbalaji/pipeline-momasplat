@@ -491,19 +491,30 @@ def save_mp4_and_frames(frames_pil, out_dir, stem, suffix, save_frames, fps=5):
             capture_output=True,
             text=True,
         ).stdout
+        # ★ PREFER H.264, NOT VP9 (2026-10-19). This used to try libvpx-vp9 FIRST. MEASURED on
+        #   a 454-frame 1920x1080 pose: VP9 ran for over 15 minutes at ~345% CPU and was the
+        #   slowest part of the whole generation -- for a video that is the SIM RENDER, not the
+        #   generated demo (the demo is the composite in the h5). x264 encodes the same frames
+        #   in seconds and plays everywhere. Set MOMASPLAT_VIDEO_CODEC=vp9 for the old order.
         encoder = None
         ext = ".webm"
         extra_args = ["-pix_fmt", "yuv420p", "-b:v", "0"]
-        for candidate in ("libvpx-vp9", "libvpx"):
+        _prefer_vp9 = os.environ.get("MOMASPLAT_VIDEO_CODEC", "h264").lower() in ("vp9", "webm")
+        _first = ("libvpx-vp9", "libvpx") if _prefer_vp9 else ("libx264", "libopenh264")
+        _second = ("libx264", "libopenh264") if _prefer_vp9 else ("libvpx-vp9", "libvpx")
+        _h264_args = ["-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart"]
+        for candidate in _first:
             if candidate in encoders:
                 encoder = candidate
+                if not _prefer_vp9:
+                    ext, extra_args = ".mp4", _h264_args
                 break
         if encoder is None:
-            for candidate in ("libx264", "libopenh264"):
+            for candidate in _second:
                 if candidate in encoders:
                     encoder = candidate
-                    ext = ".mp4"
-                    extra_args = ["-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+                    if _prefer_vp9:
+                        ext, extra_args = ".mp4", _h264_args
                     break
         if encoder is None:
             raise FileNotFoundError("no supported ffmpeg video encoder found")
@@ -523,6 +534,11 @@ def save_mp4_and_frames(frames_pil, out_dir, stem, suffix, save_frames, fps=5):
             stderr=subprocess.DEVNULL,
         )
     except (FileNotFoundError, subprocess.CalledProcessError):
+        # ★ LAST RESORT ONLY. cv2's "mp4v" fourcc produces a file that plays as a GREEN SCREEN
+        #   in most players -- it once shipped 14 unusable videos. If you land here, fix ffmpeg
+        #   rather than trusting the output, and re-encode before showing anyone.
+        print("[object_render_utils] WARNING: ffmpeg failed; falling back to cv2 mp4v, which "
+              "often plays as a GREEN SCREEN. Re-encode before using this file.")
         w, h = frames_pil[0].size
         writer = cv2.VideoWriter(mp4_fallback_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
         for frame in frames_pil:

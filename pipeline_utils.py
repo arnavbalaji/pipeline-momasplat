@@ -65,7 +65,7 @@ def repo_path(*parts):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), *parts)
 
 
-def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env_vars=None, conda_bin=None):
+def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_env_vars=None, conda_bin=None, fatal=True):
     """
     Executes command with specific CUDA devices, directory, and optional extra env vars.
     """
@@ -97,14 +97,18 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
                 subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir, stdout=f, stderr=subprocess.STDOUT, env=env)
         except subprocess.CalledProcessError:
             print(f"Command failed! Check log file for details: {log_file}")
-            sys.exit(1)
+            if fatal:
+                sys.exit(1)
+            print("[run_command] non-fatal step failed; continuing.")
     else:
         print("\n")
         try:
             subprocess.run(full_cmd, shell=True, check=True, cwd=work_dir, env=env)
         except subprocess.CalledProcessError as e:
             print(f"Command failed with error: {e}")
-            sys.exit(1)
+            if fatal:
+                sys.exit(1)
+            print("[run_command] non-fatal step failed; continuing.")
 
 
 def log_skip(log_file, message):

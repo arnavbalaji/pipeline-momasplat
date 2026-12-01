@@ -19,6 +19,53 @@ def _write_summary(path, records):
         f.write(f"TOTAL: {total:.1f}s\n")
 
 
+def _promote_best_sparse_model(sparse_root):
+    """Make <sparse_root>/0 be the model with the most registered images.
+
+    COLMAP numbers models in the order it finds them, not by quality. If a later model is
+    bigger, move the original 0 aside and symlink 0 -> the winner, so every downstream
+    consumer (which all assume sparse/0) gets the real reconstruction.
+    """
+    if not os.path.isdir(sparse_root):
+        # Loud on purpose: a silent return here is indistinguishable from "nothing to do",
+        # and that is exactly how this check failed to fire the first time.
+        print(f"[colmap] WARNING: no sparse dir at {sparse_root}; cannot pick the best model.")
+        return
+    models = {}
+    for name in sorted(os.listdir(sparse_root)):
+        d = os.path.join(sparse_root, name)
+        img = os.path.join(d, "images.bin")
+        if os.path.isdir(d) and os.path.isfile(img):
+            try:
+                import pycolmap
+                rec = pycolmap.Reconstruction(d)
+                models[name] = (len(rec.images), len(rec.points3D))
+            except Exception:
+                models[name] = (os.path.getsize(img), -1)   # size as a proxy
+    if not models:
+        print("[colmap] no sparse model found under", sparse_root)
+        return
+    for n, (ni, npt) in models.items():
+        print(f"[colmap] model sparse/{n}: {ni} images, {npt} points3D")
+    best = max(models, key=lambda k: models[k][0])
+    if best == "0":
+        print("[colmap] sparse/0 is already the largest model.")
+        return
+    zero = os.path.join(sparse_root, "0")
+    if os.path.islink(zero):
+        os.unlink(zero)
+    elif os.path.isdir(zero):
+        rejected = os.path.join(sparse_root, "0_rejected")
+        n = 1
+        while os.path.exists(rejected):
+            rejected = os.path.join(sparse_root, f"0_rejected{n}"); n += 1
+        os.rename(zero, rejected)
+        print(f"[colmap] sparse/0 ({models['0'][0]} images) moved to {os.path.basename(rejected)}")
+    os.symlink(best, zero)      # relative, inside the same parent
+    print(f"[colmap] ★ sparse/0 -> sparse/{best} ({models[best][0]} images, "
+          f"{models[best][1]} points3D)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Scene COLMAP + Wild-Gaussians Training + Interpolation")
     parser.add_argument("--config", type=str, required=True, help="Path to config_scene.yaml")
@@ -142,7 +189,8 @@ def main():
         os.environ["WANDB_PROJECT"] = wandb_project
     # Pre-load the API key so the child doesn't drop into interactive auth
     # in tmux subshells where the parent shell's WANDB_API_KEY didn't propagate.
-    wandb_logging._ensure_wandb_api_key()
+    # wandb_logging is not imported in this checkout and WANDB_MODE=disabled is used on this box
+    pass  # wandb_logging._ensure_wandb_api_key()
     from datetime import datetime as _dt
     os.environ["WANDB_NAME"] = _dt.now().strftime("%Y-%m-%d_%H%M") + "_scene_gsplat"
     print(f"[wandb] project={wandb_project or '(auto)'} name={os.environ['WANDB_NAME']}")
@@ -189,7 +237,22 @@ def main():
     # Task 2: COLMAP / Epic Fields Demo
     # -------------------------------------------------------------------------
     colmap_model_path = os.path.join(colmap_out_path, "colmap")
-    if 'colmap' not in skip and os.path.isdir(colmap_model_path) and any(os.scandir(colmap_model_path)):
+
+    def _colmap_model_ready(root):
+        """A real reconstruction, not just a directory that exists.
+
+        ★ The old test was `isdir(root) and any(scandir(root))`. A FAILED colmap run leaves
+          `colmap/sparse/` behind -- non-empty, no model -- so the next run SKIPPED colmap,
+          went straight to training, and died with "Missing sparse/cameras.bin", three layers
+          away from the real cause (a missing shared library). Check for the actual files.
+        """
+        for sub in (root, os.path.join(root, "sparse"),
+                    os.path.join(root, "sparse", "0")):
+            if any(os.path.exists(os.path.join(sub, f"cameras.{e}")) for e in ("bin", "txt")):
+                return True
+        return False
+
+    if 'colmap' not in skip and _colmap_model_ready(colmap_model_path):
         print(f"Skipping COLMAP: model already exists at {colmap_model_path}")
     elif 'colmap' not in skip:
         # COLMAP feature_extractor reads masks from <colmap_out_path>/masks/
@@ -289,6 +352,21 @@ def main():
             cuda_visible=env_cfg['cuda_devices'],
             conda_bin=env_cfg.get('conda_bin'),
         )
+
+    # -------------------------------------------------------------------------
+    # ★ PICK THE RIGHT COLMAP MODEL (2026-10-19).
+    # COLMAP's mapper writes one directory per model it finds: sparse/0, sparse/1, ...
+    # They are NOT ordered by quality, and model 0 is frequently a degenerate fragment.
+    # MEASURED on the from-scratch real run: sparse/0 held 6 images and 4 points, sparse/1
+    # held 258 images and 23,687 points. Everything downstream assumes sparse/0, so training
+    # was handed the 4-point fragment and died inside compute_3D_filter with
+    #   "max(): Expected reduction dim to be specified for input.numel() == 0"
+    # -- which reads as a splat bug and is actually "this model has no points".
+    # Select by registered-image count and make sparse/0 point at the winner.
+    # -------------------------------------------------------------------------
+    # derive from colmap_model_path -- the same value the "Skipping COLMAP" message uses,
+    # so it cannot disagree with where the model actually is.
+    _promote_best_sparse_model(os.path.join(colmap_model_path, "sparse"))
 
     # -------------------------------------------------------------------------
     # Side-by-side QA GIF: registered RGB | scene_mask | overlay → wandb
