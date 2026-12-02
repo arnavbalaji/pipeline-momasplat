@@ -82,10 +82,12 @@ def run_command(cmd, env_name, work_dir, log_file=None, cuda_visible="0", extra_
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    # Ensure conda is in PATH for subprocess calls
-    conda_bin = "/data-local/arnavb21/miniconda3/condabin"
-    if conda_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{conda_bin}:{env.get('PATH', '')}"
+    # Ensure conda is in PATH for subprocess calls. Derived from the conda binary we were
+    # actually given: this used to be a hardcoded condabin under one person's home, so on any
+    # other machine it prepended a directory that does not exist and did nothing at all.
+    _cdir = os.path.dirname(os.path.abspath(conda_bin)) if conda_bin else ""
+    if _cdir and os.path.isdir(_cdir) and _cdir not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = f"{_cdir}{os.pathsep}{env.get('PATH', '')}"
     if extra_env_vars:
         env.update(extra_env_vars)
 

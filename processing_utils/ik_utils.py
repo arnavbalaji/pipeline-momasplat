@@ -3,9 +3,46 @@ Utility for calling the IK pipeline (ik_pipeline.py or ik_pipeline_rpc.py) as a 
 """
 
 import os
+import shutil
 import subprocess
 
-IK_BASE_DIR = "/data-local/arnavb21/3dmoma-action-generation"
+
+def _sibling(name, legacy):
+    """A sibling repository, resolved from THIS file rather than from a home directory.
+
+    In a momasplat-release checkout every repo is a submodule under third_party/, so the
+    sibling is two levels up from processing_utils/. The old absolute path is kept as a
+    fallback for a standalone clone, but it is no longer what makes this work: hardcoded it
+    meant generation could only run on one machine.
+    """
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # pipeline-momasplat
+    cand = os.path.join(os.path.dirname(here), name)
+    return cand if os.path.isdir(cand) else legacy
+
+
+IK_BASE_DIR = _sibling("3dmoma-action-generation",
+                       "/data-local/arnavb21/3dmoma-action-generation")
+
+
+def _conda(cfg):
+    """The conda binary to launch the IK environment with.
+
+    `conda_bin` is resolved to an absolute path by momasplat/config.py before the run config is
+    written, so the normal case is one dictionary lookup. This used to be a hardcoded path
+    under one person's home, which is the whole of why generation did not run elsewhere.
+    """
+    c = cfg.get("conda_bin")
+    if c and os.path.exists(c):
+        return c
+    for c in (os.environ.get("MOMASPLAT_CONDA"), os.environ.get("CONDA_EXE"),
+              shutil.which("conda"),
+              os.path.join(os.environ.get("CONDA_PREFIX", ""), "..", "..", "bin", "conda")):
+        if c and os.path.exists(c):
+            return c
+    raise SystemExit(
+        "ik_utils: cannot find conda, which is needed to launch the IK environment "
+        f"({cfg.get('ik_conda_env')}).\n"
+        "  Set `conda_bin` in configs/base.yaml, or export MOMASPLAT_CONDA=/path/to/bin/conda.")
 
 
 def call_ik_pipeline(cfg, demo_names):
@@ -22,7 +59,7 @@ def call_ik_pipeline(cfg, demo_names):
     script_path = os.path.join(IK_BASE_DIR, script)
 
     cmd = [
-        "/data-local/arnavb21/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
+        _conda(cfg), "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
         "python", script_path,
         "--data_dir", cfg["ik_data_dir"],
         "--root_out_dir", cfg["ik_root_out_dir"],
@@ -75,7 +112,7 @@ def _call_unified_ik(cfg, demo_names):
     cfg["_demo_names_for_log"] = demo_names
 
     cmd = [
-        "/data-local/arnavb21/miniconda3/bin/conda", "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
+        _conda(cfg), "run", "--no-capture-output", "-n", cfg["ik_conda_env"],
         "python", script_path,
         "--config", config_path,
     ]

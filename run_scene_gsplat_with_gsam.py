@@ -2,8 +2,10 @@ import os
 import json
 import time
 import argparse
+from pathlib import Path
 
 from pipeline_utils import load_config, run_command, get_video_longside, repo_path
+from processing_utils.gsplat_path_utils import vendored_checkout
 
 
 def _write_summary(path, records):
@@ -465,7 +467,8 @@ def main():
         interpolation_script = os.path.abspath(
             data_cfg.get(
                 'interpolation_script_path',
-                repo_path("third_party", "object-gsplat", "interpolate_frames_with_outlier_detection.py"),
+                str((vendored_checkout("object-gsplat") or Path(repo_path("third_party", "object-gsplat")))
+                    / "interpolate_frames_with_outlier_detection.py"),
             )
         )
         if not os.path.exists(interpolation_script):

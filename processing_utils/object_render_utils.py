@@ -25,7 +25,8 @@ try:
 except ImportError:
     imageio = None
 
-from processing_utils.gsplat_path_utils import configure_vendored_gsplat_paths
+from processing_utils.gsplat_path_utils import (configure_vendored_gsplat_paths,
+                                                 vendored_checkout)
 
 configure_vendored_gsplat_paths()
 
@@ -37,7 +38,12 @@ def load_runner(ckpt_path, data_dir, result_dir):
     """Build Runner and load splat weights from checkpoint."""
     trainer_file = os.environ.get("GSPLAT_TRAINER_FILE")
     if trainer_file is None:
-        trainer_file = Path(__file__).resolve().parents[1] / "third_party" / "object-gsplat" / "examples" / "simple_trainer.py"
+        _root = vendored_checkout("object-gsplat")
+        if _root is None:
+            raise ImportError(
+                "object-gsplat not found beside this repo or under its third_party/. "
+                "In a momasplat-release checkout: git submodule update --init --recursive")
+        trainer_file = _root / "examples" / "simple_trainer.py"
     else:
         trainer_file = Path(trainer_file)
 

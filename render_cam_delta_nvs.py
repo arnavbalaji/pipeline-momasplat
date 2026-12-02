@@ -269,7 +269,13 @@ def build_gripper_anchor(demo_name, frames_wanted, scene_pose_dict, obj_pose_dic
     (head-cam FK -> scene Umeyama). Static (pinned) outside the detected carry window.
     Returns {frame: T_WO(4x4)} or None on any missing input."""
     import sys
-    fk_dir = "/data-local/arnavb21/3dmoma-action-generation"
+    # Resolved from THIS file: in a momasplat-release checkout the repos are siblings under
+    # third_party/. Hardcoded, the import failed on every machine but one and this function
+    # then returned None, which reads as "missing input" rather than "wrong path".
+    _p = os.path.dirname(os.path.abspath(__file__))
+    fk_dir = os.path.join(os.path.dirname(_p), "3dmoma-action-generation")
+    if not os.path.isdir(fk_dir):
+        fk_dir = "/data-local/arnavb21/3dmoma-action-generation"
     if fk_dir not in sys.path:
         sys.path.insert(0, fk_dir)
     try:
