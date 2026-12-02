@@ -224,13 +224,14 @@ def main():
     env_cfg  = cfg['env']
     data_cfg = cfg['data']
 
-    # External repo locations (configurable; defaults preserve previous behavior)
-    DEFAULT_GSAM_REPO   = "/data-local/arnavb21/Grounded-SAM-2"
-    DEFAULT_GSAM_SCRIPT = "grounded_sam2_local_multiclass.py"
-    DEFAULT_SAM2_REPO   = "/data-local/arnavb21/sam2-momasplat"
-    GSAM_WORK_DIR = env_cfg.get('gsam_repo', DEFAULT_GSAM_REPO)
-    GSAM_SCRIPT   = os.path.join(GSAM_WORK_DIR, env_cfg.get('gsam_script', DEFAULT_GSAM_SCRIPT))
-    SAM2_WORK_DIR = env_cfg.get('sam2_repo', DEFAULT_SAM2_REPO)
+    # ★ REMOVED: an earlier block here read `env.gsam_repo` / `env.gsam_script` /
+    #   `env.sam2_repo` and fell back to hardcoded /data-local/arnavb21/... paths. The three
+    #   values it produced (GSAM_WORK_DIR, GSAM_SCRIPT, SAM2_WORK_DIR) were never read again:
+    #   the paths this script actually uses are resolved ~50 lines below from
+    #   `gsam_script_path` / `gsam_repo_dir` / `gsam_work_dir` / `sam2_repo_dir` /
+    #   `sam2_work_dir`, which is what configs/recon_base.yaml supplies.
+    #   Harmless, but it is exactly what makes a reader think the config keys are misspelled,
+    #   and it left one person's home directory in the release for no reason.
 
     # The local GSAM driver uses no cloud API, so no extra subprocess env is needed.
     gsam_extra_env = None

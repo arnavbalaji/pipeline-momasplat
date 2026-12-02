@@ -67,9 +67,15 @@ def _max_centroid_travel(cents):
 # 161 rejects against 31 passes overnight, eight hours of 12 lanes producing nothing.
 # A check that destroys good output is worse than no check, so this no longer trusts
 # what it is handed -- it reads the same json that drives the trim.
-_TRIM_JSON = os.environ.get(
-    "MOMASPLAT_TRIM_JSON",
-    "/data-local/arnavb21/v20_processed/start_end_frames_maniponly.json")
+# ★★★ NO DEFAULT PATH HERE, AND THE REASON IS THAT THE OLD ONE DESTROYED A CORRECT RUN.
+#     It used to default to /data-local/arnavb21/v20_processed/start_end_frames_maniponly.json
+#     -- a SIM path -- and SIM AND REAL SHARE DEMO NAMES. real demo_59 is 157 rows and sim
+#     demo_59 is 299, so every correct real episode scored 53% and was DELETED after the IK
+#     and compositing had already run. Unset now means "I cannot derive it", so the caller's
+#     own expect_rows is used, which `render_cam_delta_nvs.py` takes from the config's
+#     `ik_start_end_json` and has done correctly since September. momasplat/cli.py exports
+#     MOMASPLAT_TRIM_JSON from that same key, so the derivation still happens through the CLI.
+_TRIM_JSON = os.environ.get("MOMASPLAT_TRIM_JSON") or None
 _TRIM_CACHE = {}
 
 # Minimum arm-centroid travel, in pixels, for an episode to count as moving. See the calibration
@@ -78,6 +84,8 @@ _ARM_TRAVEL_MIN_PX = float(os.environ.get("MOMASPLAT_ARM_TRAVEL_MIN_PX", "60"))
 
 def _expected_rows_from_trim(h5_path):
     """Manipulation length for the demo this h5 belongs to, or None."""
+    if not _TRIM_JSON:
+        return None                 # trust the caller; see the note above _TRIM_JSON
     try:
         if not _TRIM_CACHE:
             import json as _json
